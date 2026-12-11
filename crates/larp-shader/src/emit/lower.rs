@@ -2858,6 +2858,27 @@ fn emulated_corner_input(inputs: &mut Vec<SigElement>, id: usize, k: u8) -> Resu
     Ok(inputs.len() - 1)
 }
 
+/// Whether a node test of the console's structure walks whose nodes are in title memory answers
+/// as a node of an empty structure: a box node with no children, any other kind a miss
+/// (`intersect`), and a structure view a program picks from the heap by index and reads only
+/// for its address gets address 0. Without host ray tracing nothing builds the console's
+/// structures in title memory, so a walk the site table does not lower as a clean miss
+/// (`sites::missed`; the log's "walks of the console's structures, which nothing builds")
+/// reads whatever lies there and finds hits in it: on an RX 5700 XT the bounce light read
+/// garbage and walls went black, and four local-light shadow passes (`CS_TraceShadowRays_*`)
+/// did not translate, leaving a stale shadow mask. `LARP_EMPTY_WALKS=1` turns it on (off by
+/// default here; never with something that builds the console's structures in title memory).
+/// From LumeGX-RDNA1 (gabztoo, GPL-3.0-or-later) 0fc7e85, on by default there without ray queries.
+pub(super) fn empty_walks() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LARP_EMPTY_WALKS").is_ok_and(|v| {
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
 fn approximate_barycentrics() -> bool {
     super::no_barycentrics() && !barycentrics_emulated()
 }
@@ -9879,6 +9900,33 @@ impl<'a> Lower<'a> {
                                 self.stale.insert(v);
                             }
                         }
+                    }
+                }
+                return Ok(());
+            }
+            // A buffer view picked from the heap by index whose dwords the code only takes the
+            // address of, in a program whose structure walks walk an empty structure
+            // (`empty_walks`): the ray-tracing structure the shadow traces start from
+            // (CS_TraceShadowRays_Full and kin). Its address 0: the structure's header read there
+            // reads 0 (no copy of title memory holds the page), an empty structure, which every
+            // ray misses, as the walks of an empty one do.
+            if count <= 4
+                && empty_walks()
+                && self.x.res.bvh.iter().any(|n| matches!(n.1, crate::resource::BvhNodes::Memory { .. }))
+                && self
+                    .scalar
+                    .get(&site)
+                    .and_then(|a| self.x.native.layout.get(a.param))
+                    .is_some_and(|rp| rp.root == RootType::ResourceHeap)
+            {
+                let zero = self.s.m.i32(0);
+                for k in 0..count {
+                    let reg = Reg::S(code + k as u8);
+                    if k < 2 {
+                        self.write(inst, reg, zero, None);
+                    } else if let Some(v) = inst.write(reg) {
+                        self.vals.insert(v, Val::Missing(OTHER));
+                        self.stale.insert(v);
                     }
                 }
                 return Ok(());
