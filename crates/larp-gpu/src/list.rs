@@ -1104,15 +1104,37 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 // A depth texture's unordered access is its colour twin's
                 // (the host gives the depth texture none): the barrier is
                 // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
+                let named = match crate::resource::twin_resource(b.first) {
                     Some(twin) => twin.as_raw().cast_const().cast(),
                     None => host(b.first)?,
-                }
+                };
+                // D3D12 refuses an unordered access barrier on a resource
+                // made without unordered access (the list does not close,
+                // E_FAIL): such a barrier is on every resource instead.
+                if uav_capable(named) { named } else { std::ptr::null() }
             },
+            flags: 0,
             ..*b
         }),
         _ => None,
     }
+}
+
+/// Whether the host resource at `resource` (none: every resource) was made
+/// with unordered access, so that an unordered access barrier may name it.
+fn uav_capable(resource: This) -> bool {
+    use windows::core::Interface;
+    if resource.is_null() {
+        return true;
+    }
+    let raw = resource.cast_mut().cast::<std::ffi::c_void>();
+    // SAFETY: a live host resource the barrier names, borrowed for the query.
+    let Some(r) = (unsafe { windows::Win32::Graphics::Direct3D12::ID3D12Resource::from_raw_borrowed(&raw) }) else {
+        return false;
+    };
+    // SAFETY: a plain query on a live resource.
+    let flags = unsafe { r.GetDesc() }.Flags;
+    flags.0 & windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
