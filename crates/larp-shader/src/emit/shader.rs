@@ -1678,7 +1678,6 @@ mod tests {
     }
 
     use crate::emit::bitcode::{Bin, Term};
-    use crate::emit::lower::{heap_first_lane_for, with_lane_pairs};
 
     fn slow_op(
         s: &mut Shader,
