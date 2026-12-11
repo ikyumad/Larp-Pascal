@@ -1015,6 +1015,8 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
             BudgetedWait::DefaultPath => {
                 if waits_for_all() {
                     wait_for(p, frame);
+                } else if let Some(cap) = lasting_live_wait(p, frame) {
+                    wait_live(p, frame, cap);
                 } else {
                     wait(p, frame);
                     if p.made.get().is_none() && p.lasting() && p.asked.load(Ordering::Relaxed) == frame {
@@ -1510,6 +1512,54 @@ static WORKERS: AtomicU64 = AtomicU64::new(0);
 /// Pipelines being made now, by workers and by title threads.
 pub(crate) fn making_now() -> u64 {
     BUSY.load(Ordering::Relaxed) + HERE_NOW.load(Ordering::Relaxed)
+}
+
+/// `LARP_LASTING_LIVE_WAIT_MS=<ms>` (Old Wolf v0.3.5's `@lasting_wait`, bymsec/victory-rx580
+/// 533901a): in the world, what a frame waits for compute pipelines not made yet, all of
+/// them together, instead of [`WAIT_BUDGET`] and then [`LASTING_FRAME`]; past it the
+/// dispatch is left out until a worker has made the pipeline. An AMD driver takes seconds
+/// for some compute pipelines, and the world froze for each. Culling programs ([`culls`]),
+/// the ambient light's programs and the first [`LIVE_WAIT_AFTER`] frames after the render
+/// phases are built keep the full wait. Unset: off.
+fn lasting_live_wait(p: &Pending, frame: u64) -> Option<Duration> {
+    static CAP: OnceLock<Option<Duration>> = OnceLock::new();
+    let cap = (*CAP.get_or_init(|| {
+        let ms = std::env::var("LARP_LASTING_LIVE_WAIT_MS").ok()?.trim().parse::<u64>().ok()?;
+        tracing::info!(ms, "pipelines (LARP_LASTING_LIVE_WAIT_MS): a frame in the world waits this long for compute pipelines not made yet");
+        Some(Duration::from_millis(ms))
+    }))?;
+    if !p.computes() || !PHASES_DONE.load(Ordering::Relaxed) || p.shaders.iter().any(|s| s.ambient.is_some()) || culls(p) {
+        return None;
+    }
+    static WORLD: AtomicU64 = AtomicU64::new(u64::MAX);
+    let first = match WORLD.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => frame,
+        Err(first) => first,
+    };
+    (frame >= first.saturating_add(LIVE_WAIT_AFTER)).then_some(cap)
+}
+
+/// Frames from the first [`lasting_live_wait`] ask in the world with the full wait.
+const LIVE_WAIT_AFTER: u64 = 180;
+
+/// One of the title's culling programs, by the names in its container
+/// (`CS_*_BatchCull`, `CS_BatchCullMeshlets`, the depth pyramid, the counts' resets): a
+/// dropped one leaves stale counts, and trees and objects go (Old Wolf, after MiniXS).
+fn culls(p: &Pending) -> bool {
+    const NAMES: [&[u8]; 6] = [b"BatchCull", b"CullMeshlets", b"DepthPyramid", b"HiZ", b"Hzb", b"ResetCount"];
+    p.shaders
+        .iter()
+        .any(|s| NAMES.iter().any(|n| s.container.windows(n.len()).any(|w| w == *n)))
+}
+
+/// Waits for `p` while frame `frame` has `cap` left of [`lasting_live_wait`]'s budget.
+fn wait_live(p: &Arc<Pending>, frame: u64, cap: Duration) {
+    let _zone = larp_tracy::zone!("pipeline: world compute wait");
+    static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
+    run_with_frame_budget(&SPENT, cap, frame, |left| {
+        bump(p);
+        until_made(p, left);
+    });
 }
 
 /// What all of a frame's waits past its budget may take ([`wait_lasting`]).
