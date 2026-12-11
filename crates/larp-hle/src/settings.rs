@@ -866,11 +866,51 @@ pub fn load(path: PathBuf) {
         applied: false,
     });
     larp_gpu::on_alt_enter(alt_enter_switched);
+    sweep_watch();
     #[cfg(windows)]
     {
         larp_gpu::on_presenter_message(Some(
             crate::modules::gameinput::mouse::handle_window_message,
         ));
+    }
+}
+
+/// `LARP_SETTINGS_SWEEP=<file>` (a measuring aid): each time the file
+/// changes, its `key = value` lines are taken as if picked in the menu, so
+/// a script can change the title's settings while the game runs.
+fn sweep_watch() {
+    let Some(path) = std::env::var_os("LARP_SETTINGS_SWEEP").map(PathBuf::from) else {
+        return;
+    };
+    tracing::info!("settings sweep: watching {}", path.display());
+    let spawned = std::thread::Builder::new().name("settings sweep".into()).spawn(move || {
+        let mut seen = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let Ok(at) = std::fs::metadata(&path).and_then(|m| m.modified()) else { continue };
+            if seen == Some(at) {
+                continue;
+            }
+            seen = Some(at);
+            let Ok(text) = read_text(&path) else { continue };
+            let lines = file::File::parse(&text);
+            let mut guard = state();
+            let Some(s) = guard.as_mut() else { continue };
+            for e in lines.entries() {
+                let Some(o) = s.opts.iter().position(|o| o.def.key == e.key) else {
+                    tracing::warn!("settings sweep: unknown key `{}`", e.key);
+                    continue;
+                };
+                match parse(s.opts[o].def, e.value) {
+                    Some(pick) => menu::change(s, o, pick),
+                    None => tracing::warn!("settings sweep: `{}` is not a value of {}", e.value, e.key),
+                }
+            }
+            tracing::info!("settings sweep: {} taken", path.display());
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!("settings sweep: no thread ({e})");
     }
 }
 
