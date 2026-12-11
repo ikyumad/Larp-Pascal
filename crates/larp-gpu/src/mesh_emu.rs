@@ -565,10 +565,7 @@ pub(crate) fn flush_batch(
                 n_prep_uav += 1;
             }
         }
-        transitions_opt(l, &to_prep_uav[..n_prep_uav]);
-        if has_indirect {
-            uav_barrier_all(l);
-        }
+        sync_point(list, &to_prep_uav[..n_prep_uav], if has_indirect { Wait::TitleArgs } else { Wait::None });
 
         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
         unsafe {
@@ -628,10 +625,9 @@ pub(crate) fn flush_batch(
                 n_ind_uav += 1;
             }
         }
-        transitions_opt(l, &to_ind_uav[..n_ind_uav]);
         // Flush any prior compute UAV writes into the title's indirect args buffer
         // before PREP_FAST reads `item.args_base` via root SRV (critical on AMD RDNA 1).
-        uav_barrier_all(l);
+        sync_point(list, &to_ind_uav[..n_ind_uav], Wait::TitleArgs);
 
         unsafe {
             l.SetComputeRootSignature(&bufs.prep_fast_root);
@@ -694,7 +690,7 @@ pub(crate) fn flush_batch(
             }
         }
     }
-    transitions_opt(l, &pre_cs_buf[..n_pre_cs]);
+    sync_point(list, &pre_cs_buf[..n_pre_cs], Wait::None);
 
     // Phase 2: All emulated mesh compute dispatches back-to-back.
     crate::cardzones::own(list, "mesh emulation compute");
@@ -797,13 +793,13 @@ pub(crate) fn flush_batch(
             n_srv += 1;
         }
     }
-    transitions_opt(l, &to_srv_buf[..n_srv]);
+    sync_point(list, &to_srv_buf[..n_srv], Wait::None);
 
     // Phase 2.5: Compact non-culled primitive indices into `slot.compact` (`IndexBuffer`
     // + `D3D12_DRAW_INDEXED_ARGUMENTS`) so 60-80% culled triangles never enter IA/VS.
     if use_compact {
         crate::cardzones::own(list, "mesh emulation compact");
-        uav_barrier_all(l);
+        sync_point(list, &[], Wait::Compute);
         let max_compact_indices = ((bufs.compact_bytes - COMPACT_IB_OFFSET) / 4) as u32;
         unsafe {
             l.SetComputeRootSignature(&bufs.compact_root);
@@ -857,7 +853,7 @@ pub(crate) fn flush_batch(
                 n_comp += 1;
             }
         }
-        transitions_opt(l, &to_comp_read[..n_comp]);
+        sync_point(list, &to_comp_read[..n_comp], Wait::None);
     }
 
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
@@ -1002,6 +998,155 @@ pub(crate) fn flush_batch(
     if !tail_om.is_empty() {
         apply_om(list, tail_om);
     }
+}
+
+/// Whether `flush_batch`'s barriers name the stages they order (`LARP_MESH_EMU_SYNC=precise`;
+/// `legacy` or unset: the legacy `ResourceBarrier` transitions and null UAV barriers as before).
+/// A legacy barrier names no stage, so the driver waits for all the work before it, the raster of
+/// earlier batches too: some three drains a flush, about 2,000 flushes a frame on an RX 5500 XT.
+/// Precise, each flush's transitions become one enhanced `Barrier` of buffer barriers whose
+/// stages come from the states (our compute passes write the slots, our vertex shader reads
+/// `output`, indirect draws read `indirect`), and the null UAV barriers become global barriers
+/// from compute (and copies, for the title's arguments) to compute. Ported from LumeGX-RDNA1
+/// `LARP_MESH_RECORDS_SYNC` (`crate::meshrecords::precise_on` there: the street from 12.0 to
+/// 13.5 fps on an RX 5700 XT). The slots' legacy state tracking is kept as it is, so the list's
+/// close still returns them to `COMMON` with legacy transitions.
+pub(crate) fn precise_sync() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = precise_sync_for(std::env::var("LARP_MESH_EMU_SYNC").ok().as_deref());
+        tracing::info!(on, "mesh_emu: barriers that name the stages they order (LARP_MESH_EMU_SYNC=precise)");
+        on
+    })
+}
+
+fn precise_sync_for(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        let v = v.trim();
+        v == "1" || v.eq_ignore_ascii_case("precise")
+    })
+}
+
+/// What a sync point in `flush_batch` waits for besides its transitions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wait {
+    None,
+    /// The title's indirect arguments (written by its compute passes or copies) before a
+    /// compute pass of ours reads them as a shader resource.
+    TitleArgs,
+    /// Our compute passes' unordered access writes before later compute passes.
+    Compute,
+}
+
+type SlotTransition<'a> = Option<(&'a ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>;
+
+/// The transitions `items` and the wait `wait`, legacy or precise ([`precise_sync`]).
+fn sync_point(list: &crate::host::HostList, items: &[SlotTransition], wait: Wait) {
+    if precise_sync() && precise_barriers(list, items, wait) {
+        return;
+    }
+    transitions_opt(&list.list, items);
+    if wait != Wait::None {
+        uav_barrier_all(&list.list);
+    }
+}
+
+/// The enhanced form of a legacy state of a mesh_emu slot buffer: the stages and the accesses
+/// its users in `flush_batch` have. `COMMON` as the state before is the slot's first use in
+/// the list (the tracker's bits are cleared only at close, whose legacy transitions to `COMMON`
+/// finished the earlier list's uses): nothing to wait for. `None`: a state not mapped here.
+fn enhanced_state(state: D3D12_RESOURCE_STATES, before: bool) -> Option<(D3D12_BARRIER_SYNC, D3D12_BARRIER_ACCESS)> {
+    if state == D3D12_RESOURCE_STATE_COMMON {
+        return before.then_some((D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS));
+    }
+    let forms = [
+        (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS),
+        (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+        (D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_BARRIER_SYNC_EXECUTE_INDIRECT, D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT),
+        (D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_BARRIER_SYNC_INDEX_INPUT, D3D12_BARRIER_ACCESS_INDEX_BUFFER),
+        (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_SOURCE),
+        (D3D12_RESOURCE_STATE_COPY_DEST, D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST),
+    ];
+    let mut left = state.0;
+    let mut sync = 0;
+    let mut access = 0;
+    for (s, y, a) in forms {
+        if left & s.0 != 0 {
+            left &= !s.0;
+            sync |= y.0;
+            access |= a.0;
+        }
+    }
+    (left == 0).then_some((D3D12_BARRIER_SYNC(sync), D3D12_BARRIER_ACCESS(access)))
+}
+
+/// [`sync_point`] as one enhanced `Barrier`; false (nothing recorded) if a state has no
+/// enhanced form here, for the legacy path to record instead.
+fn precise_barriers(list: &crate::host::HostList, items: &[SlotTransition], wait: Wait) -> bool {
+    let mut buffers: Vec<D3D12_BUFFER_BARRIER> = Vec::with_capacity(items.len());
+    for &(res, before, after) in items.iter().flatten() {
+        if before == after {
+            continue;
+        }
+        let (Some((sync_before, access_before)), Some((sync_after, access_after))) =
+            (enhanced_state(before, true), enhanced_state(after, false))
+        else {
+            return false;
+        };
+        buffers.push(D3D12_BUFFER_BARRIER {
+            SyncBefore: sync_before,
+            SyncAfter: sync_after,
+            AccessBefore: access_before,
+            AccessAfter: access_after,
+            // SAFETY: a borrowed pointer the barrier never releases; the slot buffers live in
+            // `&'static Buffers`.
+            pResource: unsafe { std::mem::transmute_copy(res) },
+            Offset: 0,
+            Size: u64::MAX,
+        });
+    }
+    let global = match wait {
+        Wait::None => None,
+        Wait::TitleArgs => Some(D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_COPY.0),
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0),
+            AccessAfter: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
+        }),
+        Wait::Compute => Some(D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0),
+        }),
+    };
+    let mut groups: [std::mem::MaybeUninit<D3D12_BARRIER_GROUP>; 2] = [const { std::mem::MaybeUninit::uninit() }; 2];
+    let mut count = 0usize;
+    if let Some(g) = global.as_ref() {
+        groups[count].write(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: g },
+        });
+        count += 1;
+    }
+    if !buffers.is_empty() {
+        groups[count].write(D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_BUFFER,
+            NumBarriers: buffers.len() as u32,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pBufferBarriers: buffers.as_ptr() },
+        });
+        count += 1;
+    }
+    if count > 0 {
+        // SAFETY: an open list; `groups[..count]` are initialized and point at `global` and
+        // `buffers`, which outlive the call.
+        unsafe {
+            let slice = std::slice::from_raw_parts(groups.as_ptr().cast::<D3D12_BARRIER_GROUP>(), count);
+            list.list7.Barrier(slice);
+        }
+    }
+    true
 }
 
 /// Stack-backed batch transition helper used by `flush_batch` (zero heap allocs).
@@ -2086,6 +2231,35 @@ mod tests {
         for (value, expected) in [(None, None), (Some("1"), None), (Some("2"), Some(2 << 20)), (Some("4"), Some(4 << 20)), (Some("8"), Some(8 << 20)), (Some("1024"), Some(1024 << 20)), (Some("1025"), None)] {
             assert_eq!(mesh_output_size_for(value), expected);
         }
+    }
+
+    #[test]
+    fn precise_sync_switch_and_state_forms() {
+        for (value, on) in [(None, false), (Some("0"), false), (Some("legacy"), false), (Some("1"), true), (Some(" precise "), true), (Some("PRECISE"), true)] {
+            assert_eq!(precise_sync_for(value), on, "{value:?}");
+        }
+        assert_eq!(
+            enhanced_state(D3D12_RESOURCE_STATE_COMMON, true),
+            Some((D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_ACCESS_NO_ACCESS))
+        );
+        assert_eq!(enhanced_state(D3D12_RESOURCE_STATE_COMMON, false), None);
+        assert_eq!(
+            enhanced_state(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false),
+            Some((D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS))
+        );
+        assert_eq!(
+            enhanced_state(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true),
+            Some((D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_ACCESS_SHADER_RESOURCE))
+        );
+        assert_eq!(
+            enhanced_state(COMPACT_READ_STATE, true),
+            Some((
+                D3D12_BARRIER_SYNC(D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_INDEX_INPUT.0),
+                D3D12_BARRIER_ACCESS(D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0 | D3D12_BARRIER_ACCESS_INDEX_BUFFER.0),
+            ))
+        );
+        assert_eq!(enhanced_state(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true), None);
+        assert_eq!(enhanced_state(D3D12_RESOURCE_STATE_GENERIC_READ, true), None);
     }
 
     #[test]
