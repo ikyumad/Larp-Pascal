@@ -431,12 +431,55 @@ fn figures() -> Vec<Figure> {
     out
 }
 
+static SETTINGS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn settings_changed() {
+    SETTINGS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[derive(Default)]
+struct SettingsWatch {
+    epoch: u64,
+    elapsed: f64,
+    next: usize,
+    first: Vec<Figure>,
+}
+
+fn settings_sample(secs: f64, fps: f64, gpu_ms: f64) {
+    static WATCH: Mutex<Option<SettingsWatch>> = Mutex::new(None);
+    let epoch = SETTINGS_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    if epoch == 0 {
+        return;
+    }
+    let mut watch = WATCH.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let w = watch.get_or_insert_with(SettingsWatch::default);
+    if epoch != w.epoch {
+        w.epoch = epoch;
+        w.elapsed = 0.0;
+        w.next = 0;
+        w.first = figures();
+        tracing::info!(epoch, fps, gpu_ms, figures = ?w.first, "upscaler settings: first post-change sample");
+        return;
+    }
+    let milestones = [2.0, 10.0];
+    if w.next >= milestones.len() {
+        return;
+    }
+    w.elapsed += secs;
+    if w.elapsed >= milestones[w.next] {
+        w.next += 1;
+        let now = figures();
+        tracing::info!(epoch, seconds = w.elapsed, fps, gpu_ms, changes = %changes(&w.first, &now), "upscaler settings: post-change memory and frame timing");
+    }
+}
+
 /// Once a second, from the frame line: the second's frame rate, wait for
 /// the card of a frame and draws a frame.
 pub(crate) fn second(secs: f64, fps: f64, gpu_ms: f64, draws: f64) {
     if !enabled() {
         return;
     }
+    settings_sample(secs, fps, gpu_ms);
     static WATCH: Mutex<Option<Watch>> = Mutex::new(None);
     let lines = {
         let mut w = WATCH

@@ -55,6 +55,24 @@ pub(crate) struct IndexView {
     format: u32,
 }
 
+fn valid_index_view(view: IndexView) -> bool {
+    let alignment = match view.format {
+        57 => 2,
+        42 => 4,
+        _ => return false,
+    };
+    view.address != 0 && view.size != 0 && view.address % u64::from(alignment) == 0 && view.size % alignment == 0
+}
+
+#[test]
+fn index_view_uses_legal_format_and_alignment() {
+    assert!(valid_index_view(IndexView { address: 0x1002, size: 6, format: 57 }));
+    assert!(valid_index_view(IndexView { address: 0x1004, size: 12, format: 42 }));
+    assert!(!valid_index_view(IndexView::default()));
+    assert!(!valid_index_view(IndexView { address: 0x1002, size: 12, format: 42 }));
+    assert!(!valid_index_view(IndexView { address: 0x1004, size: 12, format: 28 }));
+}
+
 /// What a depth view does with its texture ([`depth_state`]): writes it
 /// or only tests it, as the legacy state of each
 /// (`crate::host::HostList::uses`).
@@ -401,6 +419,9 @@ pub(crate) struct State {
     /// descriptors since.
     target_views: Vec<crate::descriptor::RtvRecord>,
     depth_view: Option<crate::descriptor::RtvRecord>,
+    /// Cached `(tex_w, tex_h, first_array_slice)` of the current depth target
+    /// when rendering depth-only, for O(1) cascade-selective shadow skipping.
+    depth_shadow_meta: (u32, u32, u32),
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
     /// Reused output for the HUD's projected scissors; avoids one Vec allocation per draw.
@@ -435,6 +456,13 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
+    /// Last `(list.id(), list.mesh_emu_flush_gen())` seen by this state:
+    /// when a deferred emulated mesh batch flushes, root signatures, PSOs,
+    /// and topology changed on `list`.
+    mesh_emu_flush_gen: (u64, u32),
+    /// Last `(list.id(), self.pipeline)` whose emulated mesh PSO/roots were
+    /// registered with `list.keep(...)` and `list.used_pipeline(...)`.
+    mesh_emu_kept: (u64, usize),
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -1773,6 +1801,141 @@ fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
     last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
 }
 
+/// Returns true when a heap-pass slot was NOT written since the last pass,
+/// its previously watched range `[watch.0, watch.1)` now overlaps a GPU-owned
+/// (`taken`) buffer (e.g. a newly sized UAV buffer after a renderer reset,
+/// #3064), and no registered buffer covers that range. Skipping `host.mirror`
+/// and `buffer_copy_watched` for such untouched pre-reset slots avoids
+/// creating/refreshing stale 4 MiB loose windows over GPU-owned memory; if the
+/// title writes the slot again (`was_written == true`), it mirrors normally.
+fn should_skip_stale_taken_slot(
+    was_written: bool,
+    watch: (u64, u64),
+    touches_taken: impl FnOnce() -> bool,
+    has_registered: impl FnOnce() -> bool,
+) -> bool {
+    if was_written || watch.1 <= watch.0 {
+        return false;
+    }
+    touches_taken() && !has_registered()
+}
+
+#[cfg(test)]
+mod stale_taken_slot_tests {
+    use super::{Picked, Picks, should_skip_stale_taken_slot};
+    use std::sync::Arc;
+
+    #[test]
+    fn skips_untouched_slot_overlapping_taken_without_registered_buffer() {
+        assert!(should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || false));
+    }
+
+    #[test]
+    fn preserves_actively_written_slot_without_checking_taken() {
+        let mut checked_taken = false;
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            true,
+            (0x1000, 0x2000),
+            || {
+                checked_taken = true;
+                true
+            },
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_taken);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn preserves_slot_when_registered_buffer_covers_range() {
+        assert!(!should_skip_stale_taken_slot(false, (0x1000, 0x2000), || true, || true));
+    }
+
+    #[test]
+    fn preserves_slot_when_range_does_not_touch_taken_without_locking_buffers() {
+        let mut checked_reg = false;
+        let skip = should_skip_stale_taken_slot(
+            false,
+            (0x1000, 0x2000),
+            || false,
+            || {
+                checked_reg = true;
+                false
+            },
+        );
+        assert!(!skip);
+        assert!(!checked_reg);
+    }
+
+    #[test]
+    fn skipped_slot_keeps_its_watch_without_retaining_a_copy_and_rechecks_on_rewrite_or_registration() {
+        let mut picks = Picks::<u32>::default();
+        let watch = (0x3000, 0x4000);
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        assert_eq!(picks.published_spans().len(), 1);
+        for _ in 0..2 {
+            assert!(picks.defer_taken(7, false, |from, to| (from, to) == watch, |_, _| false, || unreachable!()));
+            assert!(picks.published_spans().is_empty());
+            assert_eq!(picks.views, 0);
+            assert_eq!(picks.slots[&7].watch, watch);
+        }
+        assert!(!picks.defer_taken(7, true, |_, _| unreachable!(), |_, _| unreachable!(), || unreachable!()));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| true, || unreachable!()));
+    }
+
+    #[test]
+    fn table_backed_placed_slot_defers_only_while_the_record_still_names_a_live_placed_buffer() {
+        let watch = (0x3000, 0x4000);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: None, watch, entry: Some(4) }));
+        assert!(picks.by_entry.contains(&(4, 7)));
+        assert!(picks.defer_taken(7, false, |_, _| true, |_, _| false, || true));
+        assert!(!picks.defer_taken(7, false, |_, _| true, |_, _| false, || false));
+        picks.update(7, None);
+        assert!(picks.by_entry.is_empty());
+        assert!(picks.by_watch.is_empty());
+    }
+
+    #[test]
+    fn released_taken_range_names_the_deferred_slot_on_the_next_incremental_pass() {
+        // The shadow table row can already be gone when the title releases the ownership range.
+        let start = 0x5771_0000_2000usize;
+        let watch = (start as u64 - 16, start as u64 + 32);
+        let mut picks = Picks::<u32>::default();
+        picks.update(7, Some(Picked { copy: Some((Arc::new(1), watch.0, watch.1)), watch, entry: None }));
+        picks.update(8, Some(Picked { copy: None, watch: (watch.1, watch.1 + 32), entry: None }));
+        assert!(crate::regions::take(start, 16));
+        let taken = |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize);
+        assert!(picks.defer_taken(
+            7,
+            false,
+            taken,
+            |from, to| crate::shadow::has_registered(from, to - from),
+            || unreachable!(),
+        ));
+        assert!(picks.published_spans().is_empty());
+        let seq = crate::descriptor::stage::seq();
+        crate::wcheap::released(start, 0);
+        let changes = crate::descriptor::stage::changes_in(seq, crate::descriptor::stage::seq()).unwrap();
+        let mut slots = Vec::new();
+        picks.name_changed(&mut slots, changes);
+        assert_eq!(slots, [7]);
+        for slot in slots {
+            if !picks.defer_taken(slot, false, taken, |_, _| unreachable!(), || unreachable!()) {
+                picks.update(slot, Some(Picked { copy: Some((Arc::new(2), watch.0, watch.1)), watch, entry: None }));
+            }
+        }
+        let spans = picks.published_spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!((*spans[0].0, spans[0].1, spans[0].2), (2, watch.0, watch.1));
+    }
+}
+
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
 /// pass ([`Picks`]). A heap's entry is dropped with the heap
 /// ([`forget_heap`]). Without that, entries for destroyed heaps outlive them
@@ -1801,6 +1964,44 @@ fn forget_heap_at(host_ptr: usize) {
 }
 
 impl<T> Picks<T> {
+    /// An untouched placed view over GPU-owned memory keeps its watch for the next
+    /// change or release, but no copy for the heap pass to refresh.
+    fn defer_taken(
+        &mut self,
+        slot: u32,
+        written: bool,
+        touches_taken: impl FnOnce(u64, u64) -> bool,
+        has_registered: impl FnOnce(u64, u64) -> bool,
+        live_table_placed: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(pick) = self.slots.get(&slot) else { return false };
+        let (from, to) = pick.watch;
+        if !should_skip_stale_taken_slot(written, pick.watch, || touches_taken(from, to), || has_registered(from, to)) {
+            return false;
+        }
+        // Large placed addresses can require a table entry. An ended entry or a
+        // resource-backed view must still go through the ordinary mirror path.
+        if pick.entry.is_some() && !live_table_placed() {
+            return false;
+        }
+        if pick.copy.is_some() {
+            self.update(slot, Some(Picked { copy: None, watch: pick.watch, entry: pick.entry }));
+        }
+        true
+    }
+
+    fn name_changed(&self, slots: &mut Vec<u32>, changes: Vec<(u64, u64)>) {
+        if changes.is_empty() {
+            return;
+        }
+        let changes = joined(changes);
+        for (watch, at) in &self.by_watch {
+            if meets(&changes, *watch) {
+                slots.extend(at.iter().copied());
+            }
+        }
+    }
+
     fn take(&mut self, slot: u32) -> Option<Picked<T>> {
         let was = self.slots.remove(&slot)?;
         if let Some(entry) = was.entry {
@@ -2499,6 +2700,7 @@ impl State {
             targets_set,
             target_views,
             depth_view,
+            depth_shadow_meta,
             viewports,
             scissors,
             hud_scissors,
@@ -2516,6 +2718,8 @@ impl State {
             host_roots,
             sent: _,
             host_heaps,
+            mesh_emu_flush_gen,
+            mesh_emu_kept,
             heap_tables,
             dynamic,
             held,
@@ -2560,6 +2764,7 @@ impl State {
         *targets_set = false;
         target_views.reuse();
         *depth_view = None;
+        *depth_shadow_meta = (0, 0, 0);
         viewports.reuse();
         scissors.reuse();
         hud_scissors.reuse();
@@ -2578,6 +2783,8 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
+        *mesh_emu_flush_gen = (0, 0);
+        *mesh_emu_kept = (0, 0);
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -2877,6 +3084,7 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        list.flush_mesh_emu();
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
         self.depth_handle = depth;
@@ -2933,13 +3141,27 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        self.depth_shadow_meta = (0, 0, 0);
         let dsv = self.depth_view.and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             self.depth = record.resource as usize;
-            self.depth_state = depth_state(texture, record.depth_desc().as_ref());
+            let dsv_desc = record.depth_desc();
+            self.depth_state = depth_state(texture, dsv_desc.as_ref());
+            if self.targets.is_empty() {
+                // SAFETY: live host texture.
+                let td = unsafe { texture.GetDesc() };
+                let first_slice = dsv_desc
+                    .as_ref()
+                    .filter(|d| {
+                        d.ViewDimension
+                            == windows::Win32::Graphics::Direct3D12::D3D12_DSV_DIMENSION_TEXTURE2DARRAY
+                    })
+                    .map_or(0, |d| unsafe { d.Anonymous.Texture2DArray.FirstArraySlice });
+                self.depth_shadow_meta = (td.Width as u32, td.Height, first_slice);
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            Some(host.dsv(texture, record.depth_desc().as_ref()))
+            Some(host.dsv(texture, dsv_desc.as_ref()))
         });
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
@@ -2984,7 +3206,9 @@ impl State {
     }
 
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
-        if self.cache_viewports(viewports) {
+        if self.cache_viewports(viewports)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec()))
+        {
             crate::draw::viewports(list, viewports);
         }
     }
@@ -2999,7 +3223,9 @@ impl State {
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
-        if self.cache_scissors(rects) {
+        if self.cache_scissors(rects)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Scissors(rects.to_vec()))
+        {
             crate::draw::scissors(list, rects);
         }
     }
@@ -3015,7 +3241,9 @@ impl State {
     }
 
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
-        if self.cache_blend_factor(factor) {
+        if self.cache_blend_factor(factor)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::BlendFactor(factor.copied()))
+        {
             crate::draw::blend_factor(list, factor);
         }
     }
@@ -3029,7 +3257,9 @@ impl State {
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
-        if self.cache_stencil_ref(reference) {
+        if self.cache_stencil_ref(reference)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::StencilRef(reference))
+        {
             crate::draw::stencil_ref(list, reference);
         }
     }
@@ -3045,7 +3275,9 @@ impl State {
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
-        if self.cache_depth_bounds(min, max) {
+        if self.cache_depth_bounds(min, max)
+            && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::DepthBounds(min, max))
+        {
             crate::draw::depth_bounds(list, min, max);
         }
     }
@@ -3314,6 +3546,9 @@ impl State {
     /// nothing. False if the index buffer has no host copy (the draw is
     /// dropped).
     fn input_buffers(&mut self, list: &HostList, slots: u32, indexed: bool) -> bool {
+        if indexed && !valid_index_view(self.index) {
+            return false;
+        }
         let l = &list.list;
         // Before the finds: a change they do not see moves the count after.
         let at = (list.refresh_key(), crate::descriptor::stage::seq(), crate::frame::current());
@@ -3458,26 +3693,63 @@ impl State {
     /// descriptors its tables hold.
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
+    /// Invalidates cached root/PSO/topology state if a deferred `mesh_emu`
+    /// batch flushed commands into `list` since our last draw/dispatch.
+    fn sync_mesh_emu_flush(&mut self, list: &HostList) {
+        let now = (list.id(), list.mesh_emu_flush_gen());
+        if self.mesh_emu_flush_gen != now {
+            let same_list = self.mesh_emu_flush_gen.0 == now.0;
+            self.mesh_emu_flush_gen = now;
+            if same_list {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.input_index = None;
+                self.sent.begin(false);
+                self.sent.begin(true);
+                if self.topology_set && self.topology != 4 {
+                    let t = self.topology;
+                    self.topology_set = false;
+                    self.set_topology(list, t);
+                }
+            }
+        }
+    }
+
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        self.bind_inner(list, p, &p.pso, &p.root, &p.stages, compute, compute)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bind_inner(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pso: &ID3D12PipelineState,
+        root_sig: &ID3D12RootSignature,
+        stages: &[crate::pipeline::host::Stage],
+        compute_title: bool,
+        compute_host: bool,
+    ) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
         let _memo = crate::descriptor::host::copy_memo()
             .then(|| crate::descriptor::host::memo_scope(std::ptr::from_ref(list) as usize));
+        self.sync_mesh_emu_flush(list);
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
-            crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
+        if compute_host || crate::cardzones::draws_by_pipeline() {
+            crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
         }
         let l = &list.list;
         CAST_USE.with_borrow_mut(CastUse::clear);
         #[cfg(feature = "diagnostics")]
-        self.watch_picks(p, compute);
+        self.watch_picks(p, compute_title);
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
@@ -3499,29 +3771,29 @@ impl State {
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
-        let root = p.root.as_raw() as usize;
-        self.bind_root_if_changed(compute, root, || {
+        let root = root_sig.as_raw() as usize;
+        self.bind_root_if_changed(compute_host, root, || {
             // SAFETY: an open list and a live root signature.
             unsafe {
-                if compute {
-                    l.SetComputeRootSignature(&p.root);
+                if compute_host {
+                    l.SetComputeRootSignature(root_sig);
                 } else {
-                    l.SetGraphicsRootSignature(&p.root);
+                    l.SetGraphicsRootSignature(root_sig);
                 }
             }
         });
         // By host object: a title pipeline released and another made at its
         // address is another host pipeline (the list keeps the old one).
-        if self.host_pipeline != p.pso.as_raw() as usize {
+        if self.host_pipeline != pso.as_raw() as usize {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
-            self.host_pipeline = p.pso.as_raw() as usize;
+            unsafe { l.SetPipelineState(pso) };
+            self.host_pipeline = pso.as_raw() as usize;
             list.used_pipeline(&p.name);
             // The title may release the pipeline before it submits the list.
-            list.keep(&p.pso);
-            list.keep(&p.root);
+            list.keep(pso);
+            list.keep(root_sig);
         }
-        for stage in &p.stages {
+        for stage in stages {
             let t = stage.translated();
             let plan = &stage.plan;
             // Diagnostics, with the fed heap's check: what the stage's roots
@@ -3553,7 +3825,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
-                match self.table_lists(list, t, plan, compute, &mut made) {
+                match self.table_lists(list, t, plan, compute_title, &mut made) {
                     Some(view) => Some(view),
                     None => {
                         made.clear();
@@ -3566,7 +3838,7 @@ impl State {
                 if !plan.table_used.is_empty() {
                     crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::LIST_NONE, 1);
                 }
-                self.sampler_tables(list, &plan.table_used, compute);
+                self.sampler_tables(list, &plan.table_used, compute_title);
                 None
             };
             #[cfg(feature = "diagnostics")]
@@ -3588,7 +3860,7 @@ impl State {
                 // by address written (every one was, each list: GBs a frame compared on the
                 // CPU).
                 let writes = writes && t.stores_by_address;
-                let Some(ready) = self.memory_ready(list, compute, writes) else {
+                let Some(ready) = self.memory_ready(list, compute_title, writes) else {
                     once!("draw: dropped, its shader reads title memory by address and no view heap holds its views");
                     return false;
                 };
@@ -3602,7 +3874,7 @@ impl State {
                 values.resize(dwords as usize, 0);
                 for u in &t.host.user_data {
                     if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
-                        let roots = if compute { &self.compute } else { &self.graphics };
+                        let roots = if compute_title { &self.compute } else { &self.graphics };
                         values[u.index as usize] = view_bias(roots, &self.upload_blocks, u.slot, |a| {
                             self.memo.find(a, 1, Asker::ViewBias)
                         });
@@ -3610,7 +3882,7 @@ impl State {
                     }
                     if let RootType::Other(kind) = u.root {
                         values[u.index as usize] =
-                            self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
+                            self.host_word(compute_title, kind, u.slot, u.dword, memory.as_ref());
                         continue;
                     }
                     let listed = made
@@ -3618,11 +3890,11 @@ impl State {
                         .find(|m| m.0 == u.slot && u.root == RootType::Table);
                     values[u.index as usize] = match listed {
                         Some(&(_, offset)) => offset,
-                        None => self.user_value(compute, u.slot, u.root, u.dword),
+                        None => self.user_value(compute_title, u.slot, u.root, u.dword),
                     };
                 }
                 // SAFETY: an open list; `values` covers the parameter.
-                unsafe { self.sent.constants(list, compute, param, &values) };
+                unsafe { self.sent.constants(list, compute_host, param, &values) };
                 self.scratch.values = values;
             }
             self.scratch.made = made;
@@ -3635,7 +3907,7 @@ impl State {
                         if let Some(m) = &memory {
                             // SAFETY: an open list; the directory lives as
                             // long as the process and the list holds it.
-                            unsafe { self.sent.set(list, compute, param, Arg::Srv, m.directory) };
+                            unsafe { self.sent.set(list, compute_host, param, Arg::Srv, m.directory) };
                         }
                         continue;
                     }
@@ -3644,14 +3916,14 @@ impl State {
                         // query traces (`crate::rt`).
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
-                            .and_then(|(slot, dword)| self.structure_view_address(compute, slot, dword));
+                            .and_then(|(slot, dword)| self.structure_view_address(compute_title, slot, dword));
                         let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
                             return false;
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
                         arrays[k as usize] = Some(array);
                         // SAFETY: an open list; the structure lives while the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) };
+                        unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) };
                         continue;
                     }
                     if srv && slot == larp_shader::emit::SLOT_TABLES {
@@ -3660,7 +3932,7 @@ impl State {
                         if let Some(handle) = list_view {
                             // SAFETY: an open list; the slot is in the bound
                             // view heap and the list holds the chunk.
-                            unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
+                            unsafe { self.sent.set(list, compute_host, param, Arg::Table, handle.ptr) };
                         }
                         continue;
                     }
@@ -3670,7 +3942,8 @@ impl State {
                         match self.heap_buffers(list) {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
+                            None if p.mesh_emu.is_some() => return false,
                             None => once!("view heap: a shader picks buffers from one that is not set"),
                         }
                         continue;
@@ -3681,17 +3954,22 @@ impl State {
                         // title's view, which the shader adds to its offsets.
                         match self.view_shifts(list) {
                             // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute, param, Arg::Srv, gpu) },
+                            Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
+                            None if p.mesh_emu.is_some() => return false,
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
                         continue;
                     }
-                    let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
+                    let Some(&Root::View(address, size)) = self.roots_ref(compute_title).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
                         // A root view left unset is undefined: zeros.
-                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute) {
+                        if srv && !root_srv_at(&mut self.sent, list, None, param, compute_host) {
                             return false;
+                        }
+                        if !srv && p.mesh_emu.is_some() {
+                            let Some(gpu) = crate::shadow::zeros() else { return false; };
+                            unsafe { self.sent.set(list, compute_host, param, Arg::Cbv, gpu) };
                         }
                         continue;
                     };
@@ -3700,7 +3978,7 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
-                        if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
+                        if !root_srv_at(&mut self.sent, list, gpu, param, compute_host) {
                             return false;
                         }
                         #[cfg(feature = "diagnostics")]
@@ -3713,11 +3991,16 @@ impl State {
                         .upload_view(list, address)
                         .map(|(_, _, gpu, _)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
-                    let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                    let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size));
+                    let gpu = if p.mesh_emu.is_some() { gpu.or_else(crate::shadow::zeros) } else { gpu };
+                    let Some(gpu) = gpu else {
+                        if p.mesh_emu.is_some() {
+                            return false;
+                        }
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
-                    unsafe { self.sent.set(list, compute, param, Arg::Cbv, gpu) };
+                    unsafe { self.sent.set(list, compute_host, param, Arg::Cbv, gpu) };
                 }
             }
             for &(slot, param) in &stage.root_uavs {
@@ -3734,14 +4017,14 @@ impl State {
                     };
                     // SAFETY: an open list; the pool lives as long as the process, the array
                     // while the list holds it.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    unsafe { self.sent.set(list, compute_host, param, Arg::Uav, gpu) };
                     continue;
                 }
                 if slot == larp_shader::emit::sites::SLOT_RT_COUNTS {
                     // Ours: comparison mode's counters (`crate::rt`).
                     let Some(gpu) = crate::rt::counters() else { return false };
                     // SAFETY: an open list; the buffer lives as long as the process.
-                    unsafe { self.sent.set(list, compute, param, Arg::Uav, gpu) };
+                    unsafe { self.sent.set(list, compute_host, param, Arg::Uav, gpu) };
                     continue;
                 }
                 if slot == larp_shader::emit::SLOT_FAULTS {
@@ -3749,11 +4032,11 @@ impl State {
                     if let Some(m) = &memory {
                         // SAFETY: an open list; the buffer lives as long as
                         // the process and the list holds it.
-                        unsafe { self.sent.set(list, compute, param, Arg::Uav, m.faults) };
+                        unsafe { self.sent.set(list, compute_host, param, Arg::Uav, m.faults) };
                     }
                     continue;
                 }
-                let address = match self.roots_ref(compute).get(usize::from(slot)) {
+                let address = match self.roots_ref(compute_title).get(usize::from(slot)) {
                     Some(&Root::View(address, _)) => Some(address),
                     _ => {
                         once!(slot, "root view: a shader writes through one the title did not set");
@@ -3762,7 +4045,7 @@ impl State {
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                if !self.root_uav(list, address, param, compute, writes) {
+                if !self.root_uav(list, address, param, compute_host, writes) {
                     return false;
                 }
                 #[cfg(feature = "diagnostics")]
@@ -4045,6 +4328,9 @@ impl State {
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
         let mut slots = host.buffer_changes();
+        let mut written_slots = slots.clone();
+        written_slots.sort_unstable();
+        written_slots.dedup();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
             (1.., Some(changes), Some(entries)) => {
@@ -4053,14 +4339,7 @@ impl State {
                     slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
                 }
                 let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                }
+                picks.name_changed(&mut slots, changes);
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
                 why[2] = (slots.len() - released) as u64;
@@ -4120,6 +4399,22 @@ impl State {
             let swept = (n >= named)
                 .then(|| (host.buffer_changed(index), crate::descriptor::stage::seq(), crate::descriptor::ended_count()));
             let handle = heap.handle(index);
+            let was_written = written_slots.binary_search(&index).is_ok();
+            if picks.defer_taken(
+                index,
+                was_written,
+                |from, to| crate::regions::touches_taken(from as usize, (to - from) as usize),
+                |from, to| crate::shadow::has_registered(from, to - from),
+                || {
+                    matches!(
+                        handle.and_then(crate::descriptor::view),
+                        Some(crate::descriptor::View::Placed(_, resource, _)) if resource[0] == 1
+                    )
+                },
+            ) {
+                continue;
+            }
+            let _before = picks.take(index);
             let view = handle.and_then(|handle| host.mirror(index, handle, true));
             let now = match (&view, handle) {
                 (Some(view), Some(handle)) => {
@@ -4390,6 +4685,7 @@ impl State {
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return;
@@ -4398,6 +4694,7 @@ impl State {
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             once!("ray-tracing structure builder: a stage of the console's is dispatched (its calls are not hooked), not run");
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_why_of(
@@ -4412,6 +4709,7 @@ impl State {
                 "dispatch: dropped, no host pipeline"
             );
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             {
                 crate::pipeline::note_drop(self.pipeline as This);
@@ -4425,6 +4723,7 @@ impl State {
         }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             return;
         }
         let asked = [x, y, z];
@@ -4464,6 +4763,171 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+            && crate::ambient::on(role)
+            && ![x, y, z].contains(&0)
+            && self.ambient(list, p, role)
+        {
+            self.host_roots[1] = 0;
+            self.host_pipeline = 0;
+            self.sent.begin(true);
+        }
+    }
+
+    /// Scene-adaptive indirect-light stand-in (`crate::ambient`) run right after
+    /// `CS_ScreenProbes_TemporalResolve`, `CS_CacheScreenSpaceRadiance`,
+    /// `CS_AccumulateLocalLightInscatteringVolume`, or `CS_SpatialFilterAlpha`.
+    fn ambient(&self, list: &HostList, p: &HostPipeline, role: crate::ambient::Role) -> bool {
+        use crate::ambient::{AIR, ALPHA, DEPTH, LIGHT, MISS_DEPTH, MISS_LIGHT, RADIANCE, Role, Views};
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+            DXGI_FORMAT_R24G8_TYPELESS, DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32G8X24_TYPELESS,
+        };
+        if role == Role::Miss && !crate::ambient::specular_on() {
+            return false;
+        }
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let Some(host_heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        let entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            t.used.iter().find(|u| {
+                u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return None;
+            };
+            let title_handle = table + u64::from(offset) * 4;
+            let view = crate::descriptor::view(title_handle)?;
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Shader(r, _) | View::Unordered(r, ..) => r,
+                _ => return None,
+            };
+            let host = crate::resource::host_resource(resource as This)?;
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            let slot_idx = (offset / 8) as usize;
+            let described = self.table_slots[1]
+                .get(usize::from(slot))
+                .filter(|s| s.table == table)
+                .map_or(Described::None, |s| s.described);
+            let handle = match described {
+                Described::Transient(_) => {
+                    let built = self.built_ref(true, At::Slot(slot));
+                    host_heap.gpu_handle(*built.words.get(slot_idx)?)
+                }
+                Described::Persistent(i) => {
+                    let built = self.built_ref(true, At::Persistent(i));
+                    host_heap.gpu_handle(*built.words.get(slot_idx)?)
+                }
+                Described::None => crate::descriptor::host_gpu_handle(title_handle)?,
+            };
+            Some((desc, handle))
+        };
+        let stencil_view = |view: Option<View>| -> bool {
+            let view = view.map(|v| crate::descriptor::host::placed_texture(&v).unwrap_or(v));
+            match view {
+                Some(View::Shader(_, Some(d))) => {
+                    matches!(crate::resource::pc_format(d[0]), 22 | 47) || (d[1] == 4 && d[6] == 1)
+                }
+                _ => false,
+            }
+        };
+        let stencil_at = |(slot, offset): (u8, u32)| {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                return false;
+            };
+            stencil_view(crate::descriptor::view(table + u64::from(offset) * 4))
+        };
+        let depth_like = |d: &D3D12_RESOURCE_DESC| {
+            d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                && matches!(
+                    d.Format,
+                    DXGI_FORMAT_R32_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT
+                        | DXGI_FORMAT_R32G8X24_TYPELESS
+                        | DXGI_FORMAT_D32_FLOAT_S8X24_UINT
+                        | DXGI_FORMAT_R24G8_TYPELESS
+                        | DXGI_FORMAT_D24_UNORM_S8_UINT
+                )
+        };
+        let at = match role {
+            Role::Resolve => LIGHT,
+            Role::Radiance => RADIANCE,
+            Role::Air => AIR,
+            Role::Alpha => ALPHA,
+            Role::Miss => MISS_LIGHT,
+        };
+        let Some((of, image)) = entry(ResourceType::Uav, at) else {
+            return false;
+        };
+        if role == Role::Miss && crate::ambient::fill_asked() {
+            return crate::ambient::without_depth(list, &Views {
+                image,
+                depth: image,
+                size: [of.Width as u32, of.Height],
+                slices: 1,
+                depth_size: [of.Width as u32, of.Height],
+                history_depth: false,
+            });
+        }
+        let depth = match role {
+            Role::Resolve => {
+                let usual = (!stencil_at(DEPTH)).then(|| entry(ResourceType::Srv, DEPTH)).flatten();
+                usual.or_else(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                        .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                        .find(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width, of.Height))
+                })
+            }
+            Role::Miss => {
+                let usual = (!stencil_at(MISS_DEPTH)).then(|| entry(ResourceType::Srv, MISS_DEPTH)).flatten();
+                let found = usual.or_else(|| {
+                    t.used
+                        .iter()
+                        .filter(|u| u.kind == ResourceType::Srv && u.root == RootType::Table)
+                        .filter(|u| !stencil_at((u.slot, u.table_offset_dwords)))
+                        .filter_map(|u| entry(ResourceType::Srv, (u.slot, u.table_offset_dwords)))
+                        .find(|(d, _)| depth_like(d) && (d.Width, d.Height) == (of.Width * 2, of.Height * 2))
+                });
+                if found.is_none() {
+                    return crate::ambient::without_depth(list, &Views {
+                        image,
+                        depth: image,
+                        size: [of.Width as u32, of.Height],
+                        slices: 1,
+                        depth_size: [of.Width as u32, of.Height],
+                        history_depth: false,
+                    });
+                }
+                found
+            }
+            Role::Radiance | Role::Air | Role::Alpha => Some((of, image)),
+        };
+        let Some((seen, depth)) = depth else {
+            return false;
+        };
+        crate::ambient::after(list, role, &Views {
+            image,
+            depth,
+            size: [of.Width as u32, of.Height],
+            slices: u32::from(of.DepthOrArraySize),
+            depth_size: [seen.Width as u32, seen.Height],
+            history_depth: role == Role::Resolve
+                && (depth_like(&seen) || seen.Format == DXGI_FORMAT_R32_FLOAT)
+                && (seen.Width, seen.Height) == (of.Width, of.Height)
+                && seen.SampleDesc.Count == 1 && of.SampleDesc.Count == 1
+                && seen.DepthOrArraySize == 1 && of.DepthOrArraySize == 1,
+        })
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -5259,6 +5723,22 @@ impl State {
         } else {
             x
         };
+        // Emulated mesh path (direct DispatchMesh / DispatchMeshX).
+        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+            && p.mesh_emu.is_some()
+        {
+            let p = self.quad_pipeline(p);
+            if p.mesh_emu.is_some() {
+                if self.is_shadow_mesh_pass() {
+                    crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+                let ran = self.dispatch_mesh_emulated(list, p, x);
+                self.queried(list, ran);
+                return;
+            }
+        }
+        list.flush_mesh_emu();
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
         let ran = self.prepare_for(list, false, true)
@@ -5290,9 +5770,1015 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
+    }
+
+    /// Optional performance knob (`LARP_SKIP_SHADOW_MESH`):
+    /// - `0` / unset: keep all emulated shadow mesh draws.
+    /// - `1` / `all`: skip all emulated mesh passes into square depth-only shadow targets.
+    /// - `far` / `smart` (or `keep=N`): keep near cascades `0..N` (default `N=2`, i.e.
+    ///   character/vehicle/nearby shadows) and skip distant cascades `>= N`.
+    fn is_shadow_mesh_pass(&self) -> bool {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Policy {
+            KeepAll,
+            SkipAll,
+            KeepNear(u32),
+        }
+        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
+        let policy = *POLICY.get_or_init(|| {
+            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
+                return Policy::KeepAll;
+            };
+            let v = raw.trim().to_ascii_lowercase();
+            match v.as_str() {
+                "" | "0" | "off" | "false" | "none" => Policy::KeepAll,
+                "1" | "all" | "true" | "on" => Policy::SkipAll,
+                "far" | "near" | "smart" => Policy::KeepNear(2),
+                _ => {
+                    if let Some(n) = v
+                        .strip_prefix("keep=")
+                        .or_else(|| v.strip_prefix("near="))
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        if n == 0 {
+                            Policy::SkipAll
+                        } else {
+                            Policy::KeepNear(n)
+                        }
+                    } else {
+                        Policy::KeepAll
+                    }
+                }
+            }
+        });
+        if policy == Policy::KeepAll {
+            return false;
+        }
+        if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
+            return false;
+        }
+        let Some(vp) = self.viewports.first() else {
+            return false;
+        };
+        if !(vp.Width > 0.0 && vp.Width == vp.Height) {
+            return false;
+        }
+        let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
+        let cascade_idx = if first_slice > 0 {
+            first_slice
+        } else if tex_w > 0
+            && tex_h > 0
+            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
+        {
+            let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
+            let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
+            let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
+            row.saturating_mul(cols).saturating_add(col)
+        } else {
+            0
+        };
+        let skip = match policy {
+            Policy::KeepAll => false,
+            Policy::SkipAll => true,
+            Policy::KeepNear(keep) => cascade_idx >= keep,
+        };
+        // One-time diagnostic summary so we can verify exact cascade layout in logs.
+        static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if !DIAG_DONE.load(Ordering::Relaxed) {
+            static DIAG_LOCK: std::sync::Mutex<(u64, std::collections::BTreeMap<(u32, u32, u32, u32, u32, u32), (u64, u64)>)> =
+                std::sync::Mutex::new((0, std::collections::BTreeMap::new()));
+            if let Ok(mut g) = DIAG_LOCK.try_lock() {
+                g.0 += 1;
+                let key = (
+                    tex_w,
+                    tex_h,
+                    first_slice,
+                    vp.TopLeftX.round().max(0.0) as u32,
+                    vp.TopLeftY.round().max(0.0) as u32,
+                    vp.Width.round().max(0.0) as u32,
+                );
+                let entry = g.1.entry(key).or_insert((0, 0));
+                entry.0 += 1;
+                if skip {
+                    entry.1 += 1;
+                }
+                if g.0 >= 40_000 && !DIAG_DONE.swap(true, Ordering::Relaxed) {
+                    let mut parts = Vec::new();
+                    for ((tw, th, sl, vx, vy, vw), (tot, sk)) in &g.1 {
+                        parts.push(format!(
+                            "tex={tw}x{th}[s{sl}] vp=({vx},{vy},{vw}x{vw}): {sk}/{tot} skipped"
+                        ));
+                    }
+                    tracing::warn!("shadow_mesh_policy summary (first 40k draws): {}", parts.join("; "));
+                    g.1.clear();
+                }
+            }
+        }
+        skip
+    }
+
+    /// Ensures shader-visible descriptor heaps are bound on `list` before
+    /// queuing a batched emulated mesh draw. Flushes any open batch first if
+    /// the title switched descriptor heaps.
+    fn ensure_mesh_emu_heaps(&mut self, list: &HostList) {
+        if list.pass_state_left() {
+            list.flush_mesh_emu();
+            self.set_again(list);
+        }
+        if self.host_heaps != self.heaps {
+            list.flush_mesh_emu();
+            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
+                .heaps
+                .iter()
+                .filter(|&&h| h != 0)
+                .filter_map(|&h| crate::descriptor::heap(h as This).host())
+                .map(|h| Some(h.heap.clone()))
+                .collect();
+            heaps.iter().flatten().for_each(|h| list.keep(h));
+            // SAFETY: an open list and shader-visible heaps.
+            unsafe { list.list.SetDescriptorHeaps(&heaps) };
+            self.host_heaps = self.heaps;
+            self.host_roots = [0; 2];
+        }
+    }
+
+    fn mesh_emu_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
+        let t = stage.translated();
+        !t.stores
+            && !t.stores_images
+            && stage.root_uavs.is_empty()
+            && !stage.plan.memory
+            && !stage.plan.structures
+            && !stage.heap_structures
+            && !stage.walks_listed
+    }
+
+    /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
+    /// bindings for one read-only shader stage so it can be replayed inside a
+    /// 3-phase batched emulated mesh flush.
+    fn resolve_stage_for_batch(
+        &mut self,
+        list: &HostList,
+        stage: &crate::pipeline::host::Stage,
+    ) -> Option<crate::mesh_emu::ResolvedStage> {
+        let t = stage.translated();
+        let plan = &stage.plan;
+        if stage.walks_listed {
+            crate::rt::walks_bound(&stage.shader.hash);
+        }
+        if stage.heap_structures && !crate::rt::heap_structures(list, &stage.shader.hash) {
+            return None;
+        }
+        if plan.memory && !plan.structures {
+            crate::rt::walks_unbuilt(&stage.shader.hash);
+        }
+        STORES.set(false);
+        let mut made = std::mem::take(&mut self.scratch.made);
+        made.clear();
+        let list_view = if plan.lists {
+            match self.table_lists(list, t, plan, false, &mut made) {
+                Some(view) => Some(view),
+                None => {
+                    made.clear();
+                    made.push((0, u32::MAX));
+                    None
+                }
+            }
+        } else {
+            self.sampler_tables(list, &plan.table_used, false);
+            None
+        };
+        STORES.set(true);
+        if made.iter().any(|m| m.1 == u32::MAX) {
+            self.scratch.made = made;
+            return None;
+        }
+        let memory = if plan.memory {
+            let Some(ready) = self.memory_ready(list, false, false) else {
+                self.scratch.made = made;
+                return None;
+            };
+            Some(ready)
+        } else {
+            None
+        };
+        let user_data = stage.user_data.map(|(param, dwords)| {
+            let mut values = crate::mesh_emu::InlineList::<u32, 16>::with_zeros(dwords as usize);
+            let slice = values.as_mut_slice();
+            for u in &t.host.user_data {
+                if u.root == RootType::Other(larp_shader::emit::USER_VIEW_BIAS) {
+                    slice[u.index as usize] = view_bias(&self.graphics, &self.upload_blocks, u.slot, |a| {
+                        self.memo.find(a, 1, Asker::ViewBias)
+                    });
+                    continue;
+                }
+                if let RootType::Other(kind) = u.root {
+                    slice[u.index as usize] =
+                        self.host_word(false, kind, u.slot, u.dword, memory.as_ref());
+                    continue;
+                }
+                let listed = made.iter().find(|m| m.0 == u.slot && u.root == RootType::Table);
+                slice[u.index as usize] = match listed {
+                    Some(&(_, offset)) => offset,
+                    None => self.user_value(false, u.slot, u.root, u.dword),
+                };
+            }
+            (param, values)
+        });
+        self.scratch.made = made;
+
+        let mut views = crate::mesh_emu::InlineList::<(u32, u8, u64), 8>::new();
+        for (stage_views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
+            for &(slot, param) in stage_views {
+                if srv && slot == larp_shader::emit::SLOT_MEMORY {
+                    if let Some(m) = &memory {
+                        views.push((param, 1, m.directory));
+                    }
+                    continue;
+                }
+                if srv && larp_shader::emit::sites::is_rtas_slot(slot) {
+                    let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
+                    let title = plan.structure_user[k as usize]
+                        .and_then(|(s, d)| self.structure_view_address(false, s, d));
+                    let Some((gpu, _)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                        return None;
+                    };
+                    views.push((param, 1, gpu));
+                    continue;
+                }
+                if srv && slot == larp_shader::emit::SLOT_TABLES {
+                    if let Some(handle) = list_view {
+                        views.push((param, 2, handle.ptr));
+                    }
+                    continue;
+                }
+                if srv && slot == larp_shader::emit::SLOT_STRIDES {
+                    let gpu = self.heap_buffers(list)?;
+                    views.push((param, 1, gpu));
+                    continue;
+                }
+                if srv && slot == larp_shader::emit::SLOT_SHIFTS {
+                    let gpu = self.view_shifts(list)?;
+                    views.push((param, 1, gpu));
+                    continue;
+                }
+                let Some(&Root::View(address, size)) = self.roots_ref(false).get(usize::from(slot)) else {
+                    let gpu = crate::shadow::zeros()?;
+                    views.push((param, u8::from(srv), gpu));
+                    continue;
+                };
+                if srv {
+                    let gpu = self
+                        .root_srv(list, address, size, plan.biased(slot))
+                        .or_else(crate::shadow::zeros)?;
+                    views.push((param, 1, gpu));
+                    continue;
+                }
+                let block = self
+                    .upload_view(list, address)
+                    .map(|(_, _, gpu, _)| gpu)
+                    .filter(|gpu| gpu % 256 == 0);
+                let gpu = block.or_else(|| root_view(list, &mut self.memo, address, size))
+                    .or_else(crate::shadow::zeros)?;
+                views.push((param, 0, gpu));
+            }
+        }
+        Some(crate::mesh_emu::ResolvedStage { user_data, views })
+    }
+
+    /// Binds the graphics half of an emulated mesh pipeline (unpack VS +
+    /// optional title PS), marks targets used, binds `slot.output` at
+    /// `t0, space 3`, and sets triangle-list topology.
+    fn bind_emulated_gfx(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        output_va: u64,
+    ) -> bool {
+        if !self.bind_inner(list, p, &p.pso, &p.root, &p.stages, false, false) {
+            return false;
+        }
+        self.targets_used(list);
+        // SAFETY: an open list with `p.root` bound.
+        unsafe {
+            self.sent.set(list, false, emu.gfx_srv_param, Arg::Srv, output_va);
+            list.list.IASetPrimitiveTopology(
+                windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            );
+        }
+        true
+    }
+
+    /// Runs a direct `DispatchMesh(x, 1, 1)` through the 3-phase batched (or
+    /// immediate fallback) compute + unpack-VS mesh emulation path.
+    fn dispatch_mesh_emulated(&mut self, list: &HostList, p: &HostPipeline, total: u32) -> bool {
+        let Some(emu) = p.mesh_emu.as_ref() else {
+            return false;
+        };
+        let Some(bufs) = crate::mesh_emu::buffers() else {
+            return false;
+        };
+        if total == 0 {
+            return true;
+        }
+        self.sync_mesh_emu_flush(list);
+        let cap = bufs.group_cap(emu.info.group_bytes());
+        if cap == 0 {
+            return false;
+        }
+        if let Some(fast) = emu.fast.as_ref()
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe)
+        {
+            let fast_cap = bufs.fast_group_cap(&emu.info);
+            if fast_cap != 0 {
+                return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+            }
+        }
+        let batching = crate::mesh_emu::batch_enabled();
+        let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+
+        if can_batch {
+            self.ensure_mesh_emu_heaps(list);
+            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
+                return false;
+            };
+            let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
+            for stage in &p.stages {
+                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
+                    return false;
+                };
+                gfx_bindings.push(resolved);
+            }
+            self.targets_used(list);
+            let kept_key = (list.id(), self.pipeline);
+            if self.mesh_emu_kept != kept_key {
+                self.mesh_emu_kept = kept_key;
+                list.used_pipeline(&p.name);
+                list.keep(&emu.cs_pso);
+                list.keep(&emu.cs_root);
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
+            if total <= cap {
+                let slot = bufs.next_slot();
+                list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
+                    slot_index: slot.index,
+                    direct_groups: total,
+                    direct_base: 0,
+                    args_base: 0,
+                    args_off: 0,
+                    cap,
+                    max_primitives: emu.info.max_primitives,
+                    group_bytes: emu.info.group_bytes(),
+                    cs_pso: emu.cs_pso.clone(),
+                    cs_root: emu.cs_root.clone(),
+                    cs_uav_param: emu.cs_uav_param,
+                    cs_base_param: emu.cs_base_param,
+                    cs_map_param: emu.cs_map_param,
+                    cs_binding,
+                    gfx_pso: p.pso.clone(),
+                    gfx_root: p.root.clone(),
+                    gfx_srv_param: emu.gfx_srv_param,
+                    gfx_bindings,
+                    pre_om: Vec::new(),
+                    dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                });
+            } else {
+                let mut base = 0u32;
+                while base < total {
+                    let count = (total - base).min(cap);
+                    let slot = bufs.next_slot();
+                    list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
+                        slot_index: slot.index,
+                        direct_groups: count,
+                        direct_base: base,
+                        args_base: 0,
+                        args_off: 0,
+                        cap,
+                        max_primitives: emu.info.max_primitives,
+                        group_bytes: emu.info.group_bytes(),
+                        cs_pso: emu.cs_pso.clone(),
+                        cs_root: emu.cs_root.clone(),
+                        cs_uav_param: emu.cs_uav_param,
+                        cs_base_param: emu.cs_base_param,
+                        cs_map_param: emu.cs_map_param,
+                        cs_binding: cs_binding.clone(),
+                        gfx_pso: p.pso.clone(),
+                        gfx_root: p.root.clone(),
+                        gfx_srv_param: emu.gfx_srv_param,
+                        gfx_bindings: gfx_bindings.clone(),
+                        pre_om: Vec::new(),
+                        dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                    });
+                    base += count;
+                }
+            }
+            if batching {
+                crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+            }
+            crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+            crate::mesh_emu::STAT_DIRECT_VERTS
+                .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+
+        // Immediate fallback (e.g. UAV-writing mesh/pixel shaders or batching disabled).
+        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_VERTS
+            .fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+        let l = &list.list;
+        let mut base = 0u32;
+        while base < total {
+            let count = (total - base).min(cap);
+            let slot = bufs.next_slot();
+            if !self.bind_inner(
+                list,
+                p,
+                &emu.cs_pso,
+                &emu.cs_root,
+                std::slice::from_ref(&emu.cs_stage),
+                false,
+                true,
+            ) {
+                return false;
+            }
+            let out_before = list.mesh_emu_take_output(slot.index);
+            crate::mesh_emu::transition(
+                l,
+                &slot.output,
+                out_before,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            );
+            // SAFETY: an open list with `emu.cs_root` bound and live buffers.
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                if let Some(base_param) = emu.cs_base_param {
+                    l.SetComputeRoot32BitConstant(base_param, base, 0);
+                }
+                if let Some(map_param) = emu.cs_map_param {
+                    l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
+                }
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu cs immediate direct slot={} out={:#x} groups={} base={} {}",
+                    slot.index, slot.output_va, count, base, p.name
+                ));
+                l.Dispatch(count, 1, 1);
+            }
+            crate::mesh_emu::transition(
+                l,
+                &slot.output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
+                return false;
+            }
+            // SAFETY: an open list with `p.pso` bound and valid vertex count.
+            unsafe {
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu draw immediate direct slot={} out={:#x} groups={} vertices={} {}",
+                    slot.index, slot.output_va, count, count * emu.info.max_primitives * 3, p.name
+                ));
+                if !crate::mesh_emu::skip_draw() {
+                    l.DrawInstanced(count * emu.info.max_primitives * 3, 1, 0, 0);
+                }
+            }
+            base += count;
+        }
+        if self.topology_set && self.topology != 4 {
+            let t = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, t);
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn dispatch_mesh_fast(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        fast: &crate::pipeline::host::FastMeshPipeline,
+        bufs: &crate::mesh_emu::Buffers,
+        total: u32,
+        cap: u32,
+    ) -> bool {
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+        let l = &list.list;
+        let mut base = 0;
+        while base < total {
+            let count = (total - base).min(cap);
+            let slot = bufs.next_slot();
+            if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
+                return false;
+            }
+            let out_before = list.mesh_emu_take_output(slot.index);
+            let ib_before = list.mesh_emu_take_compact(slot.index);
+            crate::mesh_emu::transitions(l, &[
+                (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            ]);
+            unsafe {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                if let Some(param) = emu.cs_base_param {
+                    l.SetComputeRoot32BitConstant(param, base, 0);
+                }
+                if let Some(param) = emu.cs_map_param {
+                    l.SetComputeRootShaderResourceView(param, bufs.dummy_srv_va);
+                }
+                crate::cardzones::own(list, "mesh fast direct compute");
+                l.Dispatch(count, 1, 1);
+            }
+            crate::mesh_emu::transitions(l, &[
+                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+            ]);
+            if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
+                return false;
+            }
+            self.targets_used(list);
+            let vertices = count * emu.info.max_primitives * 3;
+            unsafe {
+                self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
+                l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
+                l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
+                l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                if !crate::mesh_emu::skip_draw() {
+                    crate::cardzones::own(list, "mesh fast direct raster");
+                    if fast.indexed {
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: slot.compact_va,
+                            SizeInBytes: vertices * 4,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                        self.input_index = None;
+                        l.DrawIndexedInstanced(vertices, 1, 0, 0, 0);
+                    } else {
+                        l.DrawInstanced(vertices, 1, 0, 0);
+                    }
+                }
+            }
+            base += count;
+        }
+        if self.topology_set && self.topology != 4 {
+            let t = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, t);
+        }
+        crate::mesh_emu::STAT_DIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+        crate::benchmark::fast_draw();
+        crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(total), Ordering::Relaxed);
+        crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+        if !fast.used.swap(true, Ordering::Relaxed) {
+            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    fn execute_indirect_mesh_fast(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        fast: &crate::pipeline::host::FastMeshPipeline,
+        bufs: &crate::mesh_emu::Buffers,
+        args_base: u64,
+        args_off: u32,
+        cap: u32,
+        safe_max: u32,
+        stride: u32,
+        count_base: u64,
+        count_off: u32,
+        has_count: u32,
+    ) -> bool {
+        let single = safe_max == 1 && has_count == 0;
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+        let slot = bufs.next_slot();
+        let l = &list.list;
+        crate::mesh_emu::uav_barrier_all(l);
+        let ind_before = list.mesh_emu_take_indirect(slot.index);
+        let out_before = list.mesh_emu_take_output(slot.index);
+        let ib_before = list.mesh_emu_take_compact(slot.index);
+        crate::mesh_emu::transitions(l, &[
+            (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+            (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+        ]);
+        let (base, map) = if single {
+            (0, bufs.dummy_srv_va)
+        } else {
+            let map_before = list.mesh_emu_take_slot_map(slot.index);
+            crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
+        };
+        unsafe {
+            if single {
+                let prep = [cap, emu.info.max_primitives, args_off, 0];
+                l.SetComputeRootSignature(&bufs.prep_fast_root);
+                l.SetPipelineState(&bufs.prep_fast_pso);
+                l.SetComputeRoot32BitConstants(0, 4, prep.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+            } else {
+                let prep = [safe_max, stride, cap, emu.info.max_primitives, args_off, count_off, has_count, 0];
+                l.SetComputeRootSignature(&bufs.prep_root);
+                l.SetPipelineState(&bufs.prep_pso);
+                l.SetComputeRoot32BitConstants(0, 8, prep.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootShaderResourceView(2, count_base);
+                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
+                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
+            }
+            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect prep slot={} single={} {}", slot.index, single, p.name));
+            crate::cardzones::own(list, "mesh fast indirect prepare");
+            l.Dispatch(1, 1, 1);
+        }
+        if !single {
+            crate::mesh_emu::transition(l, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        }
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+        crate::mesh_emu::transition(l, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
+            crate::mesh_emu::transitions(l, &[
+                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+            ]);
+            return false;
+        }
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+            l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+            if let Some(param) = emu.cs_base_param {
+                l.SetComputeRoot32BitConstant(param, base, 0);
+            }
+            if let Some(param) = emu.cs_map_param {
+                l.SetComputeRootShaderResourceView(param, map);
+            }
+            crate::mesh_emu::note_dred(list, || format!("mesh fast indirect compute slot={} {}", slot.index, p.name));
+            crate::cardzones::own(list, "mesh fast indirect compute");
+            l.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, 0, None, 0);
+        }
+        crate::mesh_emu::transitions(l, &[
+            (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+            (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+        ]);
+        if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
+            return false;
+        }
+        self.targets_used(list);
+        unsafe {
+            self.sent.set(list, false, fast.gfx_srv_param, Arg::Srv, slot.output_va);
+            l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, base, 0);
+            l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, map);
+            l.IASetPrimitiveTopology(windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            if !crate::mesh_emu::skip_draw() {
+                crate::mesh_emu::note_dred(list, || format!("mesh fast indirect raster slot={} {}", slot.index, p.name));
+                crate::cardzones::own(list, "mesh fast indirect raster");
+                if fast.indexed {
+                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: slot.compact_va,
+                        SizeInBytes: cap * emu.info.max_primitives * 12,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    }));
+                    self.input_index = None;
+                    l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
+                } else {
+                    l.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, crate::mesh_emu::INDIRECT_DRAW_OFFSET, None, 0);
+                }
+            }
+        }
+        if self.topology_set && self.topology != 4 {
+            let t = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, t);
+        }
+        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+        crate::benchmark::fast_draw();
+        if !fast.used.swap(true, Ordering::Relaxed) {
+            tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast indirect executed");
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Runs an indirect `DispatchMesh` through `PREP_FAST`/`PREP` CS ->
+    /// indirect compute dispatch -> indirect `DrawInstanced`, using 3-phase
+    /// 32-draw batching for `single_fast` read-only draws.
+    #[allow(clippy::too_many_arguments)]
+    fn execute_indirect_mesh_emulated(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        stride: u32,
+        max: u32,
+        args: &std::sync::Arc<crate::shadow::Shadow>,
+        arguments: u64,
+        counter: Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>,
+    ) -> bool {
+        let Some(emu) = p.mesh_emu.as_ref() else {
+            return false;
+        };
+        let Some(bufs) = crate::mesh_emu::buffers() else {
+            return false;
+        };
+        if max == 0 {
+            return true;
+        }
+        if stride < 4 || stride % 4 != 0 || arguments % 4 != 0
+            || args.offset_in(arguments).is_none()
+            || counter.as_ref().is_some_and(|(c, address)| {
+                address % 4 != 0 || c.offset_in(*address).is_none() || c.left(*address) < 4
+            })
+        {
+            return false;
+        }
+        let cap = bufs.group_cap(emu.info.group_bytes());
+        if cap == 0 {
+            return false;
+        }
+        self.sync_mesh_emu_flush(list);
+        let args_gpu = args.gpu(arguments);
+        let args_base = args_gpu & !15;
+        let args_off = (args_gpu - args_base) as u32;
+        let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
+        if safe_max == 0 {
+            return true;
+        }
+        let len = u64::from(stride) * u64::from(safe_max - 1) + 4;
+        args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
+        list.keep(&args.buffer);
+
+        let single_fast = safe_max == 1 && counter.is_none();
+        let (count_base, count_off, has_count) = if let Some((c, c_addr)) = &counter {
+            c.refresh(list, *c_addr, 4, Ask::sized(Who::Indirect, 4));
+            list.keep(&c.buffer);
+            let c_gpu = c.gpu(*c_addr);
+            let c_base = c_gpu & !15;
+            (c_base, (c_gpu - c_base) as u32, 1u32)
+        } else {
+            (args_base, 0u32, 0u32)
+        };
+        if let Some(fast) = emu.fast.as_ref()
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe)
+            && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
+            && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
+            && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
+        {
+            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+        }
+        let batching = crate::mesh_emu::batch_enabled();
+        let can_batch = single_fast
+            && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
+            && Self::mesh_emu_batch_safe(&emu.cs_stage)
+            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+
+        if can_batch {
+            self.ensure_mesh_emu_heaps(list);
+            let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
+                return false;
+            };
+            let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
+            for stage in &p.stages {
+                let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
+                    return false;
+                };
+                gfx_bindings.push(resolved);
+            }
+            self.targets_used(list);
+            let kept_key = (list.id(), self.pipeline);
+            if self.mesh_emu_kept != kept_key {
+                self.mesh_emu_kept = kept_key;
+                list.used_pipeline(&p.name);
+                list.keep(&emu.cs_pso);
+                list.keep(&emu.cs_root);
+                list.keep(&p.pso);
+                list.keep(&p.root);
+            }
+            let slot = bufs.next_slot();
+            list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
+                slot_index: slot.index,
+                direct_groups: 0,
+                direct_base: 0,
+                args_base,
+                args_off,
+                cap,
+                max_primitives: emu.info.max_primitives,
+                group_bytes: emu.info.group_bytes(),
+                cs_pso: emu.cs_pso.clone(),
+                cs_root: emu.cs_root.clone(),
+                cs_uav_param: emu.cs_uav_param,
+                cs_base_param: emu.cs_base_param,
+                cs_map_param: emu.cs_map_param,
+                cs_binding,
+                gfx_pso: p.pso.clone(),
+                gfx_root: p.root.clone(),
+                gfx_srv_param: emu.gfx_srv_param,
+                gfx_bindings,
+                pre_om: Vec::new(),
+                dred_label: crate::host::dred_on().then(|| p.name.clone()),
+            });
+            if batching {
+                crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
+
+        // Immediate fallback for multi-command / counted / UAV-writing indirect draws.
+        crate::mesh_emu::STAT_INDIRECT_IMM.fetch_add(1, Ordering::Relaxed);
+        list.flush_mesh_emu();
+        self.sync_mesh_emu_flush(list);
+
+
+        let slot = bufs.next_slot();
+        let l = &list.list;
+        crate::mesh_emu::uav_barrier_all(l);
+        let ind_before = list.mesh_emu_take_indirect(slot.index);
+        let out_before = list.mesh_emu_take_output(slot.index);
+        if single_fast {
+            crate::mesh_emu::transitions(
+                l,
+                &[
+                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ],
+            );
+            let fast_consts: [u32; 4] = [cap, emu.info.max_primitives, args_off, 0];
+            // SAFETY: an open list with live fast prep root signature, PSO and buffers.
+            unsafe {
+                l.SetComputeRootSignature(&bufs.prep_fast_root);
+                l.SetPipelineState(&bufs.prep_fast_pso);
+                l.SetComputeRoot32BitConstants(0, 4, fast_consts.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootUnorderedAccessView(2, slot.indirect_va);
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
+                    slot.index, args_base, args_off, cap, p.name
+                ));
+                l.Dispatch(1, 1, 1);
+            }
+            crate::mesh_emu::transition(
+                l,
+                &slot.indirect,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            );
+        } else {
+            let map_before = list.mesh_emu_take_slot_map(slot.index);
+            crate::mesh_emu::transitions(
+                l,
+                &[
+                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ],
+            );
+            let prep_consts: [u32; 8] = [
+                safe_max,
+                stride,
+                cap,
+                emu.info.max_primitives,
+                args_off,
+                count_off,
+                has_count,
+                0,
+            ];
+            // SAFETY: an open list with live prep root signature, PSO and buffers.
+            unsafe {
+                l.SetComputeRootSignature(&bufs.prep_root);
+                l.SetPipelineState(&bufs.prep_pso);
+                l.SetComputeRoot32BitConstants(0, 8, prep_consts.as_ptr().cast(), 0);
+                l.SetComputeRootShaderResourceView(1, args_base);
+                l.SetComputeRootShaderResourceView(2, count_base);
+                l.SetComputeRootUnorderedAccessView(3, slot.indirect_va);
+                l.SetComputeRootUnorderedAccessView(4, slot.slot_map_va);
+                crate::mesh_emu::note_dred(list, || format!(
+                    "mesh_emu prep immediate slot={} args={:#x}+{} cap={} {}",
+                    slot.index, args_base, args_off, cap, p.name
+                ));
+                l.Dispatch(1, 1, 1);
+            }
+            crate::mesh_emu::transitions(
+                l,
+                &[
+                    (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                    (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                ],
+            );
+        }
+        self.host_roots[1] = 0;
+        self.host_pipeline = 0;
+
+        if !self.bind_inner(
+            list,
+            p,
+            &emu.cs_pso,
+            &emu.cs_root,
+            std::slice::from_ref(&emu.cs_stage),
+            false,
+            true,
+        ) {
+            crate::mesh_emu::transition(
+                l,
+                &slot.output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            );
+            return false;
+        }
+        // SAFETY: an open list with `emu.cs_root` bound and live indirect buffers.
+        unsafe {
+            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+            if let Some(base_param) = emu.cs_base_param {
+                let base_val = if single_fast {
+                    0
+                } else {
+                    larp_shader::emit::INDIRECT_SLOT_MAP_FLAG
+                };
+                l.SetComputeRoot32BitConstant(base_param, base_val, 0);
+            }
+            if let Some(map_param) = emu.cs_map_param {
+                let map_va = if single_fast {
+                    bufs.dummy_srv_va
+                } else {
+                    slot.slot_map_va
+                };
+                l.SetComputeRootShaderResourceView(map_param, map_va);
+            }
+            crate::mesh_emu::note_dred(list, || format!(
+                "mesh_emu cs immediate slot={} out={:#x} ind={:#x} cap={} {}",
+                slot.index, slot.output_va, slot.indirect_va, cap, p.name
+            ));
+            l.ExecuteIndirect(
+                &bufs.dispatch_sig,
+                1,
+                &slot.indirect,
+                crate::mesh_emu::INDIRECT_DISPATCH_OFFSET,
+                None,
+                0,
+            );
+        }
+
+        crate::mesh_emu::transition(
+            l,
+            &slot.output,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        );
+
+        if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
+            return false;
+        }
+        // SAFETY: an open list with `p.pso` bound and live indirect draw args.
+        unsafe {
+            crate::mesh_emu::note_dred(list, || format!(
+                "mesh_emu draw immediate indirect slot={} out={:#x} ind={:#x} cap={} max_prims={} stride={} {}",
+                slot.index, slot.output_va, slot.indirect_va, cap, emu.info.max_primitives, emu.info.group_bytes(), p.name
+            ));
+            if !crate::mesh_emu::skip_draw() {
+                l.ExecuteIndirect(
+                    &bufs.draw_sig,
+                    1,
+                    &slot.indirect,
+                    crate::mesh_emu::INDIRECT_DRAW_OFFSET,
+                    None,
+                    0,
+                );
+            }
+        }
+
+        if self.topology_set && self.topology != 4 {
+            let t = self.topology;
+            self.topology_set = false;
+            self.set_topology(list, t);
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
     }
 
     fn roots_ref(&self, compute: bool) -> &Vec<Root> {
@@ -6686,10 +8172,13 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
+
+
 
     /// A title draw on `list`, recorded on the host if `ran`: the title's
     /// occlusion queries open there note it (`crate::query::drawn`), with
@@ -6986,10 +8475,13 @@ impl State {
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
             #[cfg(feature = "diagnostics")]
             dropped(self.pipeline);
         }
     }
+
+
 }
 
 impl State {
@@ -6999,6 +8491,10 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    pub(crate) fn indirect_binding(&self) -> (usize, usize, [usize; 2]) {
+        (self.pipeline, self.host_pipeline, self.host_roots)
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -7006,6 +8502,9 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        if max == 0 {
+            return true;
+        }
         // Skip before the argument clamp can mutate the indirect buffer.
         if crate::pipeline::is_skipped(self.pipeline as This) {
             #[cfg(feature = "diagnostics")]
@@ -7026,7 +8525,9 @@ impl State {
         #[cfg(feature = "diagnostics")]
         let why = |what: &str| crate::pipeline::note_why(format!("indirect kind {kind}: {what}"));
         #[cfg(not(feature = "diagnostics"))]
-        let why = |_: &str| {};
+        let pipeline_id = self.pipeline;
+        #[cfg(not(feature = "diagnostics"))]
+        let why = |what: &str| tracing::debug!(kind, stride, max, list = list.id(), pipeline = pipeline_id, reason = what, "indirect execution refused");
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
@@ -7062,7 +8563,40 @@ impl State {
             ));
             return false;
         }
-        let len = u64::from(stride) * u64::from(max.max(1));
+        let record_bytes = match kind {
+            DRAW => 16,
+            INDEXED => 20,
+            DISPATCH => 12,
+            MESH if p.mesh_emu.is_some() => 4,
+            MESH => 12,
+            _ => return false,
+        };
+        if stride < record_bytes || stride % 4 != 0 || arguments % 4 != 0
+            || count.is_some_and(|at| at % 4 != 0)
+        {
+            why("invalid stride or indirect buffer alignment");
+            return false;
+        }
+        if kind == INDEXED && !valid_index_view(self.index) {
+            why("invalid index buffer view");
+            return false;
+        }
+        let records = if kind == MESH && p.mesh_emu.is_some() {
+            if max == 0 {
+                return true;
+            }
+            crate::mesh_emu::safe_indirect_count(u64::MAX, stride, max, 12)
+        } else {
+            max.max(1)
+        };
+        if records == 0 {
+            return false;
+        }
+        let len = if kind == MESH && p.mesh_emu.is_some() {
+            u64::from(stride) * u64::from(records - 1) + 4
+        } else {
+            u64::from(stride) * u64::from(records)
+        };
         let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
@@ -7077,6 +8611,19 @@ impl State {
             },
             None => None,
         };
+        if kind == MESH {
+            let p = self.quad_pipeline(p);
+            if p.mesh_emu.is_some() {
+                if self.is_shadow_mesh_pass() {
+                    crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                return self.execute_indirect_mesh_emulated(
+                    list, p, stride, max, &args, arguments, counter,
+                );
+            }
+        }
+        list.flush_mesh_emu();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -7162,7 +8709,7 @@ impl State {
             self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
         });
         #[cfg(not(feature = "diagnostics"))]
-        list.note_program(|| self.program_text("indirect"));
+        list.note_program(|| self.program_text(&format!("indirect kind {kind} max {max} stride {stride}")));
         #[cfg(feature = "diagnostics")]
         self.draw_bytes(
             list,
@@ -7191,6 +8738,7 @@ impl State {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(*param, part * crate::indirect::PART, *dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
+                    crate::mesh_emu::note_dred(list, || format!("indirect kind {kind} part {part} {}", p.name));
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(*param, 0, *dword);
@@ -7214,6 +8762,14 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+                && crate::ambient::on(role)
+                && self.ambient(list, p, role)
+            {
+                self.host_roots[1] = 0;
+                self.host_pipeline = 0;
+                self.sent.begin(true);
+            }
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }

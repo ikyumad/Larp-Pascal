@@ -89,25 +89,23 @@ use windows::core::Interface;
 use crate::host::HostList;
 
 // D3D12_BARRIER_SYNC bits.
-pub(crate) const SYNC_NONE: u32 = 0;
-pub(crate) const SYNC_ALL: u32 = 0x1;
+mod scope;
+pub(crate) use scope::{ACCESS_COMMON, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE};
+use scope::{ACCESS_NO_ACCESS, texture_scope};
 const SYNC_DEPTH_STENCIL: u32 = 0x20;
 const SYNC_COMPUTE_SHADING: u32 = 0x80;
 pub(crate) const SYNC_COPY: u32 = 0x200;
 pub(crate) const SYNC_EXECUTE_INDIRECT: u32 = 0x800;
 pub(crate) const SYNC_ALL_SHADING: u32 = 0x1000;
 // D3D12_BARRIER_ACCESS bits.
-pub(crate) const ACCESS_COMMON: u32 = 0;
 pub(crate) const ACCESS_UNORDERED_ACCESS: u32 = 0x10;
 const ACCESS_DEPTH_STENCIL_WRITE: u32 = 0x20;
 pub(crate) const ACCESS_SHADER_RESOURCE: u32 = 0x80;
 pub(crate) const ACCESS_INDIRECT_ARGUMENT: u32 = 0x200;
 pub(crate) const ACCESS_COPY_DEST: u32 = 0x400;
 pub(crate) const ACCESS_COPY_SOURCE: u32 = 0x800;
-const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 // D3D12_BARRIER_LAYOUT values; 31 is the console's for a back buffer handed
 // to the display.
-pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 pub(crate) const LAYOUT_COMMON: u32 = 0;
 const LAYOUT_GENERIC_READ: u32 = 1;
 const LAYOUT_RENDER_TARGET: u32 = 2;
@@ -222,8 +220,6 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
-    // (ALL names every stage: no other bit goes with it. NONE goes with no
-    // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
     let (layout, access, sync) = match layout {
         LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
@@ -244,15 +240,7 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         }
         _ => (layout, access, sync),
     };
-    // The enhanced-barrier spec requires NONE to pair with NO_ACCESS and
-    // ALL to stand alone. Widen malformed title scopes conservatively.
-    let sync = if sync & SYNC_ALL != 0 {
-        SYNC_ALL
-    } else if sync == SYNC_NONE && access != ACCESS_NO_ACCESS {
-        SYNC_ALL
-    } else {
-        sync
-    };
+    let (access, sync) = texture_scope(layout, access, sync);
     (layout, access, sync)
 }
 
@@ -339,8 +327,8 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         _ => (LAYOUT_COPY_SOURCE, SYNC_COPY),
     };
     let resource = texture.as_raw();
-    // (UNDEFINED holds no access, and is left and entered with no sync.)
-    let (sync, held) = if layout == LAYOUT_UNDEFINED { (SYNC_NONE, ACCESS_NO_ACCESS) } else { (SYNC_ALL, ACCESS_COMMON) };
+    let held = if layout == LAYOUT_UNDEFINED { ACCESS_NO_ACCESS } else { ACCESS_COMMON };
+    let (held, sync) = texture_scope(layout, held, SYNC_ALL);
     [
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
@@ -1019,6 +1007,117 @@ fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Te
     unsafe { list7.Barrier(&groups[..count]) };
 }
 
+fn focus_mask_candidate(layout: [u32; 2], flags: u32, sub: [u32; 6], width: u64, height: u32, format: i32, mips: u16, layers: u16, samples: u32) -> bool {
+    layout[0] == LAYOUT_UNDEFINED
+        && matches!(layout[1], LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ)
+        && flags == 1 && sub == WHOLE
+        && width == 1920 && height == 1080 && matches!(format, 28 | 49)
+        && mips == 1 && layers == 1 && samples == 1
+}
+
+#[test]
+fn focus_mask_clear_is_narrow() {
+    let layouts = [LAYOUT_UNDEFINED, LAYOUT_GENERIC_READ];
+    assert!(focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 28, 1, 1, 1));
+    assert!(focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 49, 1, 1, 1));
+    assert!(!focus_mask_candidate(layouts, 0, WHOLE, 1920, 1080, 28, 1, 1, 1));
+    assert!(!focus_mask_candidate(layouts, 1, WHOLE, 1280, 720, 28, 1, 1, 1));
+    assert!(!focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 28, 2, 1, 1));
+    assert!(!focus_mask_candidate(layouts, 1, WHOLE, 1920, 1080, 28, 1, 1, 4));
+    assert!(!focus_mask_candidate([LAYOUT_RENDER_TARGET, LAYOUT_GENERIC_READ], 1, WHOLE, 1920, 1080, 28, 1, 1, 1));
+}
+
+fn focus_clear_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_FOCUS_MASK_CLEAR").as_deref() == Ok("1"))
+}
+
+fn focus_mask_indices(read: &Read) -> Vec<usize> {
+    use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL};
+    if !focus_clear_on() {
+        return Vec::new();
+    }
+    read.textures.iter().enumerate().filter_map(|(i, t)| {
+        if t.layout[0] != LAYOUT_UNDEFINED || t.flags != 1 || t.sub != WHOLE
+            || !matches!(t.layout[1], LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ) {
+            return None;
+        }
+        if read.textures.iter().filter(|other| other.resource == t.resource).count() != 1 {
+            return None;
+        }
+        let texture = &read.copies[read.says[i].0].texture;
+        let d = unsafe { texture.GetDesc() };
+        if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Flags.0 & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 != 0 {
+            return None;
+        }
+        focus_mask_candidate(t.layout, t.flags, t.sub, d.Width, d.Height, d.Format.0, d.MipLevels, d.DepthOrArraySize, d.SampleDesc.Count).then_some(i)
+    }).collect()
+}
+
+fn focus_zero_buffer() -> Option<std::sync::Arc<ID3D12Resource>> {
+    const SIZE: u64 = 1920 * 1080 * 4;
+    static BUFFER: std::sync::Mutex<Option<std::sync::Arc<ID3D12Resource>>> = std::sync::Mutex::new(None);
+    let mut buffer = BUFFER.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(b) = buffer.as_ref() {
+        return Some(b.clone());
+    }
+    let host = crate::host::host_if_initialized()?;
+    let (b, data) = host.upload_buffer(crate::hostmem::Pool::Copies, SIZE)?;
+    unsafe { std::ptr::write_bytes(data, 0, SIZE as usize) };
+    let b = std::sync::Arc::new(b);
+    *buffer = Some(b.clone());
+    Some(b)
+}
+
+fn record_focus_masks(list: &HostList, read: &Read, indices: &[usize], zero: &ID3D12Resource) {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT, D3D12_SUBRESOURCE_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION,
+        D3D12_TEXTURE_COPY_LOCATION_0, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+    };
+    let mut first = read.textures.clone();
+    for &i in indices {
+        first[i].layout[1] = LAYOUT_COPY_DEST;
+        first[i].access[1] = ACCESS_COPY_DEST;
+        first[i].sync[1] = SYNC_COPY;
+    }
+    record(&list.list7, &read.kept, &first);
+    let mut after = Vec::with_capacity(indices.len());
+    for &i in indices {
+        let t = read.textures[i];
+        let texture = &read.copies[read.says[i].0].texture;
+        let d = unsafe { texture.GetDesc() };
+        let pitch = if d.Format.0 == 28 { 7680 } else { 3840 };
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(zero) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: 0,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: d.Format, Width: 1920, Height: 1080, Depth: 1, RowPitch: pitch },
+            } },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+        after.push(Texture {
+            sync: [SYNC_COPY, t.sync[1]],
+            access: [ACCESS_COPY_DEST, t.access[1]],
+            layout: [LAYOUT_COPY_DEST, t.layout[1]],
+            flags: 0,
+            ..t
+        });
+    }
+    record(&list.list7, &[], &after);
+    list.keep(zero);
+    static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(indices.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    if n == 0 {
+        tracing::info!("focus mask: experimental discarded read masks cleared (LARP_FOCUS_MASK_CLEAR)");
+    }
+}
+
 /// A title call `(count, groups)` on `list`: read, and recorded as one
 /// `Barrier` call of its buffer entries as global barriers (those
 /// ordering execute-indirect widened for the clamp's read,
@@ -1052,8 +1151,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
-        for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
-            list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
+        let mut zero_indices = focus_mask_indices(read);
+        let zero = if zero_indices.is_empty() { None } else { focus_zero_buffer() };
+        if zero.is_none() {
+            zero_indices.clear();
+        }
+        for (i, (texture, &(at, says))) in read.textures.iter().zip(&read.says).enumerate() {
+            list.stated(&read.copies[at], texture.sub, texture.layout[1], says || zero_indices.contains(&i));
         }
         for (_, at, twin, sub) in read.twins.iter().filter(|t| !t.0) {
             list.twin_out(&read.copies[*at], twin, *sub);
@@ -1064,7 +1168,11 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
             }
             #[cfg(feature = "diagnostics")]
             crate::passes::by(stats::SITE_TITLE);
-            record(&list.list7, &read.kept, &read.textures);
+            if let Some(zero) = zero.as_ref() {
+                record_focus_masks(list, read, &zero_indices, zero.as_ref());
+            } else {
+                record(&list.list7, &read.kept, &read.textures);
+            }
             #[cfg(feature = "diagnostics")]
             recorded(list, stats::SITE_TITLE);
         }
@@ -1625,7 +1733,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sync_none_is_kept_only_with_no_access() {
+    fn texture_sides_do_not_depend_on_submission_boundaries() {
         let cases = [
             (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, false),
             (LAYOUT_UNORDERED_ACCESS, ACCESS_UNORDERED_ACCESS, true),
@@ -1640,11 +1748,11 @@ mod tests {
 
         assert_eq!(
             side(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+            (LAYOUT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL),
         );
         assert_eq!(
             side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false),
-            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE),
+            (LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_ALL),
         );
     }
 

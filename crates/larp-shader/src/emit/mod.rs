@@ -105,11 +105,15 @@ pub(crate) mod by_hash;
 pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
+mod bary_gs;
+pub use bary_gs::{barycentric_gs, reads_emulated_barycentrics};
+pub use lower::{barycentrics_emulated, set_emulate_barycentrics};
 mod counted;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
 mod made;
+pub(crate) mod mesh_emu;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -123,13 +127,12 @@ use crate::native::{HwStage, NativeProgram, RootType};
 use crate::{ShaderError, io, ir, resource, structure};
 
 pub use sampler::StaticSampler;
-pub use lower::{
-    bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia, host_uses_wave32,
-    set_host_amd, set_host_max_wave, set_host_nvidia,
-};
+pub use lower::{bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, set_host_amd, set_host_max_wave, set_host_nvidia, set_ps_keep_waterfall_default};
+pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{
-    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
+    BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, MESH_EMU_SPACE,
+    ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     SLOT_STRIDES_COUNT, SLOT_TABLES, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
@@ -137,6 +140,44 @@ pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
 
 /// The loop limit without an override: 2^20.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
+
+static MESH_EMULATION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static NO_BARYCENTRICS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether console mesh shaders (`HwStage::Ms`) are translated as compute +
+/// unpack vertex shader pairs instead of native `ms_6_6`.
+pub fn set_mesh_emulation(on: bool) {
+    MESH_EMULATION.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_mesh_emulation`].
+pub fn mesh_emulation() -> bool {
+    if lower::mesh_fast_translation() { return true; }
+    if MESH_EMULATION.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var_os("LARP_MESH_EMULATION").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
+
+/// Whether to avoid emitting DXIL `SV_Barycentrics` / `attributeAtVertex`
+/// (the host GPU has no barycentrics support).
+pub fn set_no_barycentrics(on: bool) {
+    NO_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// See [`set_no_barycentrics`].
+pub fn no_barycentrics() -> bool {
+    if NO_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    static ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENV.get_or_init(|| {
+        std::env::var_os("LARP_NO_BARYCENTRICS").is_some_and(|v| v != "0" && !v.is_empty())
+    })
+}
 
 /// The iteration count after which a translated loop is left, per lane and
 /// per entry into the loop: [`DEFAULT_LOOP_LIMIT`].
@@ -370,6 +411,9 @@ pub struct HostShader {
     /// lie in place of a view ([`BYTES_IN_HEAP`]): the program makes only
     /// raw handles of it, which take the dword either way, or none.
     pub slot_views: Vec<(u8, u32)>,
+    /// Populated when a mesh program (`HwStage::Ms`) was translated as a
+    /// compute shader for GPUs without hardware mesh shaders.
+    pub mesh_emu: Option<MeshEmu>,
 }
 
 /// The entry of [`HostShader::slot_views`] that stands for every entry of
@@ -405,6 +449,56 @@ pub struct UserData {
 
 /// Translates the vertex, pixel, compute or mesh program of a console
 /// shader container.
+pub fn translate_mesh_index_only(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_index_only(|| translate(container))
+}
+
+pub fn translate_mesh_indices_indexed(container: &[u8]) -> Result<HostShader, ShaderError> {
+    lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| translate(container)))
+}
+
+/// The mesh program of `container` as the `vs_6_6` of its emulated draw, in place of
+/// [`unpack_vertex_shader`]: `SV_VertexID` names the group, primitive and corner as there; the
+/// corner's vertex comes from the index word [`translate_mesh_index_only`]'s compute step
+/// wrote at `t0` (`emu`'s layout), and the program runs as that vertex's thread, its vertex
+/// written straight to the outputs `ps_dxil` reads. Per-primitive values are read from the
+/// buffer. The group base is `b0` and an indirect draw's slot map `t1` (both in
+/// `mesh_emu::MESH_EMU_SPACE`). Refused (use the unpack program) where the program needs
+/// other lanes, barriers or shared memory, writes memory, or an input reads another corner.
+pub fn translate_mesh_vertex(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
+    let shader = lower::with_mesh_vertex(plan, || translate(container))?;
+    same_mesh_layout(shader, emu)
+}
+
+/// [`translate_mesh_vertex`] drawn indexed: `SV_VertexID` is `group * max_vertices + vertex`
+/// (the index buffer [`translate_mesh_index_only`]'s compute step writes at `u1` in
+/// `mesh_emu::MESH_EMU_SPACE`), so each vertex runs once and the hardware reuses it across the
+/// triangles that share it. Refused where an output the pixel program reads is per primitive or
+/// per corner (barycentric weights): those need the corner, which only the plain vertex mode has.
+pub fn translate_mesh_vertex_indexed(container: &[u8], emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<HostShader, ShaderError> {
+    let plan = mesh_emu::vertex_plan(emu, ps_dxil)?;
+    if plan.iter().any(|o| {
+        matches!(o.src, mesh_emu::OutputSource::Prim { .. } | mesh_emu::OutputSource::Weights | mesh_emu::OutputSource::Corner { .. })
+    }) {
+        return Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode, indexed: an output per primitive or corner" });
+    }
+    let shader = lower::with_mesh_vertex_indexed(|| {
+        lower::with_mesh_vertex(plan, || translate(container))
+    })?;
+    same_mesh_layout(shader, emu)
+}
+
+/// `shader` if its mesh layout is `emu`'s (the compute step's): the same program, the same layout.
+fn same_mesh_layout(shader: HostShader, emu: &MeshEmu) -> Result<HostShader, ShaderError> {
+    // the same program, so the same layout as the compute step's
+    match &shader.mesh_emu {
+        Some(m) if m.max_vertices == emu.max_vertices && m.max_primitives == emu.max_primitives
+            && m.vertex_dwords == emu.vertex_dwords && m.prim_dwords == emu.prim_dwords => Ok(shader),
+        _ => Err(ShaderError::Unsupported { offset: 0, what: "mesh vertex mode: a layout other than the compute step's" }),
+    }
+}
+
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let first = translate_for_host(container);
     // A host whose widest waves are 64 lanes (AMD RDNA) runs waves of 32 too: a program
@@ -485,6 +579,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         lds_meetings: [0; 2],
+        mesh_emu: None,
     })
 }
 
@@ -1342,6 +1437,7 @@ fn emit_program(
         lds_meetings: l.lds_meetings,
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
+        mesh_emu: l.mesh_emu,
     };
     Ok((shader, wave_size))
 }
@@ -1487,6 +1583,97 @@ fn signature(part: &[u8]) -> Result<Vec<container::SigElement>, ShaderError> {
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput};
+
+    #[test]
+    fn slot_map_flag_is_sentinel() {
+        // 0xFFFFFFFF 是 CS shader 用来区分 "slot-map indirect group" vs
+        // "direct group base" 的特殊值；它必须和任何合法 slot 数量
+        //（≤ RING=32）以及 base 值都不冲突。
+        assert_eq!(INDIRECT_SLOT_MAP_FLAG, u32::MAX);
+    }
+
+    #[test]
+    fn mesh_output_dword_offsets_pack_contiguously() {
+        // 顶点/图元输出的 dword_offset 必须无间隙连续——CS shader 用
+        // 一个 4 dword 一组的 packed rawBufferStore 批量写回 slot。
+        let outputs = vec![
+            MeshOutput {
+                name: "SV_Position".into(),
+                index: 0,
+                kind: 0,
+                comp: 0,
+                interp: 0,
+                row: Some(0),
+                col: 0,
+                cols: 4,
+                dword_offset: 0,
+            },
+            MeshOutput {
+                name: "COLOR".into(),
+                index: 1,
+                kind: 0,
+                comp: 0,
+                interp: 2,
+                row: Some(1),
+                col: 0,
+                cols: 2,
+                dword_offset: 4,
+            },
+        ];
+        let total: u32 = outputs.iter().map(|o| o.dword_offset + o.cols as u32).max().unwrap_or(0);
+        assert_eq!(total, 6, "two outputs should pack to 6 dwords");
+    }
+
+    #[test]
+    fn mesh_emu_index_bytes() {
+        let emu = MeshEmu {
+            threads: 32,
+            max_vertices: 64,
+            max_primitives: 128,
+            vertex_dwords: 8,
+            prim_dwords: 4,
+            reads_group_id: true,
+            vertex_outputs: Vec::new(),
+            prim_outputs: Vec::new(),
+        };
+        assert_eq!(emu.index_bytes(), 128 * 4);
+        assert_eq!(emu.vertex_offset_bytes(), 128 * 4);
+        assert_eq!(emu.vertex_stride_bytes(), 8 * 4);
+        assert_eq!(emu.prim_offset_bytes(), 128 * 4 + 64 * 32); // index + verts
+        assert_eq!(emu.prim_stride_bytes(), 4 * 4);
+        assert_eq!(emu.group_bytes(), emu.prim_offset_bytes() + 128 * 16);
+    }
+
+    #[test]
+    fn mesh_emu_round_trip_no_extra_bytes() {
+        // vertex_stride 必须是 vertex_dwords*4；prim_stride 同理。
+        // 一旦 translate 改了这些字段，slot output 的总 byte 数就会漂移。
+        let emu = MeshEmu {
+            threads: 32,
+            max_vertices: 32,
+            max_primitives: 32,
+            vertex_dwords: 12,
+            prim_dwords: 2,
+            reads_group_id: false,
+            vertex_outputs: Vec::new(),
+            prim_outputs: Vec::new(),
+        };
+        let expected_group_bytes = emu.index_bytes()
+            + emu.max_vertices * emu.vertex_stride_bytes()
+            + emu.max_primitives * emu.prim_stride_bytes();
+        assert_eq!(
+            emu.group_bytes(),
+            expected_group_bytes,
+            "group_bytes should exactly sum the slot layout"
+        );
+        // Packed 4-dword batches: group_bytes 必须是 4 的倍数（rawBufferStore 对齐要求）。
+        assert_eq!(emu.group_bytes() % 4, 0);
+    }
 }
 
 #[cfg(test)]

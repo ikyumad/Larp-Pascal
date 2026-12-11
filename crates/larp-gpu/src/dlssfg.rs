@@ -397,6 +397,10 @@ pub struct Camera {
 
 static CAMERA_SOURCE: OnceLock<fn() -> Option<Camera>> = OnceLock::new();
 
+pub(crate) fn current_camera() -> Option<Camera> {
+    CAMERA_SOURCE.get().and_then(|read| read())
+}
+
 /// Sets what reads the title's camera on the thread that records its
 /// upscaler dispatch. Without one no frame is generated.
 pub fn set_camera_source(source: fn() -> Option<Camera>) {
@@ -768,6 +772,7 @@ fn available_fsr() -> Result<u32, String> {
 /// it makes a context (its ini's `frame_gen=1`) is found when one is made.
 fn available_ditto() -> Result<u32, String> {
     crate::ffx::prepare(crate::ffx::Library::Ditto).map_err(|why| format!("DittoSR is not there: {why}"))?;
+    crate::ffx::ditto_frame_generation_configured()?;
     if CAMERA_SOURCE.get().is_none() {
         return Err(NO_CAMERA_HOOK.to_owned());
     }
@@ -801,7 +806,7 @@ struct InputCopies {
     depth: ID3D12Resource,
     vectors: ID3D12Resource,
     /// Width, height and format of the title's two textures.
-    made_for: [(u64, u32, i32); 2],
+    made_for: [InputShape; 2],
 }
 
 /// A frame's inputs, from its dispatch to its present.
@@ -821,11 +826,12 @@ struct Inputs {
     camera: Option<Camera>,
 }
 
-static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
+const MAX_INPUT_COPIES: usize = 4;
+static COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
 
 /// Inputs by the title list their dispatch was recorded into, until that
 /// list is submitted; and whether there are any.
-static PENDING: Mutex<Vec<(usize, Inputs)>> = Mutex::new(Vec::new());
+static PENDING: Mutex<Vec<(usize, Option<Inputs>)>> = Mutex::new(Vec::new());
 static PENDING_ANY: AtomicBool = AtomicBool::new(false);
 
 /// The inputs of the dispatch last submitted, until a present takes them.
@@ -850,11 +856,52 @@ static UNSUBMITTED: AtomicU64 = AtomicU64::new(0);
 static FEATURES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static COPIES_MADE: AtomicU64 = AtomicU64::new(0);
 
-fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) {
-    // SAFETY: a live resource.
-    let desc = unsafe { texture.GetDesc() };
-    (desc, (desc.Width, desc.Height, desc.Format.0))
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct InputShape {
+    width: u64,
+    height: u32,
+    format: i32,
+    dimension: i32,
+    array_or_depth: u16,
+    mips: u16,
+    samples: u32,
+    quality: u32,
 }
+
+fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, InputShape) {
+    let desc = unsafe { texture.GetDesc() };
+    let key = InputShape {
+        width: desc.Width,
+        height: desc.Height,
+        format: desc.Format.0,
+        dimension: desc.Dimension.0,
+        array_or_depth: desc.DepthOrArraySize,
+        mips: desc.MipLevels,
+        samples: desc.SampleDesc.Count,
+        quality: desc.SampleDesc.Quality,
+    };
+    (desc, key)
+}
+
+fn valid_frame_inputs(sizes: [[u32; 2]; 2], shapes: [InputShape; 2], jitter: [f32; 2], scale: [f32; 2]) -> bool {
+    sizes.into_iter().zip(shapes).all(|(size, shape)| {
+        !size.contains(&0) && u64::from(size[0]) <= shape.width && size[1] <= shape.height
+    }) && jitter.into_iter().chain(scale).all(f32::is_finite)
+}
+
+#[test]
+fn frame_inputs_reject_out_of_bounds_and_nonfinite_values() {
+    let shape = InputShape {
+        width: 960, height: 544, format: 0, dimension: 3,
+        array_or_depth: 1, mips: 1, samples: 1, quality: 0,
+    };
+    let sizes = [[960, 540], [960, 540]];
+    assert!(valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [960.0, 540.0]));
+    assert!(!valid_frame_inputs([[960, 545], [960, 540]], [shape; 2], [0.0; 2], [1.0; 2]));
+    assert!(!valid_frame_inputs(sizes, [shape; 2], [f32::NAN, 0.0], [1.0; 2]));
+    assert!(!valid_frame_inputs(sizes, [shape; 2], [0.0; 2], [1.0, f32::INFINITY]));
+}
+
 
 /// A texture of ours like `desc`, in `state`.
 pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
@@ -889,8 +936,13 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
     let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
+    let key = [depth_key, vectors_key];
+    if let Some(copies) = slot.iter().find(|c| c.made_for == key && Arc::strong_count(c) == 1) {
         return Some(copies.clone());
+    }
+    slot.retain(|c| c.made_for == key || Arc::strong_count(c) > 1);
+    if slot.len() >= MAX_INPUT_COPIES {
+        return None;
     }
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
@@ -906,11 +958,11 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
     });
     COPIES_MADE.fetch_add(1, Relaxed);
     tracing::debug!(
-        depth = format_args!("{}x{} format {}", depth_key.0, depth_key.1, depth_key.2),
-        motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
+        depth = format_args!("{}x{} format {}", depth_key.width, depth_key.height, depth_key.format),
+        motion_vectors = format_args!("{}x{} format {}", vectors_key.width, vectors_key.height, vectors_key.format),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    slot.push(made.clone());
     Some(made)
 }
 
@@ -928,9 +980,13 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
     let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+        missing(title_list);
         return;
     };
-    let Some(copies) = input_copies(depth, vectors) else { return };
+    let Some(copies) = input_copies(depth, vectors) else {
+        missing(title_list);
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
     crate::list::uses(list, d.depth, COPY_SOURCE);
     crate::list::uses(list, d.vectors, COPY_SOURCE);
@@ -967,6 +1023,16 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         vectors_at_output: d.vectors_at_output,
         camera: CAMERA_SOURCE.get().and_then(|read| read()),
     };
+    record_inputs(title_list, Some(inputs));
+}
+
+pub(crate) fn missing(title_list: This) {
+    if generated_each() != 0 || (crate::slfg::live() && asked() != 0) {
+        record_inputs(title_list, None);
+    }
+}
+
+fn record_inputs(title_list: This, inputs: Option<Inputs>) {
     let key = title_list as usize;
     let mut pending = held(&PENDING);
     // A list may record another upscaler dispatch before it is submitted.
@@ -1006,9 +1072,10 @@ pub(crate) fn submitted(lists: &[This]) {
     for &list in lists {
         if let Some(mut inputs) = take_pending(&mut pending, list as usize) {
             let mut submitted = held(&SUBMITTED);
-            // A dispatch no present took: its reset still counts.
-            inputs.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
-            *submitted = Some(inputs);
+            if let Some(new) = inputs.as_mut() {
+                new.reset |= submitted.as_ref().is_some_and(|earlier| earlier.reset);
+            }
+            *submitted = inputs;
         }
     }
     PENDING_ANY.store(!pending.is_empty(), Relaxed);
@@ -1169,7 +1236,7 @@ struct Pictures {
     over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
     made_for: (u32, u32, i32),
     /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    over_for: Vec<InputShape>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1398,6 +1465,8 @@ struct Presenting {
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
+    /// The player's car's marks for FSR frame generation ([`crate::fgcar`]).
+    car: Option<crate::fgcar::mask::Mask>,
 }
 
 // SAFETY: host objects that are free-threaded (a swap chain, a fence, lists
@@ -1412,6 +1481,30 @@ static PRESENTING: Mutex<Option<Presenting>> = Mutex::new(None);
 
 /// Told when [`Presenting::waiting`] gains a picture.
 static WAITING: Condvar = Condvar::new();
+
+fn completed_fence(value: u64) -> Option<u64> {
+    (value != u64::MAX).then_some(value)
+}
+
+#[test]
+fn frame_generation_fence_removal_is_not_completion() {
+    assert_eq!(completed_fence(0), Some(0));
+    assert_eq!(completed_fence(42), Some(42));
+    assert_eq!(completed_fence(u64::MAX), None);
+}
+
+fn matching_hudless(picture: InputShape, hudless: InputShape) -> bool {
+    picture == hudless && picture.samples == 1 && picture.array_or_depth == 1 && picture.mips == 1
+}
+
+#[test]
+fn frame_generation_hudless_rejects_stale_shape() {
+    let original = InputShape { width: 1920, height: 1080, format: 28, dimension: 3, array_or_depth: 1, mips: 1, samples: 1, quality: 0 };
+    assert!(matching_hudless(original, original));
+    assert!(!matching_hudless(original, InputShape { width: 1280, ..original }));
+    assert!(!matching_hudless(original, InputShape { format: 10, ..original }));
+    assert!(!matching_hudless(original, InputShape { samples: 4, ..original }));
+}
 
 impl Presenting {
     fn new(host: &Host, swap_chain: &IDXGISwapChain3, window: ([u32; 2], DXGI_FORMAT)) -> Option<Presenting> {
@@ -1436,18 +1529,25 @@ impl Presenting {
             failures: 0,
             anchor: None,
             meter: ShownMeter::new(),
+            car: None,
         })
     }
 
     /// With the card's time summed (`crate::cardzones::times`): every list
     /// of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
+    fn completed(&self) -> u64 {
+        completed_fence(unsafe { self.fence.GetCompletedValue() }).unwrap_or_else(|| {
+            crate::host::fail(format_args!("frame generation: fence reports device removal"));
+        })
+    }
+
     fn land(&mut self) {
         if !crate::cardzones::times() {
             return;
         }
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
+        let finished = self.completed();
         for place in ran_in_order(self.lists.iter().map(|l| l.sent), finished) {
             self.lists[place].zones.landed();
         }
@@ -1465,8 +1565,8 @@ impl Presenting {
         record: impl FnOnce(&ID3D12GraphicsCommandList, &crate::cardzones::OwnerLanded),
     ) -> bool {
         // SAFETY: our fence.
-        let finished = unsafe { self.fence.GetCompletedValue() };
-        self.retiring.retain(|(value, _)| *value > finished);
+        let finished = self.completed();
+        release_finished(&mut self.retiring, finished);
         // (Behind the fence's reading: the list taken below has landed.)
         self.land();
         let index = match self.lists.iter().position(|l| l.sent <= finished) {
@@ -1628,9 +1728,15 @@ impl Presenting {
     /// Waits until every list of ours has run (bounded: a removed device
     /// never signals).
     fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
+        let until = Instant::now() + Duration::from_secs(10);
         // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
+        while self.completed() < self.sent {
+            if Instant::now() >= until {
+                crate::host::fail(format_args!(
+                    "frame generation: timed out waiting for fence {}; context and textures still in use",
+                    self.sent
+                ));
+            }
             std::thread::sleep(Duration::from_micros(200));
         }
     }
@@ -1675,6 +1781,52 @@ impl Presenting {
         }
         Some(made)
     }
+}
+
+/// Lets go of what lists of ours named once our fence has passed them
+/// (`finished`: its completed value).
+pub(crate) fn release_finished(retiring: &mut Vec<(u64, Box<dyn std::any::Any + Send>)>, finished: u64) {
+    retiring.retain(|(value, _)| *value > finished);
+}
+
+/// Records the car's marks into `list` ([`crate::fgcar`]) and returns the
+/// distortion field. A mask of another render size moves to `old`, to be kept
+/// until the list has run.
+fn car_field<'a>(
+    car: &'a mut Option<crate::fgcar::mask::Mask>,
+    old: &mut Option<crate::fgcar::mask::Mask>,
+    table: &mut Option<crate::fgcar::mask::Table>,
+    list: &ID3D12GraphicsCommandList,
+    inputs: &Inputs,
+    reset: bool,
+    shadow: bool,
+) -> Option<&'a ID3D12Resource> {
+    static SAID: AtomicBool = AtomicBool::new(false);
+    let said = |why: &String| {
+        if !SAID.swap(true, Relaxed) {
+            tracing::warn!("FSR frame generation car fix: no car mask ({why})");
+        }
+    };
+    if car.as_ref().is_some_and(|c| c.size() != inputs.render) {
+        *old = car.take();
+    }
+    if car.is_none() {
+        *car = crate::fgcar::mask::Mask::new(inputs.render).inspect_err(said).ok();
+    }
+    let from = crate::fgcar::mask::Inputs {
+        depth: &inputs.copies.depth,
+        vectors: &inputs.copies.vectors,
+        render: inputs.render,
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        depth_inverted: inputs.depth_inverted,
+        reset,
+        shadow,
+        fov: inputs.fov,
+    };
+    let (field, held) = car.as_mut()?.record(list, &from).inspect_err(said).ok()?;
+    *table = Some(held);
+    Some(field)
 }
 
 /// Makes the feature `made` names (NGX's on `list`).
@@ -2129,7 +2281,7 @@ fn forget_inputs() {
         PENDING_ANY.store(false, Relaxed);
     }
     *held(&SUBMITTED) = None;
-    *held(&COPIES) = None;
+    held(&COPIES).clear();
 }
 
 /// Takes up `wanted`, the generator and count asked for, at this present
@@ -2227,7 +2379,14 @@ pub(crate) fn present(
     let generator = target.0;
     let Some(p) = presenting.as_mut() else { return false };
     if p.swap_chain != *swap_chain {
+        p.wait();
+        p.waiting.clear();
+        p.anchor = None;
+        p.feature = None;
+        p.refused = None;
         p.swap_chain = swap_chain.clone();
+        p.anew = true;
+        p.earlier = None;
     }
     // (A frame that steps aside below records no list of ours.)
     p.land();
@@ -2255,6 +2414,9 @@ pub(crate) fn present(
         return aside(p, &STEPPED_ASIDE);
     }
     let Some(inputs) = inputs else { return aside(p, &NO_INPUTS) };
+    if !valid_frame_inputs([inputs.render, inputs.vectors_size], inputs.copies.made_for, inputs.jitter, inputs.vectors_scale) {
+        return aside(p, &NO_INPUTS);
+    }
     let Some(view) = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)) else {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
@@ -2309,17 +2471,25 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
-    let earlier = p.earlier.unwrap_or(view);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
+    let reset = p.anew || inputs.reset || p.earlier.is_none() || feature.is_none();
+    let earlier = if reset { view } else { p.earlier.unwrap_or(view) };
     let mut made = None;
     // Why the generation failed, if it did.
     let mut failure: Option<String> = None;
     let swap_chain = p.swap_chain.as_raw();
-    let frame_ms = p.step.as_secs_f32() * 1000.0;
+    let frame_ms = clamp_step(p.step).as_secs_f32() * 1000.0;
     // The colour without the interface is only wanted where the interface is no
     // plane of the present ([`crate::hudless`]).
-    let hudless = if over.is_empty() { hudless } else { None };
+    let hudless = if over.is_empty() {
+        hudless.filter(|h| matching_hudless(describe(&pictures.kept).1, describe(h).1))
+    } else {
+        None
+    };
+    let mut car = p.car.take();
+    let mut car_old = None;
+    let mut car_table = None;
+    let mut mvfg_retired = Vec::new();
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -2399,6 +2569,13 @@ pub(crate) fn present(
                                 (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
                             }
                         });
+                        let distortion = if context.patched.disocclusion {
+                            // AMD's interpolation pass would misread the shadow's mark.
+                            let shadow = context.patched.interpolation && crate::fgcar::shadow_on();
+                            car_field(&mut car, &mut car_old, &mut car_table, list, &inputs, reset, shadow)
+                        } else {
+                            None
+                        };
                         let [right, up, forward, position] = view.axes();
                         let frame = crate::fsrfg::Frame {
                             swap_chain,
@@ -2420,6 +2597,7 @@ pub(crate) fn present(
                             right,
                             forward,
                             hudless: hudless.as_ref(),
+                            distortion,
                         };
                         failure = context.generate(list, &frame).err();
                         if let (None, Some(bare)) = (&failure, bare) {
@@ -2440,13 +2618,14 @@ pub(crate) fn present(
                             outputs: &pictures.generated,
                             size,
                             format,
-                            render: inputs.vectors_size,
+                            render: inputs.render,
+                            vectors_size: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                         };
-                        failure = context.generate(list, &frame).err();
+                        failure = context.generate(list, &frame, &mut mvfg_retired).err();
                     }
                 }
                 let to_show: Vec<_> = pictures
@@ -2466,8 +2645,9 @@ pub(crate) fn present(
             list.ResourceBarrier(&[transition(&pictures.kept, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, PICTURE_REST)]);
         }
     });
+    p.car = car;
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), car_old, car_table, mvfg_retired)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2489,6 +2669,9 @@ pub(crate) fn present(
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
+            if let Some(old) = p.feature.take() {
+                p.retire(Box::new(old));
+            }
             static SAID: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
             if !SAID[generator.index()].swap(true, Relaxed) {
                 tracing::error!(
@@ -2549,6 +2732,10 @@ pub(crate) fn before_resize() {
     p.anew = true;
     p.earlier = None;
     p.wait();
+    p.feature = None;
+    p.refused = None;
+    p.pictures = None;
+    p.retiring.clear();
 }
 
 /// Whether the steps between shown pictures start when the card has made
@@ -2766,7 +2953,7 @@ fn pacer() {
             && let Some((value, since)) = p.anchor
         {
             // SAFETY: our fence.
-            let made = unsafe { p.fence.GetCompletedValue() } >= value;
+            let made = p.completed() >= value;
             let took = since.elapsed();
             let each = (p.waiting.len() as u32).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
@@ -3080,12 +3267,7 @@ fn streamline_frame(enabled: bool) -> Option<ForStreamline> {
     if !enabled {
         return None;
     }
-    for (size, (width, height, _)) in [inputs.render, inputs.vectors_size].into_iter().zip(inputs.copies.made_for) {
-        if size.contains(&0) || u64::from(size[0]) > width || size[1] > height {
-            return None;
-        }
-    }
-    if !inputs.jitter.iter().chain(&inputs.vectors_scale).all(|v| v.is_finite()) {
+    if !valid_frame_inputs([inputs.render, inputs.vectors_size], inputs.copies.made_for, inputs.jitter, inputs.vectors_scale) {
         return None;
     }
     let Some(projection) = StreamlineProjection::new(inputs.planes, inputs.fov, inputs.render, inputs.depth_inverted) else {

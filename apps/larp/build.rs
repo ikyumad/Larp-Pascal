@@ -173,6 +173,7 @@ fn compile(
     profile: &str,
     heap_size: Option<u32>,
     opt_flag: &str,
+    no_ray: bool,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -181,6 +182,9 @@ fn compile(
         // No -validator-version pin: dxc 1.8 (the current Windows SDK) rejects
         // 1.9, and the DXIL it emits is what every existing replacement uses.
         command.arg(format!("-DLARP_VIEW_HEAP_SIZE={size}u"));
+    }
+    if no_ray {
+        command.arg("-DLARP_NO_RAY_TRACING=1");
     }
     let run = command
         .arg(from)
@@ -257,7 +261,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -297,23 +301,26 @@ fn replacements() {
             line.trim_start().starts_with("#include") && line.contains("view_heap_layout.hlsli")
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
-        let variants: Vec<(PathBuf, Option<u32>, &str)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3"),
+        let needs_no_ray = matches!(name, "07c93bfb77fecebb.compute" | "002e93a6cc2aa355.compute" | "0e64f14fae060d04.compute" | "96ccb14ef981fd85.compute" | "dbdbf36298727135.compute" | "f22a76fcb967ee59.compute" | "b58eb3ca6ee46427.compute" | "f607780aa8e502d0.compute");
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3")))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od")))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od")
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
         }))
+        .chain(needs_no_ray.then(|| (out.join("no-ray"), uses_layout.then_some(1_000_000), "-O3", true)))
+        .chain((needs_no_ray && uses_layout).then(|| (out.join("no-ray").join("heap-2097152"), Some(2_097_152), "-O3", true)))
         .collect();
-        for (dir, heap_size, opt_flag) in variants {
+        for (dir, heap_size, opt_flag, no_ray) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, no_ray));
         }
     }
     if !jobs.is_empty() {
@@ -328,10 +335,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, no_ray)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, no_ray) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

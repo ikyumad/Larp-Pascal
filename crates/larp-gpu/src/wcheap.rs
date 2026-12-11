@@ -206,6 +206,27 @@ enum Left {
 #[cfg(feature = "diagnostics")]
 const LEFTS: usize = 3;
 
+fn mirror_mode_for(value: Option<&str>) -> u8 {
+    match value.map(str::trim) {
+        Some("1") => 1,
+        Some("all") => 2,
+        _ => 0,
+    }
+}
+
+fn mirror_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mirror_mode_for(std::env::var("LARP_WCHEAP_MIRROR").ok().as_deref());
+        if mode != 0 {
+            tracing::warn!(mode, "write-combined heap: mirrored-buffer fallback active (readback buffers preserved in mode 1)");
+        } else {
+            tracing::info!(mode, "write-combined heap: original ownership policy active");
+        }
+        mode
+    })
+}
+
 /// The layer registers a buffer resource over `[start, start + len)`
 /// (`crate::shadow::register`): if it is the buffer the title is creating
 /// on this thread and the take's rule holds, the range is the GPU's from
@@ -218,12 +239,14 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
     if c.registered.is_some() {
         return Registered::Mirrored;
     }
+    let mirror = mirror_mode();
     // A readback object (`crate::copyback::readbacks`), in either heap: the
     // readback mark and a GPU-write bind, memory the creation allocated.
     // The GPU's from now on; title memory gets what the lists declare
     // written, copied back behind their submissions. Its title bytes go up
     // once when its copy is made.
-    if c.allocates
+    if mirror != 2
+        && c.allocates
         && c.bind & 0x80 != 0
         && (c.mem_flags >> 3) & 2 != 0
         && c.mem_flags & 0x1F80 != 0x980
@@ -239,7 +262,8 @@ pub(crate) fn registering(start: usize, len: usize) -> crate::shadow::Registered
             return Registered::Taken(true);
         }
     }
-    let candidate = c.allocates
+    let candidate = mirror == 0
+        && c.allocates
         && take_bind(class_bind(&c))
         && c.mem_flags & 3 <= 1
         && c.mem_flags & 0x1F80 != 0x980
@@ -356,8 +380,8 @@ pub fn create_ended(ok: bool) {
             // Counted as readback objects, not as taken buffers.
             if !ok {
                 crate::copyback::readbacks::released(start);
-                crate::regions::untake(start);
-                crate::shadow::let_go_taken(start as u64);
+                let end = crate::regions::untake(start);
+                crate::shadow::let_go_taken(start as u64, end);
             }
             let _ = len;
         } else if ok {
@@ -374,8 +398,8 @@ pub fn create_ended(ok: bool) {
             #[cfg(not(feature = "diagnostics"))]
             let _ = len;
         } else {
-            crate::regions::untake(start);
-            crate::shadow::let_go_taken(start as u64);
+            let end = crate::regions::untake(start);
+            crate::shadow::let_go_taken(start as u64, end);
             #[cfg(feature = "diagnostics")]
             counts::add(counts::FAILED, 1);
         }
@@ -924,8 +948,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     crate::bufobj::seen::gone(memory, false);
     // A readback object (either heap): no longer the GPU's.
     if crate::copyback::readbacks::released(memory) {
-        crate::regions::untake(memory);
-        crate::shadow::let_go_taken(memory as u64);
+        let end = crate::regions::untake(memory);
+        crate::shadow::let_go_taken(memory as u64, end);
         if registry_on() {
             registry().remove(&memory);
         }
@@ -934,8 +958,8 @@ pub fn released(memory: usize, cpu_kind: u8) {
     if cpu_kind > 1 {
         return;
     }
-    if crate::regions::untake(memory) {
-        crate::shadow::let_go_taken(memory as u64);
+    if let Some(end) = crate::regions::untake(memory) {
+        crate::shadow::let_go_taken(memory as u64, Some(end));
         #[cfg(feature = "diagnostics")]
         counts::add(counts::TAKEN_RELEASED, 1);
     }
@@ -977,8 +1001,8 @@ fn stale_takes(resource: &Resource) -> Option<usize> {
         }
         // A readback object's entry goes with its take, as at its release.
         crate::copyback::readbacks::released(start);
-        crate::regions::untake(start);
-        crate::shadow::let_go_taken(start as u64);
+        let end = crate::regions::untake(start);
+        crate::shadow::let_go_taken(start as u64, end);
         if STALE_TAKES.fetch_add(1, Relaxed) == 0 {
             tracing::warn!(
                 taken = format_args!("{start:#x}"),

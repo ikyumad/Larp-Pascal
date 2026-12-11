@@ -220,6 +220,11 @@ fn made() -> Option<&'static Ready> {
     READY.get().and_then(Option::as_ref)
 }
 
+/// Whether host ray tracing is active (tier 1.1+ and initialized).
+pub(crate) fn on() -> bool {
+    made().is_some()
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;
@@ -228,6 +233,10 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(tier = %crate::host::tier_text(tier), "host ray tracing: the device's ray-tracing tier");
     if tier < D3D12_RAYTRACING_TIER_1_1.0 {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        return None;
+    }
+    if larp_shader::emit::sites::missed() {
+        tracing::info!("host ray tracing: intentionally disabled by LARP_RT_MISS; using the non-RT path");
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
@@ -755,6 +764,9 @@ static DECLARED: Mutex<Vec<(String, [u64; 3])>> = Mutex::new(Vec::new());
 /// table, else (diagnostics builds) in [`DECLARED`]: a structure slot outside the table is
 /// one a replacement declares.
 fn count(hash: &str, what: usize) {
+    if !cfg!(feature = "diagnostics") {
+        return;
+    }
     if let Some(k) = u64::from_str_radix(hash, 16).ok().and_then(larp_shader::emit::sites::program) {
         P[k][what].fetch_add(1, Ordering::Relaxed);
         return;
@@ -1759,6 +1771,7 @@ fn heap_slots() -> std::sync::MutexGuard<'static, Option<Slots>> {
 const H_RETIRED: usize = 0;
 const H_RUN: usize = 1;
 const H_UNREADY: usize = 2;
+#[cfg(feature = "diagnostics")]
 const H_DISPATCHES: usize = 3;
 const H_NONE_SHOWN: usize = 4;
 static H: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
@@ -1897,6 +1910,7 @@ pub(crate) fn heap_structures(list: &HostList, hash: &str) -> bool {
         count(hash, P_DROPPED);
         return false;
     }
+    #[cfg(feature = "diagnostics")]
     H[H_DISPATCHES].fetch_add(1, Ordering::Relaxed);
     // A slot the title wrote with another view since is let go of here.
     let entries: Vec<(u64, u64)> = heap_slots()
@@ -1991,9 +2005,28 @@ pub(crate) fn counters() -> Option<u64> {
     made().map(|r| r.counts_gpu)
 }
 
+fn said_here(which: usize, hash: &str) -> bool {
+    thread_local! {
+        static HERE: std::cell::RefCell<[std::collections::HashSet<String>; 2]> = Default::default();
+    }
+    HERE.with_borrow_mut(|here| {
+        let set = &mut here[which];
+        if set.contains(hash) {
+            return true;
+        }
+        if set.len() < 1024 {
+            set.insert(hash.to_owned());
+        }
+        false
+    })
+}
+
 /// A listed program bound with its walks (its translation without queries).
 pub(crate) fn walks_bound(hash: &str) {
     count(hash, P_WALKS_BOUND);
+    if said_here(0, hash) {
+        return;
+    }
     static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if !said.iter().any(|h| h == hash) {
@@ -2008,7 +2041,7 @@ pub(crate) fn walks_bound(hash: &str) {
 /// builds a structure. The first of each program is said once; diagnostics builds count the
 /// dispatches by program for the report.
 pub(crate) fn walks_unbuilt(hash: &str) {
-    {
+    if !said_here(1, hash) {
         static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
         let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
         if !said.iter().any(|h| h == hash) {

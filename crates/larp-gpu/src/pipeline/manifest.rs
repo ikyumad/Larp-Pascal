@@ -51,8 +51,9 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 19] = [
+const RUNTIME_ONLY: [&str; 24] = [
     "LARP_PRELOAD",
+    "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
     "LARP_KEEP_WORLD_LOAD",
@@ -67,10 +68,14 @@ const RUNTIME_ONLY: [&str; 19] = [
     "LARP_TRACY_FINE",
     "LARP_TRACY_WAIT",
     "LARP_WARM_MANIFEST",
+    "LARP_BENCH_CSV",
+    "LARP_SESSION_WATCH",
     "LARP_STALL_S",
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_TITLE_WATCHDOG",
+    "LARP_FOCUS_MASK_CLEAR",
+    "LARP_MESH_ROOT_DELTA",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -505,11 +510,29 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     crate::descriptor::host::probe_view_limit();
     hash.update(&larp_shader::emit::view_heap_limit().to_le_bytes());
     hash.update(&larp_shader::emit::view_title_limit().to_le_bytes());
-    hash.update(&[u8::from(larp_shader::emit::host_uses_wave32())]);
+    hash.update(&[
+        u8::from(larp_shader::emit::host_uses_wave32()),
+        if larp_shader::emit::mesh_emulation() { 2 } else { 0 },
+        u8::from(larp_shader::emit::no_barycentrics()),
+        u8::from(larp_shader::emit::barycentrics_emulated()),
+        u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        u8::from(larp_shader::emit::coherent_views_enabled()),
+        u8::from(larp_shader::emit::bvh_fences_enabled()),
+        u8::from(larp_shader::emit::mesh_position_guard_enabled()),
+        u8::from(larp_shader::emit::sites::missed()),
+        u8::from(larp_shader::emit::loop_exit()),
+        u8::from(larp_shader::emit::join_edges()),
+    ]);
+    if let Some(value) = larp_shader::emit::no_live_quads_key() {
+        hash.update(b"LARP_NO_LIVE_QUADS=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
+    hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -709,7 +732,7 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())

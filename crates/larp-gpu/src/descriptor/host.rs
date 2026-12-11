@@ -255,7 +255,9 @@ static GPU_RANGES: Mutex<Vec<(u64, u64, u64, bool)>> = Mutex::new(Vec::new());
 /// For device-removed reports: where host GPU address `va` lies against
 /// the host descriptor heaps.
 pub(crate) fn near_heaps(va: u64) -> String {
-    let ranges = GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(ranges) = GPU_RANGES.try_lock() else {
+        return "; descriptor heap ranges busy during DRED report".to_owned();
+    };
     let mut text = String::new();
     for &(start, bytes, step, sampler) in ranges.iter() {
         let kind = if sampler { "sampler" } else { "view" };
@@ -466,6 +468,9 @@ impl HostHeap {
             let end = title_end(size);
             if count > end {
                 tracing::warn!(count, end, "host view heap: title slots past {end} read a null slot");
+                tracing::warn!(count, end, missing = count - end, host_slots = size,
+                    "descriptor capacity is insufficient: title textures (including UI) may read null; this is separate from shader heap memory");
+
             }
             let fitted = count.min(end);
             match make(size) {

@@ -29,10 +29,10 @@ mod made;
 mod heaps;
 mod sparse;
 pub mod cardmem;
+mod copyheaps;
 mod hostmem;
 mod poolheap;
 mod ownedslab;
-mod copyheaps;
 pub mod heapfeed;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
@@ -58,6 +58,7 @@ pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
+mod fgcar;
 mod fsrfg;
 mod mvfg;
 pub mod capture;
@@ -121,6 +122,9 @@ mod memory;
 mod shadow;
 mod safecopy;
 mod staging;
+mod ambient;
+mod mesh_emu;
+mod benchmark;
 #[cfg(feature = "diagnostics")]
 mod nullviews;
 #[cfg(feature = "diagnostics")]

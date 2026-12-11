@@ -77,6 +77,8 @@ pub(crate) struct Host {
     /// The same values once their signals are on the queues, for threads
     /// that do not hold the submission lock (the relay's fetch).
     signalled: [std::sync::atomic::AtomicU64; 2],
+    mesh_emu_fence: [std::sync::atomic::AtomicU64; 2],
+    ambient_fence: [std::sync::atomic::AtomicU64; 2],
     /// Per queue, the value of the other queue's fence it was told to wait
     /// for last ([`Host::order`]); held while a wait is put on a queue, so
     /// that what any thread sends after it is behind it.
@@ -2408,6 +2410,74 @@ pub(crate) fn private_resident() -> u64 {
     c.pagefile as u64
 }
 
+static DRED_REPORT: Mutex<()> = Mutex::new(());
+
+fn dred_read_bytes(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+    if src.is_null() || len == 0 {
+        return false;
+    }
+    let mut done = 0;
+    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 && done == len }
+}
+
+unsafe fn dred_read<T>(src: *const T) -> Option<std::mem::ManuallyDrop<T>> {
+    let mut value = std::mem::MaybeUninit::<T>::uninit();
+    if !dred_read_bytes(src.cast(), value.as_mut_ptr().cast(), size_of::<T>()) {
+        return None;
+    }
+    Some(std::mem::ManuallyDrop::new(unsafe { value.assume_init() }))
+}
+
+fn dred_name(src: *const u16) -> String {
+    if src.is_null() {
+        return "unnamed".to_owned();
+    }
+    let mut name = Vec::new();
+    for i in 0..256 {
+        let Some(ch) = (unsafe { dred_read(src.wrapping_add(i)) }) else { break };
+        if *ch == 0 {
+            break;
+        }
+        name.push(*ch);
+    }
+    String::from_utf16_lossy(&name)
+}
+
+const DRED_MAX_NODES: usize = 4096;
+const DRED_MAX_HISTORY: usize = 1 << 20;
+
+fn dred_history(src: *const D3D12_AUTO_BREADCRUMB_OP, count: usize) -> Option<Vec<D3D12_AUTO_BREADCRUMB_OP>> {
+    if count == 0 || count > DRED_MAX_HISTORY || src.is_null() {
+        return None;
+    }
+    let mut values = vec![D3D12_AUTO_BREADCRUMB_OP(0); count];
+    dred_read_bytes(src.cast(), values.as_mut_ptr().cast(), count * size_of::<D3D12_AUTO_BREADCRUMB_OP>())
+        .then_some(values)
+}
+
+#[test]
+fn dred_reads_are_bounded_and_reject_invalid_addresses() {
+    let word = 41u32;
+    assert_eq!(unsafe { dred_read(&word) }.map(|v| *v), Some(41));
+    assert!(unsafe { dred_read::<u32>(std::ptr::null()) }.is_none());
+    assert!(unsafe { dred_read(1usize as *const u32) }.is_none());
+    assert!(dred_history(std::ptr::null(), 1).is_none());
+    assert!(dred_history(1usize as *const _, DRED_MAX_HISTORY + 1).is_none());
+    let ops = [D3D12_AUTO_BREADCRUMB_OP(1), D3D12_AUTO_BREADCRUMB_OP(5)];
+    assert_eq!(dred_history(ops.as_ptr(), ops.len()).unwrap(), ops);
+}
+
+pub(crate) fn poll_stalled_device_removal() -> bool {
+    let Some(Some(host)) = HOST.get() else { return false };
+    let Err(error) = (unsafe { host.device.GetDeviceRemovedReason() }) else { return false };
+    tracing::error!("stall: device removed before title watchdog: {error}; {}", submitting_now());
+    let report = host.removal_data(&[]);
+    tracing::error!("stall: early DRED{report}");
+    true
+}
+
 /// What the runtime does when the host GPU fails for good: report it like a
 /// crash and end the run. The console has no such state, and carrying on
 /// draws nothing at seconds per frame.
@@ -2469,6 +2539,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
         if let Err(e) = unsafe { host.device.GetDeviceRemovedReason() } {
             removed = true;
             text.push_str(&format!("; device removed: {e}"));
+            tracing::error!("{text}");
             // A copy/upload/view thread can discover the removal before a
             // submitting thread does. Collect DRED here too, or that first
             // failure loses the fault address and command-list breadcrumbs.
@@ -2694,34 +2765,44 @@ fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, w
 /// Stops the run on a host device missing `SV_Barycentrics` or mesh shaders
 /// (SM 6.6), before `require_ray_queries` runs so cards without these
 /// capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass them.
+fn automatic_shader_modes(mesh: Option<bool>, bary: Option<bool>, force_mesh: bool, force_bary: bool) -> (bool, bool) {
+    (mesh != Some(true) || force_mesh, bary != Some(true) || force_bary)
+}
+
 fn require_shader_caps(device: &ID3D12Device) {
     let barycentrics = barycentrics_supported(device);
-    let mesh_shaders = mesh_shaders_supported(device);
-    match required_shader_caps(barycentrics, mesh_shaders) {
+    let mesh = mesh_shaders_supported(device);
+    let (emulation, no_barycentrics) = automatic_shader_modes(
+        mesh, barycentrics,
+        std::env::var_os("LARP_MESH_EMULATION").is_some_and(|v| v == "1"),
+        std::env::var_os("LARP_NO_BARYCENTRICS").is_some_and(|v| v == "1"),
+    );
+    larp_shader::emit::set_mesh_emulation(emulation);
+    larp_shader::emit::set_no_barycentrics(no_barycentrics);
+    tracing::info!(?mesh, ?barycentrics, mesh_emulation = emulation, no_barycentrics,
+        "automatic GPU compatibility profile");
+    match required_shader_caps(barycentrics, mesh) {
         RequiredShaderCaps::Supported => {}
-        RequiredShaderCaps::Unknown {
-            barycentrics_unknown,
-            mesh_shaders_unknown,
-        } => {
-            tracing::warn!(
-                "host device: {} support could not be read; continuing without startup refusal",
-                shader_cap_names(barycentrics_unknown, mesh_shaders_unknown),
-            );
+        RequiredShaderCaps::Refused { missing_barycentrics, missing_mesh_shaders } => {
+            tracing::warn!(missing_barycentrics, missing_mesh_shaders, "host device: missing native features; enabling compatibility fallbacks");
         }
-        RequiredShaderCaps::Refused {
-            missing_barycentrics,
-            missing_mesh_shaders,
-        } => {
-            // The log is the process' stderr, so this one line reaches both.
-            tracing::error!(
-                "{}",
-                shader_caps_refusal(missing_barycentrics, missing_mesh_shaders, on_wine())
-            );
-            // A test binary on such a box fails that test instead of leaving.
-            if cfg!(test) {
-                panic!("host device missing required shader capabilities");
+        RequiredShaderCaps::Unknown { barycentrics_unknown, mesh_shaders_unknown } => {
+            tracing::warn!(barycentrics_unknown, mesh_shaders_unknown, "host device: incomplete feature probe; using conservative fallback");
+        }
+    }
+}
+
+#[test]
+fn automatic_shader_modes_respect_hardware_and_explicit_forcing() {
+    for mesh in [None, Some(false), Some(true)] {
+        for bary in [None, Some(false), Some(true)] {
+            for force_mesh in [false, true] {
+                for force_bary in [false, true] {
+                    let (emulate, approximate) = automatic_shader_modes(mesh, bary, force_mesh, force_bary);
+                    assert_eq!(!emulate, mesh == Some(true) && !force_mesh);
+                    assert_eq!(!approximate, bary == Some(true) && !force_bary);
+                }
             }
-            std::process::exit(EXIT_UNSUPPORTED_GPU);
         }
     }
 }
@@ -2918,17 +2999,27 @@ fn ray_queries_partial(wine: bool) -> String {
 fn require_ray_queries(device: &ID3D12Device) {
     let tier = raytracing_tier(device);
     let wine = on_wine();
-    match ray_queries(tier, larp_core::switch::on("LARP_ALLOW_NO_RT")) {
-        RayQueries::Supported => {}
-        RayQueries::Partial => tracing::warn!("{}", ray_queries_partial(wine)),
+    let allow_no_rt = !std::env::var("LARP_ALLOW_NO_RT").is_ok_and(|v| v.trim() == "0");
+    match ray_queries(tier, allow_no_rt) {
+        RayQueries::Supported => {
+            larp_shader::emit::sites::set_host_no_rt(false);
+        }
+        RayQueries::Partial => {
+            larp_shader::emit::sites::set_host_no_rt(true);
+            tracing::warn!("{}", ray_queries_partial(wine));
+        }
         RayQueries::Unknown => {
+            larp_shader::emit::sites::set_host_no_rt(true);
             tracing::warn!("host device: the ray-tracing tier could not be read; host ray tracing stays off")
         }
-        RayQueries::AllowedWithout => tracing::warn!(
-            tier = %tier_text(tier.unwrap_or(0)),
-            "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off and its work is \
-             dropped; expect stalls or a crash in 3D scenes"
-        ),
+        RayQueries::AllowedWithout => {
+            larp_shader::emit::sites::set_host_no_rt(true);
+            tracing::warn!(
+                tier = %tier_text(tier.unwrap_or(0)),
+                rt_miss = larp_shader::emit::sites::missed(),
+                "host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off; clean ray-query miss lowering active when rt_miss=true (LARP_RT_MISS=0 to disable)"
+            );
+        }
         RayQueries::Refused => {
             // The log is the process' stderr, so this one line reaches both.
             tracing::error!("{}", ray_queries_refusal(tier.unwrap_or(0), wine));
@@ -3210,19 +3301,10 @@ fn create() -> windows::core::Result<Host> {
             .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32)
             .is_ok()
         {
-            let override_wave = std::env::var("LARP_HOST_MAX_WAVE")
-                .or_else(|_| std::env::var("LARP_HOST_WAVE"))
-                .ok()
-                .and_then(|v| v.trim().parse::<u32>().ok())
-                .filter(|&w| w >= o1.WaveLaneCountMin && w <= o1.WaveLaneCountMax && w.is_power_of_two());
-            let effective_wave = override_wave.unwrap_or(o1.WaveLaneCountMax);
-            tracing::info!(
-                min = o1.WaveLaneCountMin,
-                max = o1.WaveLaneCountMax,
-                effective = effective_wave,
-                "host device: wave lanes"
-            );
-            larp_shader::emit::set_host_max_wave(effective_wave);
+            let requested = std::env::var("LARP_HOST_MAX_WAVE").ok();
+            let effective = effective_host_max_wave(o1.WaveLaneCountMin, o1.WaveLaneCountMax, requested.as_deref());
+            tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, effective, requested = ?requested, "host device: wave lanes");
+            larp_shader::emit::set_host_max_wave(effective);
         }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
@@ -3279,17 +3361,49 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         // NVIDIA's graphics stages read user data at rows the driver cannot know
-        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen;
-        // `LARP_HOST_FLOAT` only acts there too.
-        let nvidia = adapter
-            .as_ref()
-            .and_then(|a| a.GetDesc1().ok())
-            .is_some_and(|d| d.VendorId == 0x10de);
+        // (`larp_shader::emit::USER_ZERO`), whichever way the device was chosen.
+        let adapter_desc = adapter.as_ref().and_then(|a| a.GetDesc1().ok());
+        let vendor_id = adapter_desc.as_ref().map(|d| d.VendorId);
+        let nvidia = vendor_id == Some(0x10de);
         larp_shader::emit::set_host_nvidia(nvidia);
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(
                 bits = larp_shader::emit::host_float_bits(),
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
+            );
+        }
+        let is_amd = vendor_id == Some(0x1002);
+        larp_shader::emit::set_host_amd(is_amd);
+        let emulate_barycentrics = barycentrics_supported(&device) == Some(false)
+            && mesh_shaders_supported(&device) == Some(false)
+            && std::env::var("LARP_EMULATE_BARYCENTRICS").ok().as_deref() == Some("1");
+        larp_shader::emit::set_emulate_barycentrics(emulate_barycentrics);
+        tracing::info!(emulated = emulate_barycentrics, "host device: barycentrics emulation");
+        let ps_keep_waterfall_default =
+            is_amd && !on_wine() && barycentrics_supported(&device) == Some(false);
+        larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);
+        tracing::info!(
+            default = ps_keep_waterfall_default,
+            effective = larp_shader::emit::ps_keep_waterfall_enabled(),
+            "shader translation: pixel waterfall policy (LARP_PS_KEEP_WATERFALL)"
+        );
+        if is_amd {
+            tracing::info!(
+                heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
+            );
+        }
+        if let Some(programs) = larp_shader::emit::no_live_quads_key() {
+            tracing::info!(
+                programs,
+                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+            );
+        }
+        let unread = larp_shader::emit::no_live_quads_unread();
+        if !unread.is_empty() {
+            tracing::warn!(
+                ?unread,
+                "LARP_NO_LIVE_QUADS: entries that are no 16-digit shader hash (nor all); the value is read as unset unless all is in it"
             );
         }
         if native {
@@ -3303,6 +3417,8 @@ fn create() -> windows::core::Result<Host> {
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            mesh_emu_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
+            ambient_fence: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             waited: Mutex::new([0; 2]),
             ordered: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             sends_made: std::sync::atomic::AtomicBool::new(false),
@@ -3660,6 +3776,13 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    /// Whether any deferred emulated mesh draws are queued on this list.
+    mesh_emu_holding: std::sync::atomic::AtomicBool,
+    mesh_emu_used: std::sync::atomic::AtomicBool,
+    ambient_used: std::sync::atomic::AtomicBool,
+    /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
+    /// so `draw::State` knows its cached root signatures/PSOs/topology changed.
+    mesh_emu_flush_gen: std::sync::atomic::AtomicU32,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -5034,6 +5157,18 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
+    /// Bitmasks of `mesh_emu` ring slots (0..64) currently left in
+    /// `NON_PIXEL_SHADER_RESOURCE` (`output`, `slot_map`) or
+    /// `INDIRECT_ARGUMENT` (`indirect`) on this command list so we never
+    /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
+    /// `COMMON` once in `HostList::close()`.
+    mesh_emu_out_srv: u64,
+    mesh_emu_ind_arg: u64,
+    mesh_emu_map_srv: u64,
+    mesh_emu_compact_read: u64,
+    mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
+    mesh_emu_batch_mask: u64,
+    mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
 impl Deferred {
@@ -5077,6 +5212,13 @@ impl Deferred {
             #[cfg(feature = "diagnostics")]
             fed_reads,
             ends_at_write,
+            mesh_emu_out_srv,
+            mesh_emu_ind_arg,
+            mesh_emu_map_srv,
+            mesh_emu_compact_read,
+            mesh_emu_batch,
+            mesh_emu_batch_mask,
+            mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
@@ -5104,6 +5246,13 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        *mesh_emu_out_srv = 0;
+        *mesh_emu_ind_arg = 0;
+        *mesh_emu_map_srv = 0;
+        *mesh_emu_compact_read = 0;
+        mesh_emu_batch.clear();
+        *mesh_emu_batch_mask = 0;
+        mesh_emu_om_tail.clear();
     }
 }
 
@@ -5423,6 +5572,39 @@ fn flagged_pieces(flags: &[(usize, u32, bool)]) -> std::collections::HashSet<(us
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before.
 const LATE_MOST: usize = 256;
+
+fn parse_late_most(requested: Option<&str>) -> usize {
+    requested
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| (1..=LATE_MOST).contains(&v))
+        .unwrap_or(LATE_MOST)
+}
+
+fn late_most() -> usize {
+    static LIMIT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let requested = std::env::var("LARP_MAX_INFLIGHT_LISTS").ok();
+        let effective = parse_late_most(requested.as_deref());
+        tracing::info!(effective, requested = ?requested, "host submissions: in-flight list limit");
+        effective
+    })
+}
+
+#[cfg(test)]
+#[test]
+fn inflight_list_limit_respects_bounds() {
+    for (request, expected) in [
+        (None, 256),
+        (Some("64"), 64),
+        (Some(" 1 "), 1),
+        (Some("256"), 256),
+        (Some("0"), 256),
+        (Some("257"), 256),
+        (Some("invalid"), 256),
+    ] {
+        assert_eq!(parse_late_most(request), expected);
+    }
+}
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
 /// (address, end).
@@ -6863,14 +7045,17 @@ fn touches_other(
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if from <= last.1 => last.1 = last.1.max(to),
-            _ => out.push((from, to)),
+    let mut used = 0;
+    for read in 0..ranges.len() {
+        let (from, to) = ranges[read];
+        if used > 0 && from <= ranges[used - 1].1 {
+            ranges[used - 1].1 = ranges[used - 1].1.max(to);
+        } else {
+            ranges[used] = (from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
 }
 
 /// `(owner, from, to)` ranges joined per `owner` where they overlap or touch.
@@ -6880,14 +7065,28 @@ fn join_copy_ranges(
 ) {
     ranges.extend(more.into_iter().filter(|r| r.1 < r.2));
     ranges.sort_unstable();
-    let mut out: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-    for &(owner, from, to) in ranges.iter() {
-        match out.last_mut() {
-            Some(last) if last.0 == owner && from <= last.2 => last.2 = last.2.max(to),
-            _ => out.push((owner, from, to)),
+    let mut used = 0;
+    for read in 0..ranges.len() {
+        let (owner, from, to) = ranges[read];
+        if used > 0 && ranges[used - 1].0 == owner && from <= ranges[used - 1].2 {
+            ranges[used - 1].2 = ranges[used - 1].2.max(to);
+        } else {
+            ranges[used] = (owner, from, to);
+            used += 1;
         }
     }
-    *ranges = out;
+    ranges.truncate(used);
+}
+
+#[cfg(test)]
+#[test]
+fn joining_ranges_compacts_in_place_without_changing_coverage() {
+    let mut ranges = vec![(1, 4), (9, 10)];
+    join_ranges(&mut ranges, [(3, 5), (5, 9), (5, 8), (20, 30), (14, 14)]);
+    assert_eq!(ranges, [(1, 10), (20, 30)]);
+    let mut owned = vec![(1, 1, 4), (2, 3, 5)];
+    join_copy_ranges(&mut owned, [(1, 4, 9), (2, 1, 3), (2, 9, 10), (2, 7, 7)]);
+    assert_eq!(owned, [(1, 1, 9), (2, 1, 5), (2, 9, 10)]);
 }
 
 /// Whether anything is in the air.
@@ -7470,11 +7669,11 @@ fn relay_hand_back(back: &[Declared]) {
     let found = crate::shadow::find_all(&work);
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::BackScanUs, scanning.elapsed().as_micros() as u64);
-    let (mut now, mut title) = (Vec::new(), Vec::new());
+    let (mut now, mut title, mut runs) = (Vec::new(), Vec::new(), Vec::new());
     for ((shadow, from, to), found) in work.iter().zip(found) {
         let mut written = 0;
         for (at, n) in found {
-            written += shadow.relay_merge(at, n, &mut now, &mut title);
+            written += shadow.relay_merge(at, n, &mut now, &mut title, &mut runs);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
@@ -7892,12 +8091,7 @@ impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
-        static MESH: OnceLock<bool> = OnceLock::new();
-        *MESH.get_or_init(|| {
-            let mesh = mesh_shaders_supported(&self.device).unwrap_or(false);
-            tracing::info!(supported = mesh, "host device: mesh shaders");
-            mesh
-        })
+        !larp_shader::emit::mesh_emulation()
     }
 
     /// The host device as `ID3D12Device10` if it reports relaxed format
@@ -8097,6 +8291,10 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
+                ambient_used: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             })
         }
     }
@@ -8848,14 +9046,17 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // (A texture the host had no memory for has no copy and no state.)
-        fn find(seen: &mut Vec<Seen>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
-            if let Some(i) = seen.iter().position(|s| std::sync::Arc::ptr_eq(&s.hosted, hosted)) {
+        fn find(seen: &mut Vec<Seen>, indices: &mut FastMap<usize, usize>, hosted: &std::sync::Arc<Hosted>) -> Option<usize> {
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            if let Some(&i) = indices.get(&key) {
                 return Some(i);
             }
             let texture = hosted.texture(crate::texevents::Maker::Drain)?.clone();
             let state = if hosted.ready() { hosted.rest() } else { D3D12_RESOURCE_STATE_COPY_DEST };
+            let i = seen.len();
             seen.push(Seen { hosted: hosted.clone(), texture, state });
-            Some(seen.len() - 1)
+            indices.insert(key, i);
+            Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
             if seen[i].state != state {
@@ -8869,6 +9070,7 @@ impl Host {
         };
         crate::cardzones::layer(&list, true, "layer: mip handles' copies");
         let mut seen: Vec<Seen> = Vec::new();
+        let mut indices = FastMap::default();
         let mut shows = Vec::new();
         let mut buffers = Vec::new();
         // SAFETY: the list's last submission finished; live textures and
@@ -8881,7 +9083,7 @@ impl Host {
                     match op {
                         Op::Upload { into, buffer, copies } => {
                             buffers.push(buffer.clone());
-                            let Some(i) = find(&mut seen, into) else { continue };
+                            let Some(i) = find(&mut seen, &mut indices, into) else { continue };
                             move_to(&mut seen, i, D3D12_RESOURCE_STATE_COPY_DEST, &mut barriers);
                             if !barriers.is_empty() {
                                 list.ResourceBarrier(&std::mem::take(&mut barriers));
@@ -8901,7 +9103,7 @@ impl Host {
                             }
                         }
                         Op::Copy { from, into, subresources } => {
-                            let (Some(f), Some(i)) = (find(&mut seen, from), find(&mut seen, into)) else {
+                            let (Some(f), Some(i)) = (find(&mut seen, &mut indices, from), find(&mut seen, &mut indices, into)) else {
                                 continue;
                             };
                             move_to(&mut seen, f, D3D12_RESOURCE_STATE_COPY_SOURCE, &mut barriers);
@@ -8924,7 +9126,7 @@ impl Host {
                             }
                         }
                         Op::Shows { handle, hosted } => {
-                            let _ = find(&mut seen, hosted);
+                            let _ = find(&mut seen, &mut indices, hosted);
                             shows.push((*handle, hosted.clone()));
                         }
                     }
@@ -10094,18 +10296,15 @@ impl Host {
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
                 let mut back: Vec<Declared> = Vec::new();
+                let mut index: FastMap<usize, usize> = FastMap::default();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
-                        }
+                        let idx = *index.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| {
+                            let idx = back.len();
+                            back.push((shadow.clone(), Vec::new()));
+                            idx
+                        });
+                        back[idx].1.extend_from_slice(ranges);
                     }
                 }
                 relay_hand_back(&back);
@@ -10622,18 +10821,18 @@ impl Host {
     }
 
     fn send_tile_mappings(
-        unmaps: bool,
+        _unmaps: bool,
         wait_for_copies: impl FnOnce(),
         order_graphics_send: impl FnOnce(),
-        mark_graphics_send: impl FnOnce(),
+        _mark_graphics_send: impl FnOnce(),
         send: impl FnOnce(),
     ) {
-        if unmaps {
-            wait_for_copies();
-            order_graphics_send();
-        } else {
-            mark_graphics_send();
-        }
+        // D3D12 UpdateTileMappings is a resource-level GPU write on the entire
+        // reserved ID3D12Resource, so BOTH maps and unmaps must wait for any
+        // in-flight copy-queue or compute-queue writes to finish first (fixes
+        // D3D12 debug layer error 1047 on `pieces ... large`).
+        wait_for_copies();
+        order_graphics_send();
         send();
     }
 
@@ -10832,6 +11031,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let limit = late_most();
         let most = {
             let mut line = line();
             let Line { line: items, written, by_copy, lists: flying, .. } = &mut *line;
@@ -10871,14 +11071,14 @@ impl Host {
                 sent_at: sent.sent_at,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes, mark)| Late::Write(at, what, bytes, mark)));
-            *flying >= LATE_MOST
+            *flying >= limit
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
+            relay_wait(WHY_MOST, |line| line.lists < limit);
         } else {
             LINE_MOVED.notify_one();
         }
@@ -10898,7 +11098,9 @@ impl Host {
         // SAFETY: a closed list, our queue and the caller's fence.
         unsafe {
             self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-            self.queues[crate::queues::GRAPHICS].Signal(fence, value)?;
+            if let Err(e) = self.queues[crate::queues::GRAPHICS].Signal(fence, value) {
+                fail(format_args!("frame generation: submitted list but fence signal failed ({e})"));
+            }
         }
         self.card_sent(crate::queues::GRAPHICS);
         Ok(())
@@ -11445,6 +11647,16 @@ impl Host {
             None
         };
         if late {
+            let mesh_emu_used = runs.iter().any(|r| r.mesh_emu_used.load(Ordering::Relaxed));
+            let ambient_used = runs.iter().any(|r| r.ambient_used.load(Ordering::Relaxed));
+            if ambient_used {
+                let other = crate::queues::other(queue);
+                self.order(queue, self.ambient_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
+            }
+            if mesh_emu_used {
+                let other = crate::queues::other(queue);
+                self.order(queue, self.mesh_emu_fence[other].load(Ordering::Relaxed), crate::queues::WHY_SHARED);
+            }
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
@@ -11469,6 +11681,12 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            if mesh_emu_used {
+                self.mesh_emu_fence[queue].store(fence, Ordering::Relaxed);
+            }
+            if ambient_used {
+                self.ambient_fence[queue].store(fence, Ordering::Relaxed);
+            }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
             let mut writes: Vec<(usize, crate::queue::Written, usize, u64)> = Vec::new();
@@ -11726,11 +11944,55 @@ impl Host {
     /// command in a diagnostics build, the program in one without; or, in
     /// lists that never started, the pipelines they bind).
     fn removal_data(&self, runs: &[&HostList]) -> String {
+        let Ok(_report) = DRED_REPORT.try_lock() else {
+            return "; DRED report already in progress".to_owned();
+        };
+        tracing::error!("device removal: collecting DRED data");
         let Ok(dred) = self.device.cast::<ID3D12DeviceRemovedExtendedData1>() else {
             // vkd3d-proton has only the settings, as stubs: no data.
             return if dred_on() { "; no device-removed data from this D3D12".to_owned() } else { String::new() };
         };
+        struct ListSnapshot {
+            raw: usize,
+            label: String,
+            notes: Vec<Note>,
+            pipelines: Vec<String>,
+        }
+        let mut snapshots: Vec<ListSnapshot> = Vec::new();
+        let mut append = |r: &HostList, label: String| {
+            let raw = r.list.as_raw() as usize;
+            if snapshots.len() >= DRED_MAX_NODES || snapshots.iter().any(|r| r.raw == raw) {
+                return;
+            }
+            snapshots.push(ListSnapshot {
+                raw,
+                label,
+                notes: r.notes.try_lock().ok().filter(|n| n.len() <= DRED_MAX_HISTORY)
+                    .map(|n| n.clone()).unwrap_or_default(),
+                pipelines: r.pipelines.try_lock().ok()
+                    .map(|p| p.iter().cloned().collect()).unwrap_or_default(),
+            });
+        };
+        for (i, r) in runs.iter().enumerate() {
+            append(r, format!("current list {i}, id {}", r.id()));
+        }
+        let queued = if let Ok(line) = LINE.try_lock() {
+            for f in flights_of(&line) {
+                for (pos, &i) in f.order.iter().enumerate() {
+                    if let Some(list) = f.lists.get(i) {
+                        let r = list.host();
+                        append(r, format!("submission {}, list {pos}, id {}", f.number, r.id()));
+                    }
+                }
+            }
+            true
+        } else {
+            false
+        };
         let mut text = String::new();
+        if !queued {
+            text.push_str("; queued list metadata unavailable: submission lock held");
+        }
         let mut fault_va = None;
         // SAFETY: the outputs are the runtime's, valid while the device
         // lives; nodes are walked as linked, histories have their counts.
@@ -11755,14 +12017,9 @@ impl Host {
                 ] {
                     let mut names = Vec::new();
                     let mut node = head;
-                    while let Some(n) = node.as_ref()
-                        && names.len() < 8
-                    {
-                        let name = if n.ObjectNameW.is_null() {
-                            "unnamed".to_owned()
-                        } else {
-                            n.ObjectNameW.to_string().unwrap_or_default()
-                        };
+                    while names.len() < 8 {
+                        let Some(n) = dred_read(node) else { break };
+                        let name = dred_name(n.ObjectNameW.0);
                         names.push(format!("{name} (type {})", n.AllocationType.0));
                         node = n.pNext;
                     }
@@ -11770,6 +12027,7 @@ impl Host {
                         text.push_str(&format!("; {what} {names:?}"));
                     }
                 }
+                tracing::error!("DRED fault{text}");
                 text.push_str(&crate::shadow::near(va));
                 text.push_str(&crate::descriptor::host::near_heaps(va));
             }
@@ -11794,14 +12052,22 @@ impl Host {
             // Every list's progress (done/count), in the runtime's order.
             let mut progress = Vec::new();
             let mut node = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = node.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                let ours = p.pCommandList.as_ref().map(|l| l.as_raw());
-                let index = runs.iter().position(|r| Some(r.list.as_raw()) == ours);
+            while !node.is_null() && progress.len() < DRED_MAX_NODES {
+                let Some(p) = dred_read(node) else {
+                    text.push_str("; unreadable DRED breadcrumb node");
+                    break;
+                };
+                let done = dred_read(p.pLastBreadcrumbValue).map_or(0, |v| *v);
+                let ours = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                let index = snapshots.iter().position(|r| Some(r.raw) == ours);
                 progress.push(format!("{done}/{} {index:?}", p.BreadcrumbCount));
                 node = p.pNext;
             }
+            if !node.is_null() && progress.len() == DRED_MAX_NODES {
+                text.push_str("; DRED breadcrumb node limit reached");
+            }
             text.push_str(&format!("; breadcrumbs (done/count, list) {progress:?}"));
+            tracing::error!("DRED progress: {progress:?}");
             // No list in flight and no faulting address: the GPU was not
             // stopped in a command of ours. The removal came from outside the
             // lists (the driver itself, e.g. NVIDIA's shader heap filled, or
@@ -11813,36 +12079,37 @@ impl Host {
                 );
             }
             let mut plain = crumbs.pHeadAutoBreadcrumbNode;
-            while let Some(p) = plain.as_ref() {
-                let done = p.pLastBreadcrumbValue.as_ref().copied().unwrap_or(0);
-                if done < p.BreadcrumbCount && !p.pCommandHistory.is_null() {
-                    let history =
-                        std::slice::from_raw_parts(p.pCommandHistory, p.BreadcrumbCount as usize);
+            for _ in 0..progress.len() {
+                let Some(p) = dred_read(plain) else { break };
+                let Some(done) = dred_read(p.pLastBreadcrumbValue).map(|v| *v) else {
+                    text.push_str("; unreadable DRED progress counter");
+                    plain = p.pNext;
+                    continue;
+                };
+                if done < p.BreadcrumbCount {
+                    let Some(history) = dred_history(p.pCommandHistory, p.BreadcrumbCount as usize) else {
+                        text.push_str("; unreadable or oversized DRED command history");
+                        plain = p.pNext;
+                        continue;
+                    };
                     text.push_str(&format!(
                         "; a list stopped at command {done} of {} (op {})",
                         p.BreadcrumbCount, history[done as usize].0
                     ));
-                    let list = p.pCommandList.as_ref().map(|l| l.as_raw());
-                    let run = runs.iter().find(|r| Some(r.list.as_raw()) == list);
-                    // The k-th marker command is the k-th note.
-                    let markers: Vec<(u32, String)> = run.map_or_else(Vec::new, |r| {
-                        let notes = r.notes.lock().unwrap_or_else(|e| e.into_inner());
-                        history
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
-                            .zip(notes.iter())
-                            .map(|((at, _), (note, range))| {
-                                let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
-                                (at as u32, format!("{note}{}", place.unwrap_or_default()))
-                            })
-                            .collect()
-                    });
+                    let list = p.pCommandList.as_ref().map(|l| l.as_raw() as usize);
+                    let run = snapshots.iter().find(|r| Some(r.raw) == list);
+                    let mut markers = Vec::new();
+                    if let Some(r) = run {
+                        text.push_str(&format!(", {}, pipelines {:?}", r.label, r.pipelines));
+                        match pair_dred_markers(&history, &r.notes, fault_va) {
+                            Ok(paired) => markers = paired,
+                            Err(count) => text.push_str(&format!(", marker count mismatch ({count} runtime, {} recorded)", r.notes.len())),
+                        }
+                    } else {
+                        text.push_str(", no matching command list metadata");
+                    }
                     if done > 0 {
-                        text.push_str(&in_flight(history, &markers, done as usize));
-                    } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-                        text.push_str(&format!(", its pipelines {pipelines:?}"));
+                        text.push_str(&in_flight(&history, &markers, done as usize));
                     }
                 }
                 plain = p.pNext;
@@ -12060,6 +12327,10 @@ impl HostList {
     }
 
     pub(crate) fn close(&self) {
+        // Flush any deferred emulated mesh draws and return their ring
+        // slots to `COMMON` in one batched barrier before the list's close.
+        self.flush_mesh_emu();
+        self.mesh_emu_common();
         crate::query::close(self);
         self.card_budget_out();
         // The fills held for the close (`crate::fillclose`), on the thread
@@ -12085,10 +12356,218 @@ impl HostList {
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid"
+                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={})",
+                self.id(), self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
+                crate::mesh_emu::batch_enabled(), crate::mesh_emu::compact_enabled()
             ));
         }
         self.closed_side(LEASE_LIST);
+    }
+
+    /// Defers a rasterizer/OM state change into the open emulated mesh batch so
+    /// viewport/scissor/stencil/blend/depth-bounds changes never force a flush.
+    /// Returns `false` if no mesh batch is open (caller should emit immediately).
+    pub(crate) fn mesh_emu_defer_om(&self, change: crate::mesh_emu::OmChange) -> bool {
+        if !self.mesh_emu_holding.load(Ordering::Relaxed) {
+            return false;
+        }
+        let mut d = self.deferred();
+        if d.mesh_emu_batch.is_empty() {
+            return false;
+        }
+        d.mesh_emu_om_tail.push(change);
+        true
+    }
+
+    /// Stash an emulated mesh draw for batched 3-phase processing on
+    /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
+    /// would collide or the batch reached `RING` items.
+    pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
+        let bit = 1u64 << item.slot_index;
+        let mut d = self.deferred();
+        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+            let mut items = std::mem::take(&mut d.mesh_emu_batch);
+            let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
+            d.mesh_emu_batch_mask = 0;
+            drop(d);
+            if !items.is_empty() || !tail.is_empty() {
+                crate::mesh_emu::flush_batch(self, &items, &tail);
+                self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+            }
+            items.clear();
+            tail.clear();
+            d = self.deferred();
+            if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
+                d.mesh_emu_batch = items;
+            }
+            if d.mesh_emu_om_tail.is_empty() && d.mesh_emu_om_tail.capacity() < tail.capacity() {
+                d.mesh_emu_om_tail = tail;
+            }
+        }
+        if !d.mesh_emu_om_tail.is_empty() {
+            item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
+        }
+        d.mesh_emu_batch_mask |= bit;
+        d.mesh_emu_batch.push(item);
+        self.mesh_emu_holding.store(true, Ordering::Relaxed);
+        drop(d);
+        if !crate::mesh_emu::batch_enabled() {
+            self.flush_mesh_emu();
+        }
+    }
+
+    /// Number of times [`HostList::flush_mesh_emu`] has emitted commands into
+    /// this list so `draw::State` can invalidate cached root/PSO/topology state.
+    pub(crate) fn mesh_emu_flush_gen(&self) -> u32 {
+        self.mesh_emu_flush_gen.load(Ordering::Relaxed)
+    }
+
+    /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
+    pub(crate) fn flush_mesh_emu(&self) {
+        if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
+            return;
+        }
+        let (mut items, mut tail) = {
+            let mut d = self.deferred();
+            d.mesh_emu_batch_mask = 0;
+            (
+                std::mem::take(&mut d.mesh_emu_batch),
+                std::mem::take(&mut d.mesh_emu_om_tail),
+            )
+        };
+        if !items.is_empty() || !tail.is_empty() {
+            crate::mesh_emu::flush_batch(self, &items, &tail);
+            self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
+        }
+        items.clear();
+        tail.clear();
+        let mut d = self.deferred();
+        if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
+            d.mesh_emu_batch = items;
+        }
+        if d.mesh_emu_om_tail.is_empty() && d.mesh_emu_om_tail.capacity() < tail.capacity() {
+            d.mesh_emu_om_tail = tail;
+        }
+    }
+
+    pub(crate) fn ambient_used(&self) {
+        self.ambient_used.store(true, Ordering::Relaxed);
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `output`
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
+    pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_out_srv & bit) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            d.mesh_emu_out_srv |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `indirect`
+    /// buffer on this list (`COMMON` on first use, else `INDIRECT_ARGUMENT`)
+    /// and marks it as `INDIRECT_ARGUMENT`.
+    pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_ind_arg & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_ind_arg |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `slot_map`
+    /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
+    /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
+    pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_map_srv & bit) != 0 {
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+        } else {
+            d.mesh_emu_map_srv |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `compact`
+    /// buffer on this list (`COMMON` on first use, else `INDEX_BUFFER | INDIRECT_ARGUMENT`)
+    /// and marks it as `INDEX_BUFFER | INDIRECT_ARGUMENT`.
+    pub(crate) fn mesh_emu_take_compact(&self, idx: usize) -> D3D12_RESOURCE_STATES {
+        let bit = 1u64 << idx;
+        let mut d = self.deferred();
+        if (d.mesh_emu_compact_read & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_compact_read |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    /// Transitions all `mesh_emu` buffers touched by this recording back to
+    /// `COMMON` in a single batched `ResourceBarrier` call at list close.
+    fn mesh_emu_common(&self) {
+        let (out_mask, ind_mask, map_mask, compact_mask) = {
+            let mut d = self.deferred();
+            let masks = (
+                d.mesh_emu_out_srv,
+                d.mesh_emu_ind_arg,
+                d.mesh_emu_map_srv,
+                d.mesh_emu_compact_read,
+            );
+            d.mesh_emu_out_srv = 0;
+            d.mesh_emu_ind_arg = 0;
+            d.mesh_emu_map_srv = 0;
+            d.mesh_emu_compact_read = 0;
+            masks
+        };
+        if (out_mask | ind_mask | map_mask | compact_mask) == 0 {
+            return;
+        }
+        let Some(bufs) = crate::mesh_emu::buffers() else {
+            return;
+        };
+        let mut barriers = Vec::new();
+        for i in 0..bufs.slot_count() {
+            let bit = 1u64 << i;
+            let slot = bufs.slot(i);
+            if (out_mask & bit) != 0 {
+                barriers.push((
+                    &slot.output,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (ind_mask & bit) != 0 {
+                barriers.push((
+                    &slot.indirect,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (map_mask & bit) != 0 {
+                barriers.push((
+                    &slot.slot_map,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (compact_mask & bit) != 0 {
+                barriers.push((
+                    &slot.compact,
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+        }
+        crate::mesh_emu::transitions(&self.list, &barriers);
     }
 
     /// Opens the list for recording on one of this thread's allocators,
@@ -12160,9 +12639,20 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
+        self.mesh_emu_holding.store(false, Ordering::Relaxed);
+        self.mesh_emu_used.store(false, Ordering::Relaxed);
+        self.ambient_used.store(false, Ordering::Relaxed);
+        self.mesh_emu_flush_gen.store(0, Ordering::Relaxed);
         {
             let mut deferred = self.deferred();
             deferred.clear();
+            deferred.mesh_emu_batch.clear();
+            deferred.mesh_emu_batch_mask = 0;
+            deferred.mesh_emu_om_tail.clear();
+            deferred.mesh_emu_out_srv = 0;
+            deferred.mesh_emu_ind_arg = 0;
+            deferred.mesh_emu_map_srv = 0;
+            deferred.mesh_emu_compact_read = 0;
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
@@ -14925,7 +15415,9 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let interval = now.saturating_duration_since(before);
+            self.intervals.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
+            crate::benchmark::record(hwnd.0 as usize, now, interval);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -15054,7 +15546,7 @@ impl Meter {
         crate::heapfeed::line(frames);
         copy_line(frames);
         presents_ahead_line();
-        crate::shadow::back_line(frames);
+        crate::shadow::back_line(frames, back_ms);
         {
             let [passes, pieces, compares] = [0, 1, 2].map(|i| CARD_PASSES[i].swap(0, Ordering::Relaxed) as f64 / frames);
             if passes + compares > 0.0 {
@@ -15244,6 +15736,7 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
+            crate::mesh_emu::report(frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -18236,6 +18729,13 @@ impl Host {
         }
     }
 
+    /// A device-local unordered-access buffer of `size` bytes, made now, for
+    /// mesh emulation and the non-RT ambient passes (counted as geometry).
+    #[track_caller]
+    pub(crate) fn uav_buffer_now(&self, size: u64) -> Option<ID3D12Resource> {
+        self.uav_buffer(Pool::Geometry, size)
+    }
+
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state, counted in `pool`
     /// (`crate::hostmem`).
@@ -18478,6 +18978,38 @@ fn sign_extended_fault(va: u64) -> Option<u64> {
 
 /// Where the faulting address `va` lies against a range `(start, bytes)` a
 /// command reads.
+fn pair_dred_markers(
+    history: &[D3D12_AUTO_BREADCRUMB_OP], notes: &[Note], fault_va: Option<u64>,
+) -> Result<Vec<(u32, String)>, usize> {
+    let count = history.iter().filter(|&&op| op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER).count();
+    if count != notes.len() {
+        return Err(count);
+    }
+    Ok(history.iter().enumerate()
+        .filter(|(_, op)| **op == D3D12_AUTO_BREADCRUMB_OP_SETMARKER)
+        .zip(notes.iter())
+        .map(|((at, _), (note, range))| {
+            let place = fault_va.zip(*range).map(|(va, r)| fault_in(va, r));
+            (at as u32, format!("{note}{}", place.unwrap_or_default()))
+        }).collect())
+}
+
+#[test]
+fn dred_markers_never_attribute_a_truncated_history_to_another_shader() {
+    let history = [
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+        D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT,
+        D3D12_AUTO_BREADCRUMB_OP_SETMARKER,
+        D3D12_AUTO_BREADCRUMB_OP_DISPATCH,
+    ];
+    let notes = [("indirect A".into(), None), ("dispatch B".into(), None)];
+    assert_eq!(pair_dred_markers(&history, &notes, None).unwrap(),
+        vec![(0, "indirect A".into()), (2, "dispatch B".into())]);
+    assert_eq!(pair_dred_markers(&history, &notes[..1], None), Err(2));
+    assert!(in_flight(&history, &pair_dred_markers(&history, &notes, None).unwrap(), 1)
+        .contains("indirect A"));
+}
+
 fn fault_in(va: u64, (start, bytes): (u64, u64)) -> String {
     let end = start + bytes;
     if va < start {
@@ -19189,7 +19721,7 @@ mod lazy_touch_and_submit_tests {
         );
         assert_eq!(
             operations(false),
-            ["mark graphics send", "update tile mappings"]
+            ["wait for copies", "order graphics after compute", "update tile mappings"]
         );
     }
 
@@ -19290,6 +19822,32 @@ mod lazy_touch_and_submit_tests {
 
 #[cfg(test)]
 pub(crate) mod wait_test_support;
+
+fn effective_host_max_wave(min: u32, max: u32, requested: Option<&str>) -> u32 {
+    match requested.map(str::trim) {
+        Some("32") if min <= 32 && max >= 32 => 32,
+        Some("64") if min <= 64 && max >= 64 => 64,
+        _ => max,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn runtime_wave_override_respects_hardware_lanes() {
+    for (min, max, request, expected) in [
+        (32, 64, None, 64),
+        (32, 64, Some("32"), 32),
+        (32, 64, Some(" 32 "), 32),
+        (32, 64, Some("64"), 64),
+        (32, 64, Some("16"), 64),
+        (32, 64, Some("invalid"), 64),
+        (32, 32, Some("64"), 32),
+        (64, 64, Some("32"), 64),
+        (32, 64, Some(""), 64),
+    ] {
+        assert_eq!(effective_host_max_wave(min, max, request), expected);
+    }
+}
 
 #[cfg(test)]
 mod switch_tests {
@@ -19662,6 +20220,10 @@ pub(crate) mod pix_test_support {
             pipelines: Mutex::default(),
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
+            mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+            mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
+            ambient_used: std::sync::atomic::AtomicBool::new(false),
+            mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
             indirect_args: Mutex::default(),
             card_constants: Mutex::default(),
             card_reads: Mutex::default(),

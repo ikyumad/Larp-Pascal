@@ -991,7 +991,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
-            p.dropped_once.load(Ordering::Relaxed),
+            // Without the hold a first run has thousands of pipelines to make in play: a draw
+            // dropped once keeps the budget instead of making its pipeline on the title's thread.
+            p.dropped_once.load(Ordering::Relaxed) && !no_hold(),
             pipeline_wait_budget(),
             quad_variant_waits(),
         ) {
@@ -1114,7 +1116,7 @@ fn pipeline_wait_budget() -> Option<Duration> {
 fn waits_for_all() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = HEARTBEAT.load(Ordering::Relaxed) != 0;
+        let on = HEARTBEAT.load(Ordering::Relaxed) != 0 && !no_hold();
         tracing::info!(
             on,
             "pipelines: draws and dispatches wait for every pipeline being made, however long (where the title's \
@@ -1794,7 +1796,7 @@ fn in_world_load(hooked: bool, hold: bool, phases_done: bool, hold_ended_ms: u64
 /// `LARP_QUAD_PREWARM=1` ([`quad_prewarm`]) adds the variant of every
 /// pipeline that can take the mask.
 fn listed() {
-    HOLD.store(true, Ordering::Relaxed);
+    HOLD.store(!no_hold(), Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names are then
@@ -1893,6 +1895,24 @@ static LISTED_QUEUED: AtomicBool = AtomicBool::new(false);
 /// Whether the title is kept at its menu ([`holding_input`]).
 static HOLD: AtomicBool = AtomicBool::new(false);
 
+/// `LARP_PIPELINE_NO_HOLD=1` (off unless set): the title is never held for
+/// its pipelines. Its menu takes input at once, the world starts without
+/// waiting for the second batch, and draws whose pipeline is still being
+/// made go through the frame's budget ([`wait`], `LARP_PIPELINE_WAIT_MS`)
+/// instead of waiting however long: a first run on a card whose compiles
+/// take hours is playable while the workers fill the cache, with draws
+/// missing until their pipelines are made.
+fn no_hold() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_PIPELINE_NO_HOLD").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("pipelines (LARP_PIPELINE_NO_HOLD): no hold at the menu or the world's load; draws use the frame's budget");
+        }
+        on
+    })
+}
+
 /// Whether the title gets no input yet: from its first creation of a
 /// pipeline until the workers' queue has been empty for [`HOLD_EMPTY`]
 /// with the listed pipelines queued. The title's menu shows and its world
@@ -1931,6 +1951,14 @@ static AT_PHASES: AtomicBool = AtomicBool::new(false);
 pub fn wait_until_all_made() {
     let began = Instant::now();
     let waiting = WAITING.load(Ordering::Relaxed);
+    if no_hold() {
+        PHASES_DONE.store(true, Ordering::Relaxed);
+        tracing::info!(
+            queued = waiting,
+            "pipelines (LARP_PIPELINE_NO_HOLD): the title's render phases go on while the queue is made beside it"
+        );
+        return;
+    }
     feeder();
     AT_PHASES.store(true, Ordering::Relaxed);
     while WAITING.load(Ordering::Relaxed) > 0 {
@@ -3733,6 +3761,7 @@ mod tests {
         let shader = Arc::new(Shader {
             stage,
             hash: name.to_owned(),
+            ambient: None,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -3764,6 +3793,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             container: Default::default(),
+            ambient: None,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })

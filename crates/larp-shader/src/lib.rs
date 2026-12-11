@@ -78,6 +78,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/lower.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/mod.rs"),
+        include_str!("emit/mesh_emu.rs"),
         include_str!("emit/sampler.rs"),
         include_str!("emit/shader.rs"),
         include_str!("emit/sites.rs"),
@@ -118,6 +119,7 @@ pub fn scoped_sources() -> &'static [&'static str] {
 /// `ir.rs`'s tests (`ir/tests.rs`, compiled by tests only).
 pub fn aux_sources() -> &'static [&'static str] {
     &[
+        include_str!("emit/bary_gs.rs"),
         include_str!("emit/buffer_tests.rs"),
         include_str!("emit/host.rs"),
         include_str!("emit/rect.rs"),
@@ -134,10 +136,19 @@ pub const SWITCHES: &[&str] = &[
     "LARP_DEFER_DISCARDS",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HOST_WAVE",
+    "LARP_EMULATE_BARYCENTRICS",
+    "LARP_HEAP_NONUNIFORM",
+    "LARP_MESH_EMU_CLEAR",
+    "LARP_MESH_EMU_HEAP_FIRST_LANE",
+    "LARP_MESH_EMU_COHERENT_VIEWS",
+    "LARP_MESH_EMU_GUARD_POS",
+    "LARP_PS_COLOR_SCALE",
+    "LARP_PS_KEEP_WATERFALL",
     "LARP_JOIN_EDGES",
     "LARP_LOOP_EXIT",
     "LARP_LOOP_REPORT",
     "LARP_MESH_EDGE_FLAGS",
+    "LARP_RT_MISS",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];
