@@ -12355,8 +12355,20 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let last = if dred_on() {
+                let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
+                let from = notes.len().saturating_sub(48);
+                let mut s = format!("; its last {} of {} noted commands:", notes.len() - from, notes.len());
+                for (what, _) in &notes[from..] {
+                    s.push_str("\n    ");
+                    s.push_str(what);
+                }
+                s
+            } else {
+                "; LARP_D3D12_DRED=1 lists the commands noted into it".to_owned()
+            };
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={})",
+                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={}){last}",
                 self.id(), self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
                 crate::mesh_emu::batch_enabled(), crate::mesh_emu::compact_enabled()
             ));
