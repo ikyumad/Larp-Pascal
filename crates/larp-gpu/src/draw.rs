@@ -6097,6 +6097,12 @@ impl State {
         {
             let fast_cap = bufs.fast_group_cap(&emu.info);
             if fast_cap != 0 {
+                if crate::mesh_emu::fast_batch_enabled()
+                    && crate::mesh_emu::batch_enabled()
+                    && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
+                {
+                    return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap);
+                }
                 return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
             }
         }
@@ -6150,6 +6156,7 @@ impl State {
                     gfx_bindings,
                     pre_om: Vec::new(),
                     dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                    fast: None,
                 });
             } else {
                 let mut base = 0u32;
@@ -6177,6 +6184,7 @@ impl State {
                         gfx_bindings: gfx_bindings.clone(),
                         pre_om: Vec::new(),
                         dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                        fast: None,
                     });
                     base += count;
                 }
@@ -6349,6 +6357,102 @@ impl State {
         crate::mesh_emu::STAT_DIRECT_VERTS.fetch_add(u64::from(total) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
         if !fast.used.swap(true, Ordering::Relaxed) {
             tracing::info!(pipeline = %p.name, indexed = fast.indexed, "mesh fast direct executed");
+        }
+        DRAWN.fetch_add(1, Ordering::Relaxed);
+        true
+    }
+
+    /// Queues fast mesh draws (`LARP_MESH_FAST`) in the mesh batch instead of flushing it for
+    /// each one: `direct_groups` groups at once, or (0) a single-record indirect draw at
+    /// `args_base + args_off`. Old Wolf v0.3.5 (victory-rx580 84b3f22) runs its mesh programs
+    /// as vertex shaders through the same passes as its other emulated draws.
+    #[allow(clippy::too_many_arguments)]
+    fn push_mesh_fast(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        emu: &crate::pipeline::host::EmulatedMeshPipeline,
+        fast: &crate::pipeline::host::FastMeshPipeline,
+        bufs: &crate::mesh_emu::Buffers,
+        direct_groups: u32,
+        args_base: u64,
+        args_off: u32,
+        cap: u32,
+    ) -> bool {
+        self.ensure_mesh_emu_heaps(list);
+        let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
+            return false;
+        };
+        let mut gfx_bindings = crate::mesh_emu::GfxBindings::Zero;
+        for stage in &fast.gfx_stages {
+            let Some(resolved) = self.resolve_stage_for_batch(list, stage) else {
+                return false;
+            };
+            gfx_bindings.push(resolved);
+        }
+        self.targets_used(list);
+        let kept_key = (list.id(), !self.pipeline);
+        if self.mesh_emu_kept != kept_key {
+            self.mesh_emu_kept = kept_key;
+            list.used_pipeline(&p.name);
+            list.keep(&fast.cs_pso);
+            list.keep(&fast.cs_root);
+            list.keep(&fast.gfx_pso);
+            list.keep(&fast.gfx_root);
+        }
+        let draw = crate::mesh_emu::FastDraw {
+            cs_ib_param: fast.cs_ib_param,
+            gfx_base_param: fast.gfx_base_param,
+            gfx_map_param: fast.gfx_map_param,
+            indexed: fast.indexed,
+        };
+        let item = |slot_index: usize, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
+            crate::mesh_emu::PendingMeshDraw {
+                slot_index,
+                direct_groups: groups,
+                direct_base: base,
+                args_base,
+                args_off,
+                cap,
+                max_primitives: emu.info.max_primitives,
+                group_bytes: emu.info.fast_group_bytes(),
+                cs_pso: fast.cs_pso.clone(),
+                cs_root: fast.cs_root.clone(),
+                cs_uav_param: emu.cs_uav_param,
+                cs_base_param: emu.cs_base_param,
+                cs_map_param: emu.cs_map_param,
+                cs_binding,
+                gfx_pso: fast.gfx_pso.clone(),
+                gfx_root: fast.gfx_root.clone(),
+                gfx_srv_param: fast.gfx_srv_param,
+                gfx_bindings,
+                pre_om: Vec::new(),
+                dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                fast: Some(draw),
+            }
+        };
+        if direct_groups == 0 {
+            let slot = bufs.next_slot();
+            list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
+            crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let mut base = 0u32;
+            while base < direct_groups {
+                let count = (direct_groups - base).min(cap);
+                let slot = bufs.next_slot();
+                list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
+                base += count;
+            }
+            crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
+            crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+            crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(direct_groups), Ordering::Relaxed);
+            crate::mesh_emu::STAT_DIRECT_VERTS
+                .fetch_add(u64::from(direct_groups) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
+        }
+        crate::benchmark::fast_draw();
+        if !fast.used.swap(true, Ordering::Relaxed) {
+            tracing::info!(pipeline = %p.name, indexed = fast.indexed, direct = direct_groups != 0, "mesh fast batched executed");
         }
         DRAWN.fetch_add(1, Ordering::Relaxed);
         true
@@ -6547,6 +6651,9 @@ impl State {
             && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
             && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
         {
+            if single_fast && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
+                return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap);
+            }
             return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
         }
         let batching = crate::mesh_emu::batch_enabled();
@@ -6599,6 +6706,7 @@ impl State {
                 gfx_bindings,
                 pre_om: Vec::new(),
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                fast: None,
             });
             if batching {
                 crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
