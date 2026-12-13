@@ -924,4 +924,28 @@ mod tests {
         .expect("uniform sop-mask readfirstlane must succeed in mesh vertex mode");
         assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
     }
+
+    #[test]
+    fn fast_mesh_vertex_accepts_exec_scoped_sop_mask_readfirstlane() {
+        use super::super::{emit, lower};
+        // Same SOP-mask pattern inside a per-lane EXEC guard (v_cmpx_lt_u32 narrows EXEC,
+        // then s_cselect_b64(exec, 0) + v_cndmask_b32 + v_readfirstlane_b32 runs under that EXEC).
+        let body = [
+            0x7D92_0081, // v_cmpx_lt_u32 v0, 1 (narrows EXEC per lane)
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0x8580_807E, // s_cselect_b64 s[0:1], exec, 0
+            0xD501_0005, // v_cndmask_b32 v5, 0, 1, s[0:1]
+            0x0001_0280,
+            0x7E0C_0505, // v_readfirstlane_b32 s6, v5
+        ];
+        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh_wave(true, 0, &body, emit))
+            .expect("index compute");
+        let emu = cs.mesh_emu.as_ref().expect("mesh layout");
+        let plan = vertex_plan(emu, None).expect("plan");
+        let vs = lower::with_mesh_vertex(plan, || {
+            lower::with_mesh_vertex_indexed(|| fixture_fast_mesh_wave(true, 0, &body, emit))
+        })
+        .expect("exec-scoped sop-mask readfirstlane must succeed in mesh vertex mode");
+        assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
+    }
 }

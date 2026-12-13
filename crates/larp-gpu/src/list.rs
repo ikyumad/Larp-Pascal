@@ -2378,7 +2378,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_mesh_emu(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -2432,7 +2432,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state(this, |list, s| {
+        with_state_mesh_emu(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
