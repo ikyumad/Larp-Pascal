@@ -122,6 +122,14 @@ impl Validator {
         if let Some(p) = std::env::var_os("LARP_DXIL") {
             return Some(p.into());
         }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(dir) = exe.parent()
+        {
+            let beside = dir.join("dxil.dll");
+            if beside.is_file() {
+                return Some(beside);
+            }
+        }
         let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
         let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
             .ok()?
