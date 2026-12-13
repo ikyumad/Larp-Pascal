@@ -187,6 +187,21 @@ pub(crate) fn on(role: Role) -> bool {
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
 }
 
+/// `LARP_AMBIENT_ONLY=1` (opt-in, non-RT only): replaces `CS_ScreenProbes_TemporalResolve`
+/// directly with the fast screen-space GI stand-in instead of running the title's broken
+/// ray-less RTGI resolve and blending with its stale probe output.
+pub(crate) fn replace_resolve() -> bool {
+    static ASKED: OnceLock<bool> = OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        let on = std::env::var_os("LARP_AMBIENT_ONLY").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!("ambient fast-GI replace enabled (LARP_AMBIENT_ONLY=1)");
+        }
+        on
+    });
+    asked && !crate::rt::on() && set() != Set::Off
+}
+
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
 /// `estimate`, the `builder` running, the `band` asked for. Frames where the
 /// builder rests count as frames without rays, as for `LARP_AMBIENT`.
@@ -427,7 +442,7 @@ cbuffer Set : register(b0) {
     uint frame_lo;
     uint frame_hi; uint camera_valid; float camera_near; float camera_tan;
     float4 camera_right; float4 camera_up; float4 camera_forward; float4 camera_at;
-    float camera_far; float camera_aspect; float unused0; float unused1;
+    float camera_far; float camera_aspect; uint replace_only; float unused1;
 };
 Texture2D<float> depth : register(t0);
 // Cells: the light they send out (then, at CELLS, the slow mean), from
@@ -931,8 +946,13 @@ void raise(uint3 at : SV_DispatchThreadID) {
         light[p] = pack(found);
         return;
     }
-    // Preserve the title's light until a keep and gather have executed.
-    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
+    // Preserve the title's light until a keep and gather have executed (unless replacing it).
+    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) {
+        if (replace_only != 0) {
+            light[p] = pack(float3(0.15, 0.145, 0.14) * open);
+        }
+        return;
+    }
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     uint2 grid = ready_grid();
@@ -988,6 +1008,10 @@ void raise(uint3 at : SV_DispatchThreadID) {
         : 0.0;
     float3 floor_light = floor_tint * (adaptive_floor * open);
     found = (isnan(found) || isinf(found)) ? floor_light : max(found, floor_light);
+    if (replace_only != 0) {
+        light[p] = pack(found * least);
+        return;
+    }
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
     // Magenta/violet garbage the probes' memory held (green far under red and
@@ -1617,6 +1641,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
+    words[38] = u32::from(role == Role::Resolve && replace_resolve());
     let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
     if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
         words[14] = u32::from(role == Role::Resolve && constant == 0.0);

@@ -4737,6 +4737,20 @@ impl State {
         list.note_op(|| self.op_text(format!("dispatch {x}x{y}x{z}"), true));
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
+        let role = p.stages.first().and_then(|s| s.shader.ambient);
+        if role == Some(crate::ambient::Role::Resolve)
+            && crate::ambient::replace_resolve()
+            && ![x, y, z].contains(&0)
+            && self.ambient(list, p, crate::ambient::Role::Resolve)
+        {
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, true, None);
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.host_roots[1] = 0;
+            self.host_pipeline = 0;
+            self.sent.begin(true);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
         match group_base(p) {
@@ -4763,7 +4777,7 @@ impl State {
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
-        if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
+        if let Some(role) = role
             && crate::ambient::on(role)
             && ![x, y, z].contains(&0)
             && self.ambient(list, p, role)
