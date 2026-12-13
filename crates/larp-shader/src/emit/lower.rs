@@ -1431,12 +1431,52 @@ pub(super) fn lane_uniform(p: &Program, st: &Structured, all: &[bool]) -> HashSe
         let block = &p.blocks[b];
         let whole = block.preds.iter().all(|&q| all.get(q).copied().unwrap_or(false));
         for phi in &block.phis {
-            if matches!(phi.reg, Reg::V(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
+            if matches!(phi.reg, Reg::V(_) | Reg::S(_)) && whole && phi.args.iter().all(|a| same.contains(a)) {
                 same.insert(phi.value);
             }
         }
         for (i, inst) in block.insts.iter().enumerate() {
             let name = inst.name();
+            if let Fields::Sop { src, .. } = &inst.fields {
+                let mask_op = match name {
+                    "s_mov_b64"
+                    | "s_not_b64"
+                    | "s_and_b64"
+                    | "s_or_b64"
+                    | "s_xor_b64"
+                    | "s_andn2_b64"
+                    | "s_orn2_b64"
+                    | "s_nand_b64"
+                    | "s_nor_b64"
+                    | "s_xnor_b64"
+                    | "s_cselect_b64" => true,
+                    "s_mov_b32"
+                    | "s_not_b32"
+                    | "s_and_b32"
+                    | "s_or_b32"
+                    | "s_xor_b32"
+                    | "s_andn2_b32"
+                    | "s_orn2_b32"
+                    | "s_cselect_b32" => !p.wave64,
+                    _ => false,
+                };
+                if mask_op {
+                    let full_exec = all.get(b).copied().unwrap_or(false) && st.guards[b][i].is_none();
+                    let uniform_mask = src.iter().all(|op| match *op {
+                        Operand::Const(128 | 193) => true, // 0 or -1: same bit in every lane
+                        Operand::Scalar { code: NULL, .. } => true,
+                        Operand::Scalar { code, .. } if code == EXEC || code == EXEC + 1 => full_exec,
+                        Operand::Scalar { code, dwords } => (0..dwords).all(|k| {
+                            inst.read(Reg::S(code + k)).is_some_and(|x| same.contains(&x))
+                        }),
+                        _ => false,
+                    });
+                    if uniform_mask {
+                        same.extend(inst.writes.iter().filter(|w| w.0 != Reg::Scc).map(|w| w.1));
+                    }
+                }
+                continue;
+            }
             let ops: Vec<Operand> = match &inst.fields {
                 Fields::Valu(v)
                     if v.dpp.is_none()

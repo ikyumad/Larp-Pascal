@@ -759,7 +759,7 @@ mod tests {
         }
     }
 
-    fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
+    fn fixture_fast_mesh_wave<F>(wave64: bool, lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
     where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
         use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
         let mut words = Vec::new();
@@ -769,8 +769,8 @@ mod tests {
         words.extend_from_slice(body);
         words.extend([0xf800_00cf, 0x0302_0100, 0xf800_0941, 4, 0xbf81_0000]);
         let native = NativeProgram {
-            stage: HwStage::Ms, wave64: false, vgprs: 8, layout: Vec::new(), used: Vec::new(),
-            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: 32, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
+            stage: HwStage::Ms, wave64, vgprs: 8, layout: Vec::new(), used: Vec::new(),
+            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: if wave64 { 64 } else { 32 }, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
         };
         let sig = super::super::container::signature(&[SigElement {
@@ -783,6 +783,11 @@ mod tests {
         let io = crate::io::raise(&p, &native).expect("io");
         let res = crate::resource::track(&p, &native.layout, native.stage, Some(&st)).expect("resources");
         f(&c, &native, &p, &st, &io, &res)
+    }
+
+    fn fixture_fast_mesh<F>(lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
+    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+        fixture_fast_mesh_wave(false, lds_bytes, body, f)
     }
 
     #[test]
@@ -886,5 +891,37 @@ mod tests {
         with_primitives.prim_dwords = 3;
         assert_eq!(with_primitives.fast_group_bytes(), 1024);
         assert_eq!(with_primitives.group_bytes(), 2048);
+    }
+
+    #[test]
+    fn fast_mesh_vertex_accepts_uniform_sop_mask_readfirstlane() {
+        use super::super::{emit, lower};
+        // DXC SetMeshOutputCounts prologue pattern in wave64:
+        // s_cmp_eq_u32 s0, 0
+        // s_cselect_b64 s[0:1], exec, 0
+        // s_cmp_gt_u32 s2, s5
+        // s_cselect_b64 s[2:3], exec, 0
+        // s_or_b64 s[0:1], s[0:1], s[2:3]
+        // v_cndmask_b32 v5, 0, 1, s[0:1]
+        // v_readfirstlane_b32 s6, v5
+        let body = [
+            0xBF06_8000,
+            0x8580_807E,
+            0xBF08_0502,
+            0x8582_807E,
+            0x8880_0200,
+            0xD501_0005,
+            0x0001_0280,
+            0x7E0C_0505,
+        ];
+        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh_wave(true, 0, &body, emit))
+            .expect("index compute");
+        let emu = cs.mesh_emu.as_ref().expect("mesh layout");
+        let plan = vertex_plan(emu, None).expect("plan");
+        let vs = lower::with_mesh_vertex(plan, || {
+            lower::with_mesh_vertex_indexed(|| fixture_fast_mesh_wave(true, 0, &body, emit))
+        })
+        .expect("uniform sop-mask readfirstlane must succeed in mesh vertex mode");
+        assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
     }
 }
