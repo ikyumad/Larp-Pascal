@@ -1079,24 +1079,35 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 return None;
             }
             if crate::resource::host_side(b.first).is_some() {
+                list.flush_mesh_emu();
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
             None
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
+        1 => {
+            let first = if b.first.is_null() {
                 b.first
             } else {
                 host(b.first)?
-            },
-            second: if b.second == 0 {
+            };
+            let second = if b.second == 0 {
                 0
             } else {
                 host(b.second as This)? as u64
-            },
-            ..*b
-        }),
+            };
+            // D3D12 refuses an aliasing barrier with nonzero flags or identical
+            // non-null resources (Close E_FAIL).
+            if !first.is_null() && first as u64 == second {
+                return None;
+            }
+            Some(Barrier {
+                first,
+                second,
+                flags: 0,
+                ..*b
+            })
+        }
         2 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first

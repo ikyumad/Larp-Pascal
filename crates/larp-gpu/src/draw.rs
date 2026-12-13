@@ -3119,6 +3119,7 @@ impl State {
         // Skip redundant OMSetRenderTargets calls with identical resolved views so
         // emulated mesh batches are not flushed unnecessarily mid-pass.
         if self.targets_set
+            && !list.has_pass_state_left()
             && self.target_handles.as_slice() == handles
             && self.depth_handle == depth
             && self.target_views.len() == handles.len()
