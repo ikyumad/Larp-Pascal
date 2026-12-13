@@ -202,6 +202,22 @@ pub(crate) fn replace_resolve() -> bool {
     asked && !crate::rt::on() && set() != Set::Off
 }
 
+/// `LARP_AMBIENT_HYBRID=0` (opt-in): skips the 3 extra screen-space history-reprojection
+/// ray-tracing passes (`link_history`, `trace_diffuse`, `snapshot`) on non-RT GPUs, keeping
+/// only the fast directional harmonics stand-in.
+fn hybrid_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let off = std::env::var("LARP_AMBIENT_HYBRID")
+            .ok()
+            .is_some_and(|v| matches!(v.trim(), "0" | "off" | "OFF" | "false" | "FALSE"));
+        if off {
+            tracing::info!("ambient hybrid screen-space tracer disabled (LARP_AMBIENT_HYBRID=0)");
+        }
+        !off
+    })
+}
+
 /// [`on`] from what it depends on: `any` stand-in set, the diffuse one an
 /// `estimate`, the `builder` running, the `band` asked for. Frames where the
 /// builder rests count as frames without rays, as for `LARP_AMBIENT`.
@@ -1642,7 +1658,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
     words[38] = u32::from(role == Role::Resolve && replace_resolve());
-    let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on());
+    let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on() && hybrid_enabled());
     if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
         words[14] = u32::from(role == Role::Resolve && constant == 0.0);
         let camera = if role == Role::Radiance || views.history_depth {

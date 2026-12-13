@@ -1510,6 +1510,13 @@ fn mesh_memory_limit(dedicated: u64, budget: u64) -> u64 {
 }
 
 fn mesh_ring_size(memory: u64) -> usize {
+    if let Some(custom) = std::env::var("LARP_MESH_EMU_RING")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| (1..=RING).contains(&n))
+    {
+        return custom;
+    }
     if memory != 0 && memory <= 8 << 30 { 32 } else { RING }
 }
 

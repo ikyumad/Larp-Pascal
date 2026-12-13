@@ -570,7 +570,12 @@ pub(crate) struct FastMeshPipeline {
 fn mesh_fast_refused(why: &str, hash: &str) {
     static SEEN: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
-    let kind = why.split(':').next().unwrap_or(why).to_owned();
+    let kind = why
+        .rsplit(':')
+        .next()
+        .unwrap_or(why)
+        .trim()
+        .to_owned();
     let count = match seen.iter_mut().find(|(k, _)| *k == kind) {
         Some((_, n)) => { *n += 1; *n }
         None => { seen.push((kind, 1)); 1 }

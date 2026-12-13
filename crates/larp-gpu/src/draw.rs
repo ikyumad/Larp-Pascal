@@ -79,6 +79,38 @@ fn index_view_uses_legal_format_and_alignment() {
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShadowSkipPolicy {
+    KeepAll,
+    SkipAll,
+    KeepNear(u32),
+}
+
+impl ShadowSkipPolicy {
+    fn from_env(var: &str) -> Self {
+        let Some(raw) = std::env::var(var).ok() else {
+            return Self::KeepAll;
+        };
+        let v = raw.trim().to_ascii_lowercase();
+        match v.as_str() {
+            "" | "0" | "off" | "false" | "none" => Self::KeepAll,
+            "1" | "all" | "true" | "on" => Self::SkipAll,
+            "far" | "near" | "smart" => Self::KeepNear(2),
+            _ => {
+                if let Some(n) = v
+                    .strip_prefix("keep=")
+                    .or_else(|| v.strip_prefix("near="))
+                    .and_then(|s| s.parse::<u32>().ok())
+                {
+                    if n == 0 { Self::SkipAll } else { Self::KeepNear(n) }
+                } else {
+                    Self::KeepAll
+                }
+            }
+        }
+    }
+}
+
 thread_local! {
     /// While a stage's tables are walked (`State::bind`): whether that
     /// stage's shader can store to buffers (`Translated::stores`).
@@ -3084,6 +3116,19 @@ impl State {
         if crate::host::host().is_none() {
             return;
         }
+        // Skip redundant OMSetRenderTargets calls with identical resolved views so
+        // emulated mesh batches are not flushed unnecessarily mid-pass.
+        if self.targets_set
+            && self.target_handles.as_slice() == handles
+            && self.depth_handle == depth
+            && self.target_views.len() == handles.len()
+            && self.depth_view == crate::descriptor::dsv_record(depth)
+            && handles.iter().zip(&self.target_views).all(|(&h, prev)| {
+                crate::descriptor::rtv_record(h).as_ref() == Some(prev)
+            })
+        {
+            return;
+        }
         list.flush_mesh_emu();
         self.target_handles.clear();
         self.target_handles.extend_from_slice(handles);
@@ -5796,40 +5841,22 @@ impl State {
     /// - `far` / `smart` (or `keep=N`): keep near cascades `0..N` (default `N=2`, i.e.
     ///   character/vehicle/nearby shadows) and skip distant cascades `>= N`.
     fn is_shadow_mesh_pass(&self) -> bool {
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Policy {
-            KeepAll,
-            SkipAll,
-            KeepNear(u32),
-        }
-        static POLICY: std::sync::OnceLock<Policy> = std::sync::OnceLock::new();
-        let policy = *POLICY.get_or_init(|| {
-            let Some(raw) = std::env::var("LARP_SKIP_SHADOW_MESH").ok() else {
-                return Policy::KeepAll;
-            };
-            let v = raw.trim().to_ascii_lowercase();
-            match v.as_str() {
-                "" | "0" | "off" | "false" | "none" => Policy::KeepAll,
-                "1" | "all" | "true" | "on" => Policy::SkipAll,
-                "far" | "near" | "smart" => Policy::KeepNear(2),
-                _ => {
-                    if let Some(n) = v
-                        .strip_prefix("keep=")
-                        .or_else(|| v.strip_prefix("near="))
-                        .and_then(|s| s.parse::<u32>().ok())
-                    {
-                        if n == 0 {
-                            Policy::SkipAll
-                        } else {
-                            Policy::KeepNear(n)
-                        }
-                    } else {
-                        Policy::KeepAll
-                    }
-                }
-            }
-        });
-        if policy == Policy::KeepAll {
+        static POLICY: std::sync::OnceLock<ShadowSkipPolicy> = std::sync::OnceLock::new();
+        let policy = *POLICY.get_or_init(|| ShadowSkipPolicy::from_env("LARP_SKIP_SHADOW_MESH"));
+        self.shadow_pass_matches(policy, true)
+    }
+
+    /// Optional performance knob (`LARP_SKIP_SHADOW_VS`): same cascade policy as
+    /// `LARP_SKIP_SHADOW_MESH`, applied to traditional VS+PS depth-only shadow draws
+    /// (e.g. distant octahedral imposter tree shadows `PS_OctaOrthoVSplit`).
+    fn is_shadow_vs_pass(&self) -> bool {
+        static POLICY: std::sync::OnceLock<ShadowSkipPolicy> = std::sync::OnceLock::new();
+        let policy = *POLICY.get_or_init(|| ShadowSkipPolicy::from_env("LARP_SKIP_SHADOW_VS"));
+        self.shadow_pass_matches(policy, false)
+    }
+
+    fn shadow_pass_matches(&self, policy: ShadowSkipPolicy, log_diag: bool) -> bool {
+        if policy == ShadowSkipPolicy::KeepAll {
             return false;
         }
         if !self.target_handles.iter().all(|&t| t == 0) || self.depth_handle == 0 {
@@ -5856,10 +5883,13 @@ impl State {
             0
         };
         let skip = match policy {
-            Policy::KeepAll => false,
-            Policy::SkipAll => true,
-            Policy::KeepNear(keep) => cascade_idx >= keep,
+            ShadowSkipPolicy::KeepAll => false,
+            ShadowSkipPolicy::SkipAll => true,
+            ShadowSkipPolicy::KeepNear(keep) => cascade_idx >= keep,
         };
+        if !log_diag {
+            return skip;
+        }
         // One-time diagnostic summary so we can verify exact cascade layout in logs.
         static DIAG_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !DIAG_DONE.load(Ordering::Relaxed) {
@@ -8241,6 +8271,10 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if self.is_shadow_vs_pass() {
+            crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
         if crate::hudless::wanted() {
@@ -8552,6 +8586,10 @@ impl State {
         if self.masked_out() {
             return;
         }
+        if self.is_shadow_vs_pass() {
+            crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
         // Indexed rectangles are drawn by the rectangle geometry stage
@@ -8647,6 +8685,10 @@ impl State {
         const MESH: u32 = 10;
         // (done: nothing of it exists)
         if kind != DISPATCH && self.masked_out() {
+            return true;
+        }
+        if (kind == DRAW || kind == INDEXED) && self.is_shadow_vs_pass() {
+            crate::mesh_emu::STAT_SHADOW_SKIP.fetch_add(1, Ordering::Relaxed);
             return true;
         }
         #[cfg(feature = "diagnostics")]
