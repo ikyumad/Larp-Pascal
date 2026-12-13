@@ -24,6 +24,8 @@ pub(crate) static STAT_DIRECT_GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_INDIRECT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FAST_IND_NO_PIPE: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FAST_IND_CAP_SKIP: AtomicU64 = AtomicU64::new(0);
 
 /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
 pub(crate) fn report(frames: f64) {
@@ -41,12 +43,14 @@ pub(crate) fn report(frames: f64) {
     let dv = STAT_DIRECT_VERTS.swap(0, Ordering::Relaxed);
     let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
     let fi_fast = STAT_FAST_INDIRECT.swap(0, Ordering::Relaxed);
+    let fi_nopipe = STAT_FAST_IND_NO_PIPE.swap(0, Ordering::Relaxed);
+    let fi_capskip = STAT_FAST_IND_CAP_SKIP.swap(0, Ordering::Relaxed);
     if db + di + ib + ii + sk + fl == 0 {
         return;
     }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0}",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (nopipe {:.0}, capskip {:.0})",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -60,6 +64,8 @@ pub(crate) fn report(frames: f64) {
         (dv as f64 / frames) / 1_000_000.0,
         fd as f64 / frames,
         fi_fast as f64 / frames,
+        fi_nopipe as f64 / frames,
+        fi_capskip as f64 / frames,
     );
 }
 
@@ -98,6 +104,25 @@ pub(crate) const COMPACT_READ_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STAT
 
 /// Fallback per-slot sizes for the compacted index buffer (`Slot::compact`).
 const COMPACT_FALLBACK_SIZES: &[u64] = &[2 << 20, 1 << 20, 512 << 10];
+
+/// Per-slot index buffer size when `LARP_MESH_FAST=1` is enabled: `6 MiB` holds
+/// `4096 * 128 * 12` bytes, matching `MAX_GROUP_CAP` for all standard `<= 128`-primitive
+/// meshlets so `indirect_fast_cap` does not reject indirect draws back to the slow path.
+const FAST_COMPACT_BYTES: u64 = 6 << 20;
+
+fn preferred_compact_size(output_size: u64, compact: bool, fast: bool) -> u64 {
+    if !compact && !fast {
+        64 << 10
+    } else if fast && output_size >= (4 << 20) {
+        FAST_COMPACT_BYTES
+    } else if output_size >= (8 << 20) {
+        COMPACT_FALLBACK_SIZES[0]
+    } else if output_size >= (4 << 20) {
+        COMPACT_FALLBACK_SIZES[1]
+    } else {
+        COMPACT_FALLBACK_SIZES[2]
+    }
+}
 
 /// One set of intermediate GPU buffers used by an emulated mesh draw.
 pub(crate) struct Slot {
@@ -1512,68 +1537,70 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     }
 
     let fast = fast_enabled(h);
-    let mut compact_size = COMPACT_FALLBACK_SIZES[0];
+    let compact_on = compact_enabled();
+    let mut compact_size = preferred_compact_size(OUTPUT_FALLBACK_SIZES[0], compact_on, fast);
     'sizes: for size in candidates {
-        compact_size = if !compact_enabled() && !fast {
-            64 << 10
-        } else if size >= (8 << 20) {
-            COMPACT_FALLBACK_SIZES[0]
-        } else if size >= (4 << 20) {
-            COMPACT_FALLBACK_SIZES[1]
+        let preferred_compact = preferred_compact_size(size, compact_on, fast);
+        let compact_candidates: [u64; 2] = if fast && preferred_compact > COMPACT_FALLBACK_SIZES[0] {
+            [preferred_compact, COMPACT_FALLBACK_SIZES[0]]
         } else {
-            COMPACT_FALLBACK_SIZES[2]
+            [preferred_compact, preferred_compact]
         };
-        for count in [preferred_ring, 32].into_iter().take(if preferred_ring == 32 { 1 } else { 2 }) {
-            if !mesh_pool_allowed(size, compact_size, count, memory) {
-                tracing::warn!(output_mb = size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
-                continue;
-            }
-            let mut made = Vec::with_capacity(count);
-            let mut ok = true;
-            for idx in 0..count {
-                let Some(output) = h.uav_buffer_now(size) else {
-                    ok = false;
+        let compact_n = if compact_candidates[0] != compact_candidates[1] { 2 } else { 1 };
+        for &csize in &compact_candidates[..compact_n] {
+            compact_size = csize;
+            for count in [preferred_ring, 32].into_iter().take(if preferred_ring == 32 { 1 } else { 2 }) {
+                if !mesh_pool_allowed(size, compact_size, count, memory) {
+                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
+                    continue;
+                }
+                let mut made = Vec::with_capacity(count);
+                let mut ok = true;
+                for idx in 0..count {
+                    let Some(output) = h.uav_buffer_now(size) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(indirect) = h.uav_buffer_now(64) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(slot_map) = h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4) else {
+                        ok = false;
+                        break;
+                    };
+                    let Some(compact) = h.uav_buffer_now(compact_size) else {
+                        ok = false;
+                        break;
+                    };
+                    // SAFETY: valid GPU buffers.
+                    let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
+                        (
+                            output.GetGPUVirtualAddress(),
+                            indirect.GetGPUVirtualAddress(),
+                            slot_map.GetGPUVirtualAddress(),
+                            compact.GetGPUVirtualAddress(),
+                        )
+                    };
+                    made.push(Slot {
+                        index: idx,
+                        output,
+                        output_va,
+                        indirect,
+                        indirect_va,
+                        slot_map,
+                        slot_map_va,
+                        compact,
+                        compact_va,
+                    });
+                }
+                if ok && made.len() == count {
+                    chosen = Some((size, made));
+                    break 'sizes;
+                }
+                if preferred_ring == 32 {
                     break;
-                };
-                let Some(indirect) = h.uav_buffer_now(64) else {
-                    ok = false;
-                    break;
-                };
-                let Some(slot_map) = h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4) else {
-                    ok = false;
-                    break;
-                };
-                let Some(compact) = h.uav_buffer_now(compact_size) else {
-                    ok = false;
-                    break;
-                };
-                // SAFETY: valid GPU buffers.
-                let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
-                    (
-                        output.GetGPUVirtualAddress(),
-                        indirect.GetGPUVirtualAddress(),
-                        slot_map.GetGPUVirtualAddress(),
-                        compact.GetGPUVirtualAddress(),
-                    )
-                };
-                made.push(Slot {
-                    index: idx,
-                    output,
-                    output_va,
-                    indirect,
-                    indirect_va,
-                    slot_map,
-                    slot_map_va,
-                    compact,
-                    compact_va,
-                });
-            }
-            if ok && made.len() == count {
-                chosen = Some((size, made));
-                break 'sizes;
-            }
-            if preferred_ring == 32 {
-                break;
+                }
             }
         }
     }
@@ -2278,6 +2305,9 @@ mod tests {
         assert_eq!(indirect_fast_cap(128, 512), Some(512));
         assert_eq!(indirect_fast_cap(0, 512), None);
         assert_eq!(indirect_fast_cap(128, 0), None);
+        let fast_compact = preferred_compact_size(8 << 20, false, true);
+        assert_eq!(fast_index_capacity(fast_compact, 128, MAX_GROUP_CAP), MAX_GROUP_CAP);
+        assert_eq!(indirect_fast_cap(MAX_GROUP_CAP, fast_index_capacity(fast_compact, 128, MAX_GROUP_CAP)), Some(MAX_GROUP_CAP));
     }
 
     #[test]

@@ -6644,17 +6644,22 @@ impl State {
         } else {
             (args_base, 0u32, 0u32)
         };
-        if let Some(fast) = emu.fast.as_ref()
-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe)
-            && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
-            && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
-            && let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info))
-        {
-            if single_fast && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
-                return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap);
+        if let Some(fast) = emu.fast.as_ref() {
+            if Self::mesh_emu_batch_safe(&emu.cs_stage)
+                && p.stages.iter().all(Self::mesh_emu_batch_safe)
+                && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
+                && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
+            {
+                if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info)) {
+                    if single_fast && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
+                        return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap);
+                    }
+                    return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+                }
+                crate::mesh_emu::STAT_FAST_IND_CAP_SKIP.fetch_add(1, Ordering::Relaxed);
             }
-            return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+        } else {
+            crate::mesh_emu::STAT_FAST_IND_NO_PIPE.fetch_add(1, Ordering::Relaxed);
         }
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = single_fast
