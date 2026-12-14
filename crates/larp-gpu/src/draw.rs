@@ -5870,12 +5870,14 @@ impl State {
             return false;
         }
         let (tex_w, tex_h, first_slice) = self.depth_shadow_meta;
-        let cascade_idx = if first_slice > 0 {
-            first_slice
-        } else if tex_w > 0
-            && tex_h > 0
-            && (tex_w as f32 > vp.Width + 0.5 || tex_h as f32 > vp.Height + 0.5)
-        {
+        // Only apply KeepNear cascade filtering to multi-cascade sun shadow strips
+        // (e.g. 768x3072 or 1536x6144), never to local point/spot-light cubemap/array
+        // slices (128x128[s1..s5], 256x256[s1..s2], 768x768[s1..s2]) so indoor/local
+        // light shadows never flicker or lose faces.
+        let is_sun_strip = tex_w >= 512
+            && tex_h >= tex_w.saturating_mul(2)
+            && (tex_h as f32 > vp.Height + 0.5);
+        let cascade_idx = if is_sun_strip {
             let cols = ((tex_w as f32 / vp.Width).round() as u32).max(1);
             let col = (vp.TopLeftX / vp.Width).round().max(0.0) as u32;
             let row = (vp.TopLeftY / vp.Height).round().max(0.0) as u32;
@@ -5886,7 +5888,7 @@ impl State {
         let skip = match policy {
             ShadowSkipPolicy::KeepAll => false,
             ShadowSkipPolicy::SkipAll => true,
-            ShadowSkipPolicy::KeepNear(keep) => cascade_idx >= keep,
+            ShadowSkipPolicy::KeepNear(keep) => is_sun_strip && cascade_idx >= keep,
         };
         if !log_diag {
             return skip;
@@ -6270,11 +6272,10 @@ impl State {
                 return false;
             }
             let out_before = list.mesh_emu_take_output(slot.index);
-            crate::mesh_emu::transition(
-                l,
-                &slot.output,
-                out_before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[(&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)],
+                false,
             );
             // SAFETY: an open list with `emu.cs_root` bound and live buffers.
             unsafe {
@@ -6291,11 +6292,14 @@ impl State {
                 ));
                 l.Dispatch(count, 1, 1);
             }
-            crate::mesh_emu::transition(
-                l,
-                &slot.output,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[(
+                    &slot.output,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+                false,
             );
             if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {
                 return false;
@@ -6343,10 +6347,14 @@ impl State {
             }
             let out_before = list.mesh_emu_take_output(slot.index);
             let ib_before = list.mesh_emu_take_compact(slot.index);
-            crate::mesh_emu::transitions(l, &[
-                (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-                (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            ]);
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[
+                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ],
+                false,
+            );
             unsafe {
                 l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
                 l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
@@ -6359,10 +6367,14 @@ impl State {
                 crate::cardzones::own(list, "mesh fast direct compute");
                 l.Dispatch(count, 1, 1);
             }
-            crate::mesh_emu::transitions(l, &[
-                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
-            ]);
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[
+                    (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+                ],
+                false,
+            );
             if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
                 return false;
             }
@@ -6524,20 +6536,32 @@ impl State {
         self.sync_mesh_emu_flush(list);
         let slot = bufs.next_slot();
         let l = &list.list;
-        crate::mesh_emu::uav_barrier_all(l);
         let ind_before = list.mesh_emu_take_indirect(slot.index);
         let out_before = list.mesh_emu_take_output(slot.index);
         let ib_before = list.mesh_emu_take_compact(slot.index);
-        crate::mesh_emu::transitions(l, &[
-            (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-            (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
         let (base, map) = if single {
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[
+                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ],
+                true,
+            );
             (0, bufs.dummy_srv_va)
         } else {
             let map_before = list.mesh_emu_take_slot_map(slot.index);
-            crate::mesh_emu::transition(l, &slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[
+                    (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                    (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
+                ],
+                true,
+            );
             (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
         };
         unsafe {
@@ -6562,17 +6586,33 @@ impl State {
             crate::cardzones::own(list, "mesh fast indirect prepare");
             l.Dispatch(1, 1, 1);
         }
-        if !single {
-            crate::mesh_emu::transition(l, &slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-        }
         self.host_roots[1] = 0;
         self.host_pipeline = 0;
-        crate::mesh_emu::transition(l, &slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+        if single {
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[(&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT)],
+                false,
+            );
+        } else {
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[
+                    (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
+                ],
+                false,
+            );
+        }
         if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
-            crate::mesh_emu::transitions(l, &[
-                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
-            ]);
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[
+                    (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                    (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+                ],
+                false,
+            );
             return false;
         }
         unsafe {
@@ -6588,10 +6628,14 @@ impl State {
             crate::cardzones::own(list, "mesh fast indirect compute");
             l.ExecuteIndirect(&bufs.dispatch_sig, 1, &slot.indirect, 0, None, 0);
         }
-        crate::mesh_emu::transitions(l, &[
-            (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-            (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
-        ]);
+        crate::mesh_emu::sync_transitions(
+            list,
+            &[
+                (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
+                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+            ],
+            false,
+        );
         if !self.bind_inner(list, p, &fast.gfx_pso, &fast.gfx_root, &fast.gfx_stages, false, false) {
             return false;
         }
@@ -6775,16 +6819,16 @@ impl State {
 
         let slot = bufs.next_slot();
         let l = &list.list;
-        crate::mesh_emu::uav_barrier_all(l);
         let ind_before = list.mesh_emu_take_indirect(slot.index);
         let out_before = list.mesh_emu_take_output(slot.index);
         if single_fast {
-            crate::mesh_emu::transitions(
-                l,
+            crate::mesh_emu::sync_transitions(
+                list,
                 &[
                     (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 ],
+                true,
             );
             let fast_consts: [u32; 4] = [cap, emu.info.max_primitives, args_off, 0];
             // SAFETY: an open list with live fast prep root signature, PSO and buffers.
@@ -6800,21 +6844,25 @@ impl State {
                 ));
                 l.Dispatch(1, 1, 1);
             }
-            crate::mesh_emu::transition(
-                l,
-                &slot.indirect,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[(
+                    &slot.indirect,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                )],
+                false,
             );
         } else {
             let map_before = list.mesh_emu_take_slot_map(slot.index);
-            crate::mesh_emu::transitions(
-                l,
+            crate::mesh_emu::sync_transitions(
+                list,
                 &[
                     (&slot.indirect, ind_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     (&slot.slot_map, map_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                     (&slot.output, out_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
                 ],
+                true,
             );
             let prep_consts: [u32; 8] = [
                 safe_max,
@@ -6841,12 +6889,13 @@ impl State {
                 ));
                 l.Dispatch(1, 1, 1);
             }
-            crate::mesh_emu::transitions(
-                l,
+            crate::mesh_emu::sync_transitions(
+                list,
                 &[
                     (&slot.indirect, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT),
                     (&slot.slot_map, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
                 ],
+                false,
             );
         }
         self.host_roots[1] = 0;
@@ -6861,11 +6910,14 @@ impl State {
             false,
             true,
         ) {
-            crate::mesh_emu::transition(
-                l,
-                &slot.output,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            crate::mesh_emu::sync_transitions(
+                list,
+                &[(
+                    &slot.output,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                )],
+                false,
             );
             return false;
         }
@@ -6902,11 +6954,14 @@ impl State {
             );
         }
 
-        crate::mesh_emu::transition(
-            l,
-            &slot.output,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        crate::mesh_emu::sync_transitions(
+            list,
+            &[(
+                &slot.output,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )],
+            false,
         );
 
         if !self.bind_emulated_gfx(list, p, emu, slot.output_va) {

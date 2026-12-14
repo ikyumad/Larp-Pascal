@@ -1076,6 +1076,26 @@ fn sync_point(list: &crate::host::HostList, items: &[SlotTransition], wait: Wait
     }
 }
 
+/// Immediate-path wrapper around [`sync_point`] so non-batched mesh draws also use
+/// stage-scoped enhanced barriers under `LARP_MESH_EMU_SYNC=precise` instead of
+/// full-pipeline legacy WFI drains.
+pub(crate) fn sync_transitions(
+    list: &crate::host::HostList,
+    items: &[(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)],
+    wait_title_args: bool,
+) {
+    let mut buf: [SlotTransition<'_>; 4] = [None; 4];
+    let n = items.len().min(buf.len());
+    for i in 0..n {
+        buf[i] = Some(items[i]);
+    }
+    sync_point(
+        list,
+        &buf[..n],
+        if wait_title_args { Wait::TitleArgs } else { Wait::None },
+    );
+}
+
 /// The enhanced form of a legacy state of a mesh_emu slot buffer: the stages and the accesses
 /// its users in `flush_batch` have. `COMMON` as the state before is the slot's first use in
 /// the list (the tracker's bits are cleared only at close, whose legacy transitions to `COMMON`
