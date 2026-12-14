@@ -189,14 +189,18 @@ pub(crate) fn on(role: Role) -> bool {
 
 /// `LARP_AMBIENT_ONLY`:
 /// - `1`: skips `CS_ScreenProbes_TemporalResolve` and replaces its diffuse light directly.
-/// - `overwrite` / `2`: lets `CS_ScreenProbes_TemporalResolve` run (so all 7 UAVs stay
+/// - `overwrite` / `2`: lets `CS_ScreenProbes_TemporalResolve` run (so all 7+ UAVs stay
 ///   initialized without fireflies) and then cleanly overwrites `light[p]` with the
 ///   screen-space GI stand-in (`replace_only=1`), discarding broken non-RT sky-miss speckles.
+/// - `fast` / `zero` / `3`: zero-clears all auxiliary 2D UAVs of `CS_ScreenProbes_TemporalResolve`
+///   with tiny compute passes (~0.06 ms), overwrites `light[p]` with the clean GI stand-in,
+///   and skips `CS_ScreenProbes_TemporalResolve` (~1.0 ms saved with zero neon fireflies).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OnlyMode {
     Off,
     SkipAndReplace,
     OverwriteAfter,
+    ZeroAndReplace,
 }
 
 fn only_mode() -> OnlyMode {
@@ -206,11 +210,13 @@ fn only_mode() -> OnlyMode {
         let mode = match raw.trim().to_ascii_lowercase().as_str() {
             "1" => OnlyMode::SkipAndReplace,
             "2" | "overwrite" | "clean" => OnlyMode::OverwriteAfter,
+            "3" | "fast" | "zero" => OnlyMode::ZeroAndReplace,
             _ => OnlyMode::Off,
         };
         match mode {
             OnlyMode::SkipAndReplace => tracing::info!("ambient fast-GI replace enabled (LARP_AMBIENT_ONLY=1)"),
             OnlyMode::OverwriteAfter => tracing::info!("ambient clean overwrite enabled (LARP_AMBIENT_ONLY=overwrite): discarding non-RT ScreenProbes speckles after resolve"),
+            OnlyMode::ZeroAndReplace => tracing::info!("ambient zero-clear fast-GI replace enabled (LARP_AMBIENT_ONLY=fast): zeroing aux UAVs and skipping ScreenProbes TemporalResolve"),
             OnlyMode::Off => {}
         }
         mode
@@ -219,6 +225,10 @@ fn only_mode() -> OnlyMode {
 
 pub(crate) fn replace_resolve() -> bool {
     only_mode() == OnlyMode::SkipAndReplace && !crate::rt::on() && set() != Set::Off
+}
+
+pub(crate) fn zero_replace_resolve() -> bool {
+    only_mode() == OnlyMode::ZeroAndReplace && !crate::rt::on() && set() != Set::Off
 }
 
 fn overwrite_resolve() -> bool {
@@ -1379,6 +1389,149 @@ fn make_neutral(device: &ID3D12Device) -> windows::core::Result<NeutralPass> {
         };
         Ok(NeutralPass { root, pipeline: device.CreateComputePipelineState(&desc)? })
     }
+}
+
+struct ZeroPass {
+    root: ID3D12RootSignature,
+    u1: ID3D12PipelineState,
+    f1: ID3D12PipelineState,
+    f2: ID3D12PipelineState,
+    f3: ID3D12PipelineState,
+    f4: ID3D12PipelineState,
+}
+
+const ZERO_UAV_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=2, b0), DescriptorTable(UAV(u0))"
+cbuffer Params : register(b0) { uint width; uint height; };
+#ifdef ZU1
+RWTexture2D<uint> dst : register(u0);
+[RootSignature(RS)] [numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) { if (at.x < width && at.y < height) dst[at.xy] = 0u; }
+#endif
+#ifdef ZF1
+RWTexture2D<float> dst : register(u0);
+[RootSignature(RS)] [numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) { if (at.x < width && at.y < height) dst[at.xy] = 0.0; }
+#endif
+#ifdef ZF2
+RWTexture2D<float2> dst : register(u0);
+[RootSignature(RS)] [numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) { if (at.x < width && at.y < height) dst[at.xy] = float2(0.0, 0.0); }
+#endif
+#ifdef ZF3
+RWTexture2D<float3> dst : register(u0);
+[RootSignature(RS)] [numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) { if (at.x < width && at.y < height) dst[at.xy] = float3(0.0, 0.0, 0.0); }
+#endif
+#ifdef ZF4
+RWTexture2D<float4> dst : register(u0);
+[RootSignature(RS)] [numthreads(8, 8, 1)]
+void main(uint3 at : SV_DispatchThreadID) { if (at.x < width && at.y < height) dst[at.xy] = float4(0.0, 0.0, 0.0, 0.0); }
+#endif
+"#;
+
+fn make_zero_pass(device: &ID3D12Device) -> windows::core::Result<ZeroPass> {
+    let mut root: Option<ID3D12RootSignature> = None;
+    let mut build = |def: &str| -> windows::core::Result<ID3D12PipelineState> {
+        let code = crate::host::compile(&format!("#define {def}\n{ZERO_UAV_SOURCE}"), s!("main"), s!("cs_5_1"))?;
+        unsafe {
+            if root.is_none() {
+                root = Some(device.CreateRootSignature(0, &code)?);
+            }
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            device.CreateComputePipelineState(&desc)
+        }
+    };
+    let u1 = build("ZU1")?;
+    let f1 = build("ZF1")?;
+    let f2 = build("ZF2")?;
+    let f3 = build("ZF3")?;
+    let f4 = build("ZF4")?;
+    Ok(ZeroPass { root: root.ok_or_else(windows::core::Error::empty)?, u1, f1, f2, f3, f4 })
+}
+
+#[derive(Clone, Copy)]
+enum ZeroKind { U1, F1, F2, F3, F4 }
+
+fn zero_kind(desc: &D3D12_RESOURCE_DESC) -> Option<ZeroKind> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || desc.DepthOrArraySize != 1
+        || desc.SampleDesc.Count != 1
+        || desc.Width == 0
+        || desc.Height == 0
+        || desc.Width > u64::from(u32::MAX)
+    {
+        return None;
+    }
+    match desc.Format {
+        DXGI_FORMAT_R32_UINT | DXGI_FORMAT_R16_UINT | DXGI_FORMAT_R8_UINT => Some(ZeroKind::U1),
+        DXGI_FORMAT_R16_FLOAT | DXGI_FORMAT_R32_FLOAT | DXGI_FORMAT_R8_UNORM | DXGI_FORMAT_R16_UNORM => Some(ZeroKind::F1),
+        DXGI_FORMAT_R16G16_FLOAT | DXGI_FORMAT_R32G32_FLOAT => Some(ZeroKind::F2),
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(ZeroKind::F3),
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R32G32B32A32_FLOAT => Some(ZeroKind::F4),
+        _ => None,
+    }
+}
+
+/// Zero-clears auxiliary 2D UAV textures before skipping `CS_ScreenProbes_TemporalResolve`
+/// so no downstream pass (hair, puddles, volumetrics) ever reads uninitialized aliased VRAM.
+pub(crate) fn clear_zero_uavs(
+    list: &HostList,
+    uavs: &[(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)],
+) -> bool {
+    let mut plan: [(ZeroKind, u32, u32, D3D12_GPU_DESCRIPTOR_HANDLE); 16] =
+        [(ZeroKind::U1, 0, 0, D3D12_GPU_DESCRIPTOR_HANDLE::default()); 16];
+    if uavs.len() > plan.len() {
+        return false;
+    }
+    for (i, (desc, handle)) in uavs.iter().enumerate() {
+        let Some(kind) = zero_kind(desc) else {
+            return false;
+        };
+        plan[i] = (kind, desc.Width as u32, desc.Height, *handle);
+    }
+    static PASS: OnceLock<Option<ZeroPass>> = OnceLock::new();
+    let Some(pass) = PASS.get_or_init(|| {
+        let host = host()?;
+        make_zero_pass(&host.device)
+            .inspect_err(|e| tracing::warn!(error = %e, "ambient: zero-clear UAV pass unavailable"))
+            .ok()
+    }) else {
+        return false;
+    };
+    let l = &list.list;
+    unsafe {
+        uav_barrier(list);
+        l.SetComputeRootSignature(&pass.root);
+        let mut prev_kind: Option<u8> = None;
+        for &(kind, w, h, handle) in &plan[..uavs.len()] {
+            let tag = kind as u8;
+            if prev_kind != Some(tag) {
+                let pso = match kind {
+                    ZeroKind::U1 => &pass.u1,
+                    ZeroKind::F1 => &pass.f1,
+                    ZeroKind::F2 => &pass.f2,
+                    ZeroKind::F3 => &pass.f3,
+                    ZeroKind::F4 => &pass.f4,
+                };
+                l.SetPipelineState(pso);
+                prev_kind = Some(tag);
+            }
+            let dims = [w, h];
+            l.SetComputeRoot32BitConstants(0, 2, dims.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(1, handle);
+            l.Dispatch(w.div_ceil(8), h.div_ceil(8), 1);
+        }
+        uav_barrier(list);
+    }
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| tracing::info!(count = uavs.len(), "ambient: zero-cleared ScreenProbes aux UAVs and skipped TemporalResolve"));
+    true
 }
 
 /// Replaces only the diffuse probe UAV, before materials and the UI are composed.

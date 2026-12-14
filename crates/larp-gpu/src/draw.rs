@@ -83,7 +83,7 @@ const DEPTH_READ: u32 = 0x20;
 enum ShadowSkipPolicy {
     KeepAll,
     SkipAll,
-    KeepNear(u32),
+    KeepNear { cascades: u32, min_local: u32 },
 }
 
 impl ShadowSkipPolicy {
@@ -95,16 +95,30 @@ impl ShadowSkipPolicy {
         match v.as_str() {
             "" | "0" | "off" | "false" | "none" => Self::KeepAll,
             "1" | "all" | "true" | "on" => Self::SkipAll,
-            "far" | "near" | "smart" => Self::KeepNear(2),
+            "far" | "near" | "smart" => Self::KeepNear { cascades: 2, min_local: 0 },
             _ => {
-                if let Some(n) = v
-                    .strip_prefix("keep=")
-                    .or_else(|| v.strip_prefix("near="))
-                    .and_then(|s| s.parse::<u32>().ok())
-                {
-                    if n == 0 { Self::SkipAll } else { Self::KeepNear(n) }
-                } else {
-                    Self::KeepAll
+                let mut cascades: Option<u32> = None;
+                let mut min_local: u32 = 0;
+                for part in v.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Some(n) = part
+                        .strip_prefix("keep=")
+                        .or_else(|| part.strip_prefix("near="))
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        cascades = Some(n);
+                    } else if let Some(n) = part
+                        .strip_prefix("min_local=")
+                        .or_else(|| part.strip_prefix("local_min="))
+                        .and_then(|s| s.parse::<u32>().ok())
+                    {
+                        min_local = n;
+                    }
+                }
+                match (cascades, min_local) {
+                    (Some(0), 0) => Self::SkipAll,
+                    (Some(c), m) => Self::KeepNear { cascades: c, min_local: m },
+                    (None, m) if m > 0 => Self::KeepNear { cascades: 4, min_local: m },
+                    _ => Self::KeepAll,
                 }
             }
         }
@@ -4789,21 +4803,46 @@ impl State {
             && p.stages.first().is_some_and(|s| {
                 s.translated().used.iter().filter(|u| u.kind == ResourceType::Uav).count() == 1
             });
-        if ((role == Some(crate::ambient::Role::Resolve) && crate::ambient::replace_resolve()) || can_skip_miss)
+        let zero_skip_resolve = role == Some(crate::ambient::Role::Resolve)
+            && crate::ambient::zero_replace_resolve();
+        if ((role == Some(crate::ambient::Role::Resolve) && crate::ambient::replace_resolve())
+            || zero_skip_resolve
+            || can_skip_miss)
             && ![x, y, z].contains(&0)
-            && self.ambient(list, p, role.unwrap())
         {
-            if can_skip_miss {
-                static MISS_SAID: std::sync::Once = std::sync::Once::new();
-                MISS_SAID.call_once(|| tracing::info!("ambient: skipping redundant CS_RayMiss (replaced directly by bound_light)"));
+            let ok = if zero_skip_resolve {
+                if self.ambient_zero_aux(list, p) {
+                    if self.ambient(list, p, crate::ambient::Role::Resolve) {
+                        true
+                    } else {
+                        // Restore title compute pipeline/root before falling back to title dispatch.
+                        self.host_roots[1] = 0;
+                        self.host_pipeline = 0;
+                        self.sent.begin(true);
+                        if !self.bind(list, p, true) {
+                            return;
+                        }
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                self.ambient(list, p, role.unwrap())
+            };
+            if ok {
+                if can_skip_miss {
+                    static MISS_SAID: std::sync::Once = std::sync::Once::new();
+                    MISS_SAID.call_once(|| tracing::info!("ambient: skipping redundant CS_RayMiss (replaced directly by bound_light)"));
+                }
+                #[cfg(feature = "diagnostics")]
+                self.note_views(list, true, None);
+                DISPATCHED.fetch_add(1, Ordering::Relaxed);
+                self.host_roots[1] = 0;
+                self.host_pipeline = 0;
+                self.sent.begin(true);
+                return;
             }
-            #[cfg(feature = "diagnostics")]
-            self.note_views(list, true, None);
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
-            self.host_roots[1] = 0;
-            self.host_pipeline = 0;
-            self.sent.begin(true);
-            return;
         }
         #[cfg(feature = "diagnostics")]
         let recorded = self.record_before(list, true, || format!("dispatch {x}x{y}x{z}"));
@@ -4840,6 +4879,70 @@ impl State {
             self.host_pipeline = 0;
             self.sent.begin(true);
         }
+    }
+
+    /// Zero-clears all auxiliary 2D UAVs of `CS_ScreenProbes_TemporalResolve` (everything except `LIGHT`)
+    /// so `CS_ScreenProbes_TemporalResolve` can be skipped cleanly without leaving uninitialized VRAM.
+    fn ambient_zero_aux(&self, list: &HostList, p: &HostPipeline) -> bool {
+        use crate::ambient::LIGHT;
+        let Some(t) = p.stages.first().map(|s| s.translated()) else {
+            return false;
+        };
+        let Some(host_heap) = (self.heaps[0] != 0)
+            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+            .flatten()
+        else {
+            return false;
+        };
+        let mut aux: Vec<(D3D12_RESOURCE_DESC, D3D12_GPU_DESCRIPTOR_HANDLE)> = Vec::with_capacity(12);
+        for u in &t.used {
+            if u.kind != ResourceType::Uav || u.root != RootType::Table {
+                continue;
+            }
+            if (u.slot, u.table_offset_dwords) == LIGHT {
+                continue;
+            }
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return false;
+            };
+            let title_handle = table + u64::from(u.table_offset_dwords) * 4;
+            let Some(view) = crate::descriptor::view(title_handle) else {
+                return false;
+            };
+            let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
+            let resource = match view {
+                View::Unordered(r, ..) => r,
+                _ => return false,
+            };
+            let Some(host) = crate::resource::host_resource(resource as This) else {
+                return false;
+            };
+            // SAFETY: a live resource.
+            let desc = unsafe { host.GetDesc() };
+            let slot_idx = (u.table_offset_dwords / 8) as usize;
+            let described = self.table_slots[1]
+                .get(usize::from(u.slot))
+                .filter(|s| s.table == table)
+                .map_or(Described::None, |s| s.described);
+            let Some(handle) = (match described {
+                Described::Transient(_) => {
+                    let built = self.built_ref(true, At::Slot(u.slot));
+                    built.words.get(slot_idx).map(|&w| host_heap.gpu_handle(w))
+                }
+                Described::Persistent(i) => {
+                    let built = self.built_ref(true, At::Persistent(i));
+                    built.words.get(slot_idx).map(|&w| host_heap.gpu_handle(w))
+                }
+                Described::None => crate::descriptor::host_gpu_handle(title_handle),
+            }) else {
+                return false;
+            };
+            aux.push((desc, handle));
+        }
+        if aux.is_empty() {
+            return true;
+        }
+        crate::ambient::clear_zero_uavs(list, &aux)
     }
 
     /// Scene-adaptive indirect-light stand-in (`crate::ambient`) run right after
@@ -5899,7 +6002,7 @@ impl State {
         // (e.g. 768x3072 or 1536x6144), never to local point/spot-light cubemap/array
         // slices (128x128[s1..s5], 256x256[s1..s2], 768x768[s1..s2]) so indoor/local
         // light shadows never flicker or lose faces.
-        let is_sun_strip = tex_w >= 512
+        let is_sun_strip = tex_w >= 256
             && tex_h >= tex_w.saturating_mul(2)
             && (tex_h as f32 > vp.Height + 0.5);
         let cascade_idx = if is_sun_strip {
@@ -5913,7 +6016,13 @@ impl State {
         let skip = match policy {
             ShadowSkipPolicy::KeepAll => false,
             ShadowSkipPolicy::SkipAll => true,
-            ShadowSkipPolicy::KeepNear(keep) => is_sun_strip && cascade_idx >= keep,
+            ShadowSkipPolicy::KeepNear { cascades, min_local } => {
+                if is_sun_strip {
+                    cascade_idx >= cascades
+                } else {
+                    min_local > 0 && tex_w > 0 && tex_w < min_local && tex_h < min_local
+                }
+            }
         };
         if !log_diag {
             return skip;
