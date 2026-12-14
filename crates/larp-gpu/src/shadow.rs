@@ -2368,14 +2368,21 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let buffer = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
-            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?;
+        let (buffer, slab) = match crate::ownedslab::shadow_buffer(size, false) {
+            Some((buffer, placed)) => (buffer, Some(placed)),
+            None => (
+                crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+                None,
+            ),
+        };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
+        shadow.slab = slab;
         shadow.uploaded = Some(object);
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
@@ -4920,7 +4927,19 @@ fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
 /// see, the one in the PC's memory then the CPU's side ([`card_for`]).
 fn mirrored(start: u64, len: u64) -> Option<Shadow> {
     let size = len.next_multiple_of(1 << 16);
-    let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+    let (buffer, data, slab) = if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, true) {
+        let mut data = std::ptr::null_mut();
+        // SAFETY: a live buffer placed in a CPU-visible write-back heap, mapped whole.
+        if unsafe { buffer.Map(0, None, Some(&mut data)) }.is_ok() {
+            (buffer, data.cast(), Some(placed))
+        } else {
+            let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+            (buffer, data, None)
+        }
+    } else {
+        let (buffer, data) = host()?.shared_buffer(crate::hostmem::Pool::Copies, size)?;
+        (buffer, data, None)
+    };
     crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
     let (buffer, card) = match card_for(size) {
         Some(on_card) => {
@@ -4950,6 +4969,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
         SMALL[0].fetch_add(1, Ordering::Relaxed);
     }
     shadow.card = card;
+    shadow.slab = slab;
     Some(shadow)
 }
 

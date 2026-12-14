@@ -147,6 +147,13 @@ pub(crate) struct Buffers {
     pub(crate) prep_pso: ID3D12PipelineState,
     pub(crate) prep_fast_root: ID3D12RootSignature,
     pub(crate) prep_fast_pso: ID3D12PipelineState,
+    pub(crate) prep_fast_batch_root: ID3D12RootSignature,
+    pub(crate) prep_fast_batch_pso: ID3D12PipelineState,
+    /// Single contiguous 4 KiB (`RING * 64`) indirect-argument buffer for batched
+    /// `single_fast` draws: collapses up to 32 per-slot `slot.indirect` barriers
+    /// and 32 `PREP_FAST` `Dispatch(1,1,1)` launches into 1 barrier + 1 Wave32 dispatch.
+    pub(crate) indirect_batch: ID3D12Resource,
+    pub(crate) indirect_batch_va: u64,
     pub(crate) prep_compact_root: ID3D12RootSignature,
     pub(crate) prep_compact_pso: ID3D12PipelineState,
     pub(crate) compact_root: ID3D12RootSignature,
@@ -654,20 +661,32 @@ pub(crate) fn flush_batch(
             }
         }
     } else if has_indirect {
-        let mut to_ind_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
-            [None; RING * 2];
+        let mut to_ind_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2 + 1] =
+            [None; RING * 2 + 1];
         let mut n_ind_uav = 0usize;
-        let mut has_single = false;
+        let mut has_batch_single = false;
+        let mut has_fallback_single = false;
+        let can_batch_single = |item: &PendingMeshDraw| -> bool {
+            item.direct_groups == 0
+                && item.multi.is_none()
+                && item.cap <= 0xFFFF
+                && item.max_primitives <= 0x3FF
+                && item.slot_index < RING
+        };
         for item in items {
             if item.direct_groups != 0 {
                 continue;
             }
+            if can_batch_single(item) {
+                has_batch_single = true;
+                continue;
+            }
             if item.multi.is_none() {
-                has_single = true;
+                has_fallback_single = true;
             }
             let slot = bufs.slot(item.slot_index);
             let ind_before = list.mesh_emu_take_indirect(item.slot_index);
-            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < RING * 2 {
+            if ind_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
                 to_ind_uav[n_ind_uav] = Some((
                     &slot.indirect,
                     ind_before,
@@ -677,7 +696,7 @@ pub(crate) fn flush_batch(
             }
             if item.multi.is_some() {
                 let map_before = list.mesh_emu_take_slot_map(item.slot_index);
-                if map_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < RING * 2 {
+                if map_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
                     to_ind_uav[n_ind_uav] = Some((
                         &slot.slot_map,
                         map_before,
@@ -687,16 +706,62 @@ pub(crate) fn flush_batch(
                 }
             }
         }
+        if has_batch_single {
+            let batch_before = list.mesh_emu_take_batch_ind();
+            if batch_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
+                to_ind_uav[n_ind_uav] = Some((
+                    &bufs.indirect_batch,
+                    batch_before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                n_ind_uav += 1;
+            }
+        }
         // Flush any prior compute UAV writes into the title's indirect args buffer
         // before PREP reads `item.args_base` via root SRV (critical on AMD RDNA 1).
         sync_point(list, &to_ind_uav[..n_ind_uav], Wait::TitleArgs, !use_compact);
 
         unsafe {
-            if has_single {
+            if has_batch_single {
+                l.SetComputeRootSignature(&bufs.prep_fast_batch_root);
+                l.SetPipelineState(&bufs.prep_fast_batch_pso);
+                l.SetComputeRootUnorderedAccessView(2, bufs.indirect_batch_va);
+                const MAX_BATCH: usize = 26;
+                let mut consts = [0u32; 4 + MAX_BATCH * 2];
+                let mut cur_base = 0u64;
+                let mut count = 0usize;
+                let flush_prep = |l: &ID3D12GraphicsCommandList, base: u64, n: usize, c: &mut [u32; 4 + MAX_BATCH * 2]| {
+                    if n == 0 {
+                        return;
+                    }
+                    c[0] = n as u32;
+                    l.SetComputeRoot32BitConstants(0, (4 + n * 2) as u32, c.as_ptr().cast(), 0);
+                    l.SetComputeRootShaderResourceView(1, base);
+                    l.Dispatch(1, 1, 1);
+                };
+                for item in items {
+                    if !can_batch_single(item) {
+                        continue;
+                    }
+                    if count > 0 && (item.args_base != cur_base || count == MAX_BATCH) {
+                        flush_prep(l, cur_base, count, &mut consts);
+                        count = 0;
+                    }
+                    cur_base = item.args_base;
+                    let packed = (item.slot_index as u32 & 0x3F)
+                        | ((item.max_primitives & 0x3FF) << 6)
+                        | ((item.cap & 0xFFFF) << 16);
+                    consts[4 + count * 2] = packed;
+                    consts[4 + count * 2 + 1] = item.args_off;
+                    count += 1;
+                }
+                flush_prep(l, cur_base, count, &mut consts);
+            }
+            if has_fallback_single {
                 l.SetComputeRootSignature(&bufs.prep_fast_root);
                 l.SetPipelineState(&bufs.prep_fast_pso);
                 for item in items {
-                    if item.direct_groups != 0 || item.multi.is_some() {
+                    if item.direct_groups != 0 || item.multi.is_some() || can_batch_single(item) {
                         continue;
                     }
                     let slot = bufs.slot(item.slot_index);
@@ -754,8 +819,16 @@ pub(crate) fn flush_batch(
             }
         }
 
+        if has_batch_single && n_pre_cs < pre_cs_buf.len() {
+            pre_cs_buf[n_pre_cs] = Some((
+                &bufs.indirect_batch,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+            n_pre_cs += 1;
+        }
         for item in items {
-            if item.direct_groups != 0 {
+            if item.direct_groups != 0 || can_batch_single(item) {
                 continue;
             }
             let slot = bufs.slot(item.slot_index);
@@ -875,11 +948,21 @@ pub(crate) fn flush_batch(
                         item.dred_label.as_deref().unwrap_or("")
                     )
                 });
+                let use_batch_ind = !use_compact
+                    && item.multi.is_none()
+                    && item.cap <= 0xFFFF
+                    && item.max_primitives <= 0x3FF
+                    && item.slot_index < RING;
+                let (ind_res, ind_off) = if use_batch_ind {
+                    (&bufs.indirect_batch, (item.slot_index as u64) * 64 + INDIRECT_DISPATCH_OFFSET)
+                } else {
+                    (&slot.indirect, INDIRECT_DISPATCH_OFFSET)
+                };
                 l.ExecuteIndirect(
                     &bufs.dispatch_sig,
                     1,
-                    &slot.indirect,
-                    INDIRECT_DISPATCH_OFFSET,
+                    ind_res,
+                    ind_off,
                     None,
                     0,
                 );
@@ -1047,11 +1130,22 @@ pub(crate) fn flush_batch(
                     item.slot_index, slot.output_va, slot.compact_va, item.direct_groups, fast.indexed,
                     item.dred_label.as_deref().unwrap_or("")
                 ));
+                let use_batch_ind = !use_compact
+                    && item.direct_groups == 0
+                    && item.multi.is_none()
+                    && item.cap <= 0xFFFF
+                    && item.max_primitives <= 0x3FF
+                    && item.slot_index < RING;
+                let (ind_res, ind_draw_off) = if use_batch_ind {
+                    (&bufs.indirect_batch, (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                } else {
+                    (&slot.indirect, INDIRECT_DRAW_OFFSET)
+                };
                 match (item.direct_groups != 0, fast.indexed) {
                     (true, true) => l.DrawIndexedInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0, 0),
                     (true, false) => l.DrawInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0),
-                    (false, true) => l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, &slot.indirect, INDIRECT_DRAW_OFFSET, None, 0),
-                    (false, false) => l.ExecuteIndirect(&bufs.draw_sig, 1, &slot.indirect, INDIRECT_DRAW_OFFSET, None, 0),
+                    (false, true) => l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, ind_res, ind_draw_off, None, 0),
+                    (false, false) => l.ExecuteIndirect(&bufs.draw_sig, 1, ind_res, ind_draw_off, None, 0),
                 }
             } else if use_compact {
                 note_dred(list, || {
@@ -1102,11 +1196,21 @@ pub(crate) fn flush_batch(
                         item.dred_label.as_deref().unwrap_or("")
                     )
                 });
+                let use_batch_ind = !use_compact
+                    && item.multi.is_none()
+                    && item.cap <= 0xFFFF
+                    && item.max_primitives <= 0x3FF
+                    && item.slot_index < RING;
+                let (ind_res, ind_draw_off) = if use_batch_ind {
+                    (&bufs.indirect_batch, (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                } else {
+                    (&slot.indirect, INDIRECT_DRAW_OFFSET)
+                };
                 l.ExecuteIndirect(
                     &bufs.draw_sig,
                     1,
-                    &slot.indirect,
-                    INDIRECT_DRAW_OFFSET,
+                    ind_res,
+                    ind_draw_off,
                     None,
                     0,
                 );
@@ -1206,8 +1310,8 @@ pub(crate) fn sync_release_to_compute(
     if items.is_empty() {
         return true;
     }
-    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4];
+    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 1] =
+        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 1];
     let mut n = 0usize;
     for &(res, before) in items.iter().flatten() {
         let Some((sync_before, access_before)) = enhanced_state_mode(before, true, true) else {
@@ -1284,8 +1388,8 @@ fn enhanced_state_mode(
 /// [`sync_point`] as one enhanced `Barrier` (zero heap allocation); false if a state has no
 /// enhanced form here, for the legacy path to record instead.
 fn precise_barriers(list: &crate::host::HostList, items: &[SlotTransition], wait: Wait, vs_only: bool) -> bool {
-    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4];
+    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 1] =
+        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 1];
     let mut n_buf = 0usize;
     for &(res, before, after) in items.iter().flatten() {
         if before == after {
@@ -1582,6 +1686,37 @@ void main() {
 }
 "#;
 
+/// Single-wave batched `PREP_FAST`: prepares up to 26 `single_fast` indirect draws
+/// sharing one `args_buf` in a single `[numthreads(32,1,1)] Dispatch(1,1,1)` launch
+/// into the contiguous `indirect_batch` ring (`64 B` stride per slot).
+const PREP_FAST_BATCH_SOURCE: &str = r#"
+cbuffer PrepFastBatchArgs : register(b0) {
+    uint4 header;
+    uint4 items[13];
+};
+
+ByteAddressBuffer args_buf  : register(t0);
+RWByteAddressBuffer out_ind : register(u0);
+
+[numthreads(32, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    uint i = dtid.x;
+    if (i >= header.x) return;
+    uint4 v = items[i >> 1];
+    uint packed = ((i & 1u) == 0u) ? v.x : v.z;
+    uint args_offset = ((i & 1u) == 0u) ? v.y : v.w;
+    uint slot_index = packed & 63u;
+    uint max_primitives = (packed >> 6u) & 1023u;
+    uint group_cap = (packed >> 16u) & 65535u;
+    uint gx = args_buf.Load(args_offset);
+    uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+    uint base = slot_index * 64u;
+    out_ind.Store3(base, uint3(emitted, 1u, 1u));
+    out_ind.Store4(base + 16u, uint4(emitted * max_primitives * 3u, 1u, 0u, 0u));
+    out_ind.Store(base + 32u, 0u);
+}
+"#;
+
 /// Phase-1 setup shader for compacted batched mesh draws (handles both indirect
 /// and direct draws in a single PSO bind).
 const PREP_COMPACT_SOURCE: &str = r#"
@@ -1803,6 +1938,10 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
+    let (prep_fast_batch_root, prep_fast_batch_pso) = create_prep_fast_batch_pipeline(&h.device)?;
+    let indirect_batch = h.uav_buffer_now((RING as u64) * 64)?;
+    // SAFETY: live D3D12 buffer.
+    let indirect_batch_va = unsafe { indirect_batch.GetGPUVirtualAddress() };
     let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
     let (compact_root, compact_pso) = create_compact_pipeline(&h.device)?;
     let (dummy_srv, dummy_srv_va) = create_dummy_srv(&h.device)?;
@@ -1840,6 +1979,10 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         prep_pso,
         prep_fast_root,
         prep_fast_pso,
+        prep_fast_batch_root,
+        prep_fast_batch_pso,
+        indirect_batch,
+        indirect_batch_va,
         prep_compact_root,
         prep_compact_pso,
         compact_root,
@@ -1963,6 +2106,98 @@ fn create_prep_fast_pipeline(
             PREP_FAST_SOURCE.as_ptr().cast(),
             PREP_FAST_SOURCE.len(),
             s!("mesh_emu_prep_fast"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut compile_err),
+        )
+        .ok()?;
+    }
+    let code = code?;
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { code.GetBufferPointer() },
+            BytecodeLength: unsafe { code.GetBufferSize() },
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.ok()?;
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    Some((root, pso))
+}
+
+fn create_prep_fast_batch_pipeline(
+    device: &ID3D12Device,
+) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 56,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut sig_blob = None;
+    let mut err_blob = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut err_blob),
+        )
+        .ok()?;
+    }
+    let sig_blob = sig_blob?;
+    let sig_slice = unsafe {
+        std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        )
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut code = None;
+    let mut compile_err = None;
+    unsafe {
+        D3DCompile(
+            PREP_FAST_BATCH_SOURCE.as_ptr().cast(),
+            PREP_FAST_BATCH_SOURCE.len(),
+            s!("mesh_emu_prep_fast_batch"),
             None,
             None,
             s!("main"),
@@ -2516,6 +2751,29 @@ mod tests {
     /// 3. Runs 128 mixed `single_fast` + `!single_fast` + 3-phase batched draws on ONE
     ///    command list (wrapping `RING = 32` 4x over), closes cleanly, executes on V100,
     ///    and verifies 0 D3D12 debug errors.
+    #[test]
+    fn prep_fast_batch_hlsl_compiles() {
+        let mut code = None;
+        let mut compile_err = None;
+        let res = unsafe {
+            D3DCompile(
+                PREP_FAST_BATCH_SOURCE.as_ptr().cast(),
+                PREP_FAST_BATCH_SOURCE.len(),
+                s!("mesh_emu_prep_fast_batch"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut compile_err),
+            )
+        };
+        assert!(res.is_ok(), "PREP_FAST_BATCH_SOURCE failed to compile: {res:?}");
+        assert!(code.is_some());
+    }
+
     #[test]
     fn v100_mesh_emu_full_e2e_test() {
         let Some(h) = host() else {

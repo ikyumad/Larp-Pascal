@@ -158,8 +158,16 @@ impl<H: Clone> Slabs<H> {
     }
 }
 
+static SHARED_COUNTS: Counts = Counts {
+    live: AtomicU64::new(0),
+    kept: AtomicU64::new(0),
+};
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
     counts: &COUNTS,
+    now: None,
+});
+static SHARED: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
+    counts: &SHARED_COUNTS,
     now: None,
 });
 
@@ -173,7 +181,37 @@ pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place(size, || make(false))
+}
+
+/// Pool small `uploaded_copy` (VRAM) and `mirrored` (shared L0) shadow buffers
+/// in 16 MiB slabs (`LARP_SHADOW_SLABS`, default ON; `0` disables).
+/// Retains the slab heap on the resource itself before publishing.
+pub(crate) fn shadow_buffer(
+    size: u64,
+    shared: bool,
+) -> Option<(windows::Win32::Graphics::Direct3D12::ID3D12Resource, Placed)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if size == 0
+        || size > LARGEST
+        || !crate::perf_flags::env_bool(&ON, "LARP_SHADOW_SLABS", "pool small shadow buffers")
+    {
+        return None;
+    }
+    let (heap, offset, placed) = if shared {
+        SHARED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .place(size, || make(true))?
+    } else {
+        place(size)?
+    };
+    let buffer = crate::host::host()?.uav_buffer_from(&heap, offset, size)?;
+    if !crate::poolheap::hold(&buffer, &heap) {
+        return None;
+    }
+    crate::host::note_buffer(if shared { "shared" } else { "unordered access" }, &buffer, size);
+    Some((buffer, placed))
 }
 
 /// `LARP_OWNED_SLAB=0` (or `off`/`false`/`no`): every such copy committed
@@ -189,14 +227,31 @@ fn on() -> bool {
     })
 }
 
-fn make() -> Option<ID3D12Heap> {
-    let host = crate::host::host()?;
-    let desc = D3D12_HEAP_DESC {
-        SizeInBytes: HEAP,
-        Properties: D3D12_HEAP_PROPERTIES {
+fn properties(shared: bool) -> D3D12_HEAP_PROPERTIES {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0,
+    };
+    if shared {
+        D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_CUSTOM,
+            CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+            MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+            ..Default::default()
+        }
+    } else {
+        D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
-        },
+        }
+    }
+}
+
+fn make(shared: bool) -> Option<ID3D12Heap> {
+    let host = crate::host::host()?;
+    let counts = if shared { &SHARED_COUNTS } else { &COUNTS };
+    let desc = D3D12_HEAP_DESC {
+        SizeInBytes: HEAP,
+        Properties: properties(shared),
         Alignment: 0,
         Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
     };
@@ -204,18 +259,25 @@ fn make() -> Option<ID3D12Heap> {
     // SAFETY: plain creation.
     let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
     let Some(heap) = made.as_ref().ok().and(heap) else {
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            tracing::warn!(error = ?made.err(), "host copies: no heap to place them in: each is made on its own (said once)")
+        static SAID: [std::sync::Once; 2] = [const { std::sync::Once::new() }; 2];
+        SAID[usize::from(shared)].call_once(|| {
+            tracing::warn!(error = ?made.err(), shared, "host copies: no heap to place them in: each is made on its own (said once)")
         });
         return None;
     };
     crate::hostmem::heap(crate::hostmem::Pool::Copies, &heap);
-    crate::host::name(&heap, || "host copies of memory the GPU owns".to_owned());
+    crate::host::name(&heap, || {
+        if shared {
+            "shared buffer copies".to_owned()
+        } else {
+            "host copies of memory the GPU owns".to_owned()
+        }
+    });
     tracing::debug!(
-        live_mb = COUNTS.live.load(Relaxed) >> 20,
-        kept_mb = (COUNTS.kept.load(Relaxed) + HEAP) >> 20,
-        "host copies: a heap made for copies of memory the GPU owns"
+        shared,
+        live_mb = counts.live.load(Relaxed) >> 20,
+        kept_mb = (counts.kept.load(Relaxed) + HEAP) >> 20,
+        "host copies: a heap made for buffer copies"
     );
     Some(heap)
 }

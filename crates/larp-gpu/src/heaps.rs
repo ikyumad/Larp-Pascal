@@ -51,6 +51,7 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -169,21 +170,34 @@ impl Free {
     }
 }
 
+const OOM_RETRY_COOLDOWN: Duration = Duration::from_secs(1);
+const E_OUTOFMEMORY: i32 = 0x8007_000E_u32 as i32;
+
+#[derive(Default)]
+enum Growth {
+    #[default]
+    Ready,
+    /// Temporary OOM: wait until this instant before attempting another heap growth.
+    RetryAfter(Instant),
+    /// Non-OOM failure: stop creating heaps of this kind.
+    Failed,
+}
+
 #[derive(Default)]
 struct Pool {
     /// By number; `None`: released, the number free for the next heap made.
     heaps: Vec<Option<Heap>>,
-    /// Said once: no more heaps of this kind can be made.
-    refused: bool,
+    growth: Growth,
+    oom_logged: bool,
 }
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Pool {}
 
 static POOLS: Mutex<[Pool; 4]> = Mutex::new([
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
-    Pool { heaps: Vec::new(), refused: false },
+    Pool { heaps: Vec::new(), growth: Growth::Ready, oom_logged: false },
+    Pool { heaps: Vec::new(), growth: Growth::Ready, oom_logged: false },
+    Pool { heaps: Vec::new(), growth: Growth::Ready, oom_logged: false },
+    Pool { heaps: Vec::new(), growth: Growth::Ready, oom_logged: false },
 ]);
 
 /// Buffers placed, buffers given back, pieces lost (a buffer that took no
@@ -228,8 +242,12 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             h.free.take(at, n, len);
             return Some((h.heap.clone(), i, at));
         }
-        if pool.refused {
-            return None;
+        match pool.growth {
+            Growth::Ready => {}
+            Growth::RetryAfter(until) if Instant::now() >= until => {
+                pool.growth = Growth::Ready;
+            }
+            Growth::RetryAfter(_) | Growth::Failed => return None,
         }
     }
     let physical = crate::host::host_if_initialized().map_or(0, |h| h.adapter_memory());
@@ -253,12 +271,19 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.
     let made = unsafe { device.CreateHeap(&desc, &mut heap) };
-    let Some(heap) = made.ok().and(heap) else {
+    let Some(heap) = made.as_ref().ok().and(heap) else {
+        let is_oom = made.as_ref().err().is_some_and(|e| e.code().0 == E_OUTOFMEMORY);
         let mut pools = pools();
         let pool = &mut pools[kind as usize];
-        if !pool.refused {
-            pool.refused = true;
-            tracing::warn!(kind = kind as usize, "no heap for placed buffers: buffers of this kind are committed from now on");
+        if is_oom {
+            pool.growth = Growth::RetryAfter(Instant::now() + OOM_RETRY_COOLDOWN);
+            if !pool.oom_logged {
+                pool.oom_logged = true;
+                tracing::warn!(kind = kind as usize, size, "placed buffer heap OOM: backing off 1s before retrying");
+            }
+        } else if !matches!(pool.growth, Growth::Failed) {
+            pool.growth = Growth::Failed;
+            tracing::warn!(kind = kind as usize, error = ?made.err(), "no heap for placed buffers: buffers of this kind are committed from now on");
         }
         return None;
     };
@@ -319,6 +344,36 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
         COUNT[3].fetch_add(1, Ordering::Relaxed);
         drop(h);
     }
+}
+
+/// Emergency OOM pool release (non-blocking `try_lock`): drops ALL empty spare
+/// heaps across all 4 kinds (including the 1 spare normally retained per kind)
+/// outside the lock, freeing up to 64-256 MiB immediately on memory pressure.
+pub(crate) fn emergency_release() -> bool {
+    let mut released: Vec<(crate::hostmem::Place, Heap)> = Vec::new();
+    if let Ok(mut pools) = POOLS.try_lock() {
+        for (kind, pool) in pools.iter_mut().enumerate() {
+            let place = if kind == Kind::Card as usize {
+                crate::hostmem::Place::Card
+            } else {
+                crate::hostmem::Place::Pc
+            };
+            for slot in &mut pool.heaps {
+                if slot.as_ref().is_some_and(Heap::empty) {
+                    if let Some(h) = slot.take() {
+                        released.push((place, h));
+                    }
+                }
+            }
+        }
+    }
+    let freed = !released.is_empty();
+    for (place, h) in released {
+        crate::hostmem::heap_of_pieces_gone(place, h.size);
+        COUNT[3].fetch_add(1, Ordering::Relaxed);
+        drop(h);
+    }
+    freed
 }
 
 /// The piece a placed buffer lies in, given back when the host destroys the

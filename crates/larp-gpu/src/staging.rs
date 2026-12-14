@@ -34,6 +34,8 @@ const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
 const IDLE_MS: u64 = 5_000;
+/// Cap idle spare upload arenas so streaming bursts do not retain unbounded upload memory (64 MiB max).
+const MAX_IDLE_ARENAS: usize = 4;
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -200,15 +202,34 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas no upload has used for a while, plus any reusable spares
+    /// above [`MAX_IDLE_ARENAS`]. Keeps the current arena ready for the next cut.
+    /// The caller drops the returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
+        let mut kept_idle = 0usize;
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) == self.current {
+                continue;
+            }
+            let drop_it = if let Some(a) = slot.as_mut() {
+                if a.usage.expired(finished, now) {
+                    true
+                } else if a.usage.reusable(finished) {
+                    kept_idle += 1;
+                    kept_idle > MAX_IDLE_ARENAS
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if drop_it {
                 released.push(slot.take().unwrap().buffer);
             }
+        }
+        while self.arenas.last().is_some_and(Option::is_none) {
+            self.arenas.pop();
         }
         released
     }

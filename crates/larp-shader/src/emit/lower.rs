@@ -3076,12 +3076,10 @@ fn coherent_views_mode() -> CoherentMode {
         }
     });
     asked.unwrap_or_else(|| {
-        if !host_is_amd() {
-            CoherentMode::Off
-        } else if super::on_wine() {
+        if host_is_amd() {
             CoherentMode::All
         } else {
-            CoherentMode::Targeted
+            CoherentMode::Off
         }
     })
 }

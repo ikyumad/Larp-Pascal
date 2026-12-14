@@ -677,21 +677,19 @@ const NORT_DEAD_PROBE_HASHES: &[&str] = &[
 ];
 
 fn skip_nort_probes() -> bool {
-    static ENV: OnceLock<Option<bool>> = OnceLock::new();
-    let asked = *ENV.get_or_init(|| {
-        match std::env::var("LARP_SKIP_NORT_PROBES").ok().as_deref().map(str::trim) {
-            Some("0" | "off" | "OFF" | "false" | "FALSE") => Some(false),
-            Some("1" | "on" | "ON" | "true" | "TRUE") => Some(true),
-            _ => None,
-        }
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let on = *ENV.get_or_init(|| {
+        matches!(
+            std::env::var("LARP_SKIP_NORT_PROBES").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        )
     });
-    let on = asked.unwrap_or_else(|| crate::ambient::overwrites_probes());
     if on {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
             tracing::info!(
                 count = NORT_DEAD_PROBE_HASHES.len(),
-                "ambient: skipping dead non-RT RTGI screen-probe compute passes (LARP_SKIP_NORT_PROBES=0 to disable)"
+                "ambient: skipping non-RT RTGI screen-probe compute passes (LARP_SKIP_NORT_PROBES=1)"
             );
         });
     }
