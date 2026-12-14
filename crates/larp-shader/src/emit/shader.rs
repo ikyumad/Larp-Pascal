@@ -476,9 +476,14 @@ impl Shader {
     /// their console wave's number behind a group barrier of `mode` in the entry block.
     pub fn pair_lanes(&mut self, mode: u32) -> Result<(), &'static str> {
         let threads = self.threads.map(|t| t.iter().product::<u32>());
+        let no_memory = self.lds_dwords == 0 && self.lds.is_none();
         let group = match (threads, self.wave_size, self.mesh) {
-            (Some(g), Some(64), None) if g % 64 == 0 && self.lds_dwords == 0 && self.lds.is_none() => g,
-            _ => return Err("lane pairs: not a compute program of whole 64-lane waves without group memory"),
+            (Some(g), Some(64), None) if g % 64 == 0 && (no_memory || g == 64) => g,
+            _ => {
+                return Err(
+                    "lane pairs: not a compute program of whole 64-lane waves, with group memory only in one wave",
+                );
+            }
         };
         let counter = if group > 64 {
             self.lds_dwords = 1;
@@ -1006,11 +1011,23 @@ impl Shader {
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
+        let fast_fp = super::shader_opt() & super::FAST_FP != 0;
+        self.m.set_fast_fp(fast_fp);
+        let strict_outputs: Vec<u32> = self
+            .outputs
+            .iter()
+            .enumerate()
+            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .map(|(id, _)| id as u32)
+            .collect();
+        self.m.set_strict_outputs(strict_outputs);
+        self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
             self.m.optimise(passes);
             let used = self.m.usage();
             for (flag, used) in [
+                (flags::ROVS, used.rovs),
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
@@ -1021,6 +1038,9 @@ impl Shader {
                 if !used {
                     self.flags &= !flag;
                 }
+            }
+            if used.wave_ops {
+                self.flags |= flags::WAVE_OPS;
             }
         }
         let mut resources = None;

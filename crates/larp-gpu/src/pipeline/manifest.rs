@@ -528,6 +528,14 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
         hash.update(value.as_bytes());
         hash.update(&[0]);
     }
+    if let Some(value) = larp_shader::emit::kills_go_on_key() {
+        hash.update(b"LARP_KILLS_GO_ON=");
+        hash.update(value.as_bytes());
+        hash.update(&[0]);
+    }
+    if larp_shader::emit::f16_native_live() {
+        hash.update(b"LARP_F16_NATIVE=1\0");
+    }
     // `LARP_HOST_FLOAT`: the shader cache hashes it, so a warm entry made
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());

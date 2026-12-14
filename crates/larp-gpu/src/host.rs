@@ -3373,7 +3373,11 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         let is_amd = vendor_id == Some(0x1002);
+        let device_id = adapter_desc.as_ref().map(|d| d.DeviceId).unwrap_or(0);
+        let rdna2 = is_amd && larp_shader::emit::rdna2_device(device_id);
         larp_shader::emit::set_host_amd(is_amd);
+        larp_shader::emit::set_host_rdna2(rdna2);
+        let rx_9000 = larp_shader::emit::set_host_rx_9000(vendor_id.unwrap_or(0), device_id);
         let emulate_barycentrics = barycentrics_supported(&device) == Some(false)
             && mesh_shaders_supported(&device) == Some(false)
             && std::env::var("LARP_EMULATE_BARYCENTRICS").ok().as_deref() == Some("1");
@@ -3390,13 +3394,19 @@ fn create() -> windows::core::Result<Host> {
         if is_amd {
             tracing::info!(
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                rdna2,
+                rx_9000,
+                shader_opt = format_args!("{:#x}", larp_shader::emit::shader_opt()),
+                f16_native = larp_shader::emit::f16_native().name(),
+                kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
                 "host device: AMD GPU detected (AMD workarounds active; NVIDIA unaffected)"
             );
         }
         if let Some(programs) = larp_shader::emit::no_live_quads_key() {
             tracing::info!(
                 programs,
-                "shader translation: killed pixels leave at the kill, not with their quad (LARP_NO_LIVE_QUADS; 0 turns it off)"
+                kills_go_on = larp_shader::emit::kills_go_on_key().as_deref().unwrap_or("off"),
+                "shader translation: quad kill policy (LARP_NO_LIVE_QUADS / LARP_KILLS_GO_ON)"
             );
         }
         let unread = larp_shader::emit::no_live_quads_unread();
