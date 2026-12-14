@@ -5957,8 +5957,8 @@ impl State {
         let t = stage.translated();
         !t.stores
             && !t.stores_images
+            && !t.stores_by_address
             && stage.root_uavs.is_empty()
-            && !stage.plan.memory
             && !stage.plan.structures
             && !stage.heap_structures
             && !stage.walks_listed
@@ -6148,7 +6148,7 @@ impl State {
                     && crate::mesh_emu::batch_enabled()
                     && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
                 {
-                    return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap);
+                    return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap, None);
                 }
                 return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
             }
@@ -6204,6 +6204,7 @@ impl State {
                     pre_om: Vec::new(),
                     dred_label: crate::host::dred_on().then(|| p.name.clone()),
                     fast: None,
+                    multi: None,
                 });
             } else {
                 let mut base = 0u32;
@@ -6232,6 +6233,7 @@ impl State {
                         pre_om: Vec::new(),
                         dred_label: crate::host::dred_on().then(|| p.name.clone()),
                         fast: None,
+                        multi: None,
                     });
                     base += count;
                 }
@@ -6435,6 +6437,7 @@ impl State {
         args_base: u64,
         args_off: u32,
         cap: u32,
+        multi: Option<crate::mesh_emu::MultiIndirect>,
     ) -> bool {
         self.ensure_mesh_emu_heaps(list);
         let Some(cs_binding) = self.resolve_stage_for_batch(list, &emu.cs_stage) else {
@@ -6486,6 +6489,7 @@ impl State {
                 pre_om: Vec::new(),
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
                 fast: Some(draw),
+                multi,
             }
         };
         if direct_groups == 0 {
@@ -6733,6 +6737,13 @@ impl State {
         } else {
             (args_base, 0u32, 0u32)
         };
+        let multi = (!single_fast).then_some(crate::mesh_emu::MultiIndirect {
+            safe_max,
+            stride,
+            count_base,
+            count_off,
+            has_count,
+        });
         if let Some(fast) = emu.fast.as_ref() {
             if Self::mesh_emu_batch_safe(&emu.cs_stage)
                 && p.stages.iter().all(Self::mesh_emu_batch_safe)
@@ -6740,8 +6751,8 @@ impl State {
                 && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
             {
                 if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info)) {
-                    if single_fast && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
-                        return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap);
+                    if crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
+                        return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap, multi);
                     }
                     return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
                 }
@@ -6751,7 +6762,7 @@ impl State {
             crate::mesh_emu::STAT_FAST_IND_NO_PIPE.fetch_add(1, Ordering::Relaxed);
         }
         let batching = crate::mesh_emu::batch_enabled();
-        let can_batch = single_fast
+        let can_batch = (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some() && !crate::mesh_emu::compact_enabled()))
             && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
             && p.stages.iter().all(Self::mesh_emu_batch_safe);
@@ -6801,6 +6812,7 @@ impl State {
                 pre_om: Vec::new(),
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
                 fast: None,
+                multi,
             });
             if batching {
                 crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
