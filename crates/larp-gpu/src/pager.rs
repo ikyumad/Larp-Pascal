@@ -1161,14 +1161,19 @@ unsafe fn chunk(map: *mut u8, i: usize) -> *mut u64 {
 /// `physical_count` at +1, the base at +8, the chunks from +16), alive and
 /// the caller's for the call.
 pub unsafe fn alloc_map(map: *mut u8) -> bool {
-    let t = Locked::take();
-    // SAFETY: by the contract.
-    let done = unsafe { alloc_map_locked(&t, map) };
-    // However the hand-out ended, the title gets its lock back with the
-    // budget settled by the pause and the card's room as they are now: a
-    // look or a change of the pause that came while it ran, or loans taken
-    // back, are not left to the next hand-out or release (review on #2203).
-    t.settle();
+    let done = {
+        let t = Locked::take();
+        // SAFETY: by the contract.
+        let done = unsafe { alloc_map_locked(&t, map) };
+        t.settle();
+        done
+    };
+    // The title's pager lock is released before backing off.
+    if done {
+        refusal_backoff::reset();
+    } else {
+        refusal_backoff::refused();
+    }
     done
 }
 
@@ -1278,6 +1283,16 @@ fn slots_for(size: u64) -> u32 {
 /// # Safety
 /// As [`alloc_map`].
 pub unsafe fn free_map(map: *mut u8) {
+    // SAFETY: by the contract.
+    unsafe { free_map_inner(map) };
+    refusal_backoff::freed();
+}
+
+/// [`free_map`] under the title's pager lock.
+///
+/// # Safety
+/// As [`alloc_map`].
+unsafe fn free_map_inner(map: *mut u8) {
     let t = Locked::take();
     // SAFETY: the map's header, by the contract.
     let (mut virtuals, physicals, kept) =
@@ -1624,6 +1639,15 @@ pub(crate) fn line(frames: f64) {
         let from = BUDGET_FROM.load(Relaxed);
         let words = budget_from(from);
         tracing::info!("{}", refusals_line(r, since, used, budget, words));
+        static WAITS_SAID: AtomicU64 = AtomicU64::new(0);
+        let waits = refusal_backoff::WAITS.load(Relaxed);
+        let new = waits.saturating_sub(WAITS_SAID.swap(waits, Relaxed));
+        if new > 0 {
+            tracing::info!(
+                waits = new,
+                "streamed memory: refused threads waited for a release instead of spinning (LARP_PAGER_BACKOFF)"
+            );
+        }
         if starved_by_asked_budget(r, from) && !STARVED_SAID.swap(true, Relaxed) {
             tracing::warn!("{}", starved_line(r, since, budget));
         } else if stream_budget_starved(r, since) && !STARVED_SAID.swap(true, Relaxed) {
@@ -2754,5 +2778,76 @@ mod tests {
     fn unarm_lend_after(f: impl FnOnce()) -> bool {
         f();
         unarm_lend()
+    }
+}
+
+/// Refusal backoff for streamed memory (`LARP_PAGER_BACKOFF`, default ON):
+/// prevents streaming worker threads from busy-spinning millions of times per
+/// minute on [`alloc_map`] when the lowered budget is full. After [`STREAK`]
+/// consecutive refusals with no release between them, waits up to [`WAIT`] on
+/// a condvar woken immediately by [`free_map`]. Never holds the title's pager lock.
+mod refusal_backoff {
+    use std::cell::Cell;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Condvar, Mutex, OnceLock};
+    use std::time::Duration;
+
+    const STREAK: u32 = 16;
+    const WAIT: Duration = Duration::from_millis(1);
+
+    static FREED: AtomicU64 = AtomicU64::new(0);
+    static WAITERS: AtomicUsize = AtomicUsize::new(0);
+    static WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+    pub(super) static WAITS: AtomicU64 = AtomicU64::new(0);
+
+    thread_local! {
+        static RUN: Cell<(u64, u32)> = const { Cell::new((0, 0)) };
+    }
+
+    fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("LARP_PAGER_BACKOFF").map_or(true, |v| v.trim() != "0");
+            tracing::info!(
+                on,
+                "streamed memory: refused hand-outs wait for a release instead of busy-spinning (LARP_PAGER_BACKOFF)"
+            );
+            on
+        })
+    }
+
+    pub(super) fn reset() {
+        RUN.with(|r| r.set((0, 0)));
+    }
+
+    pub(super) fn refused() {
+        if !on() {
+            return;
+        }
+        let generation = FREED.load(Ordering::Acquire);
+        let streak = RUN.with(|r| {
+            let (g, n) = r.get();
+            let next = if g == generation { n.saturating_add(1) } else { 1 };
+            r.set((generation, next));
+            next
+        });
+        if streak <= STREAK {
+            return;
+        }
+        WAITS.fetch_add(1, Ordering::Relaxed);
+        WAITERS.fetch_add(1, Ordering::SeqCst);
+        let guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = WAKE
+            .1
+            .wait_timeout_while(guard, WAIT, |_| FREED.load(Ordering::Acquire) == generation);
+        WAITERS.fetch_sub(1, Ordering::SeqCst);
+    }
+
+    pub(super) fn freed() {
+        FREED.fetch_add(1, Ordering::AcqRel);
+        if WAITERS.load(Ordering::SeqCst) != 0 {
+            let _guard = WAKE.0.lock().unwrap_or_else(|e| e.into_inner());
+            WAKE.1.notify_all();
+        }
     }
 }

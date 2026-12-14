@@ -304,6 +304,10 @@ struct Running {
     tagged: bool,
     /// The frame id last given to `xellSleep`.
     slept: Option<u32>,
+    /// The frame id last marked with `XELL_SIMULATION_START`.
+    sim_marked: Option<u32>,
+    /// Measured wall-clock duration of the previous real frame in ms (for `FrameConstants`).
+    last_frame_ms: f32,
     meter: Meter,
 }
 
@@ -452,7 +456,18 @@ pub(crate) fn swap_chain(
         multiplier = interpolated + 1,
         "XeSS frame generation: its swap chain presents"
     );
-    *held() = Some(Running { fg, xell, id: 0, flags, enabled: false, tagged: false, slept: None, meter: Meter::new() });
+    *held() = Some(Running {
+        fg,
+        xell,
+        id: 0,
+        flags,
+        enabled: false,
+        tagged: false,
+        slept: None,
+        sim_marked: None,
+        last_frame_ms: 0.0,
+        meter: Meter::new(),
+    });
     SHOWN_EACH.store(0, Relaxed);
     // SAFETY: the SDK hands out an IDXGISwapChain4 with a reference for us.
     unsafe { IDXGISwapChain4::from_raw(chain) }.cast().ok()
@@ -468,6 +483,23 @@ fn flat(m: [[f32; 4]; 4]) -> [f32; 16] {
 
 const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
+/// Called at the start of a new title frame (`frame::wait(ORIGIN)`): runs XeLL's
+/// low-latency sleep and marks `XELL_SIMULATION_START` so Intel's XeSS-FG pacer
+/// sees real simulation/render separation instead of collapsed markers at present time.
+pub(crate) fn on_frame_begin() {
+    let Ok(mut running) = RUNNING.try_lock() else { return };
+    let Some(r) = running.as_mut() else { return };
+    let Some(api) = api() else { return };
+    let id = r.id;
+    if r.sim_marked == Some(id) {
+        return;
+    }
+    sleep(api, r);
+    // SAFETY: live XeLL context; marks start of simulation for frame `id`.
+    unsafe { (api.xell_marker)(r.xell, id, XELL_SIMULATION_START) };
+    r.sim_marked = Some(id);
+}
+
 /// Tags the frame about to be presented, on `list` (the one that copies it into the back buffer): its depth and
 /// motion vectors, `hudless` (the picture before the interface planes, in `hudless_state`, `size`) and constants.
 /// Without inputs (no dispatch of the layer's upscaler this frame) generation pauses.
@@ -479,9 +511,12 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
     sleep(api, r);
     // SAFETY: a live XeLL context; markers of the frame's id.
     unsafe {
-        for marker in [XELL_SIMULATION_START, XELL_SIMULATION_END, XELL_RENDERSUBMIT_START] {
-            (api.xell_marker)(r.xell, id, marker);
+        if r.sim_marked != Some(id) {
+            (api.xell_marker)(r.xell, id, XELL_SIMULATION_START);
+            r.sim_marked = Some(id);
         }
+        (api.xell_marker)(r.xell, id, XELL_SIMULATION_END);
+        (api.xell_marker)(r.xell, id, XELL_RENDERSUBMIT_START);
     }
     r.tagged = false;
     let Some(input) = crate::dlssfg::take_for_xefg() else {
@@ -521,7 +556,7 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
         jitter: input.jitter,
         motion_scale: input.vectors_scale,
         reset_history: u32::from(input.reset || !r.enabled),
-        frame_render_time: 0.0,
+        frame_render_time: r.last_frame_ms,
     };
     let raw = list.as_raw();
     // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
@@ -601,10 +636,14 @@ pub(crate) fn after_present() {
         (api.xell_marker)(r.xell, r.id, XELL_PRESENT_END);
         (api.last_status)(r.fg, &mut status);
     }
+    if let Some(last) = r.meter.last {
+        let ms = last.elapsed().as_secs_f32() * 1000.0;
+        if ms.is_finite() && ms > 0.0 {
+            r.last_frame_ms = ms.clamp(1.0, 250.0);
+        }
+    }
     r.id = r.id.wrapping_add(1);
     r.meter.presented(status.frames_presented);
-    // The next frame starts here on the presenting thread: XeLL's wait for it.
-    sleep(api, r);
     if r.enabled && status.frame_gen_result < 0 {
         tracing::warn!(result = status.frame_gen_result, "XeSS frame generation: generating failed; paused for this frame");
         set_enabled(api, r, false);

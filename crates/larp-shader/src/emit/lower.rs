@@ -3052,30 +3052,66 @@ pub fn host_is_rdna2() -> bool {
     HOST_RDNA2.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
-/// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
-/// not, and pays for globally coherent UAVs for nothing). The variable is
-/// read once; the host is asked at each call (it is told when the device
-/// is made).
-pub fn coherent_views_enabled() -> bool {
-    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
-    let asked = *ASKED.get_or_init(|| match std::env::var("LARP_COHERENT_VIEWS").as_deref().map(str::trim) {
-        Ok("0") => Some(false),
-        Ok("1") => Some(true),
-        _ => None,
+/// `LARP_COHERENT_VIEWS` (#1119):
+/// - `1`/`all`: every compute shader with `s_barrier` + UAV load + store (global `GLC=1`).
+/// - `0`/`off`: disabled everywhere.
+/// - unset/`targeted`: on Windows AMD, enables `globallycoherent` ONLY for the known
+///   cross-WGP skinning shader (`0aa7934094794dbf`, #1119) so all other compute shaders
+///   keep RDNA 1 L0 vector cache hits; under Wine/RADV stays global for AMD.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoherentMode {
+    Off,
+    Targeted,
+    All,
+}
+
+fn coherent_views_mode() -> CoherentMode {
+    static ASKED: std::sync::OnceLock<Option<CoherentMode>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_COHERENT_VIEWS").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "none" | "false") => Some(CoherentMode::Off),
+            Some("1" | "all" | "on" | "true") => Some(CoherentMode::All),
+            Some("targeted" | "auto") => Some(CoherentMode::Targeted),
+            _ => None,
+        }
     });
-    asked.unwrap_or_else(host_is_amd)
+    asked.unwrap_or_else(|| {
+        if !host_is_amd() {
+            CoherentMode::Off
+        } else if super::on_wine() {
+            CoherentMode::All
+        } else {
+            CoherentMode::Targeted
+        }
+    })
+}
+
+/// Known shaders requiring cross-WGP `globallycoherent` UAV visibility on AMD (#1119).
+const COHERENT_WGP_HASHES: &[u64] = &[
+    0x0aa7_9340_9479_4dbf, // NPC/Jason mouth skinning (#1119)
+];
+
+pub fn coherent_views_enabled() -> bool {
+    coherent_views_mode() != CoherentMode::Off
+}
+
+fn coherent_views_for_current() -> bool {
+    match coherent_views_mode() {
+        CoherentMode::Off => false,
+        CoherentMode::All => true,
+        CoherentMode::Targeted => COHERENT_WGP_HASHES.contains(&super::by_hash::current_hash()),
+    }
 }
 
 /// Whether BVH builder (`is_spilled`) atomic instructions emit a UAV device
-/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs (port of
-/// VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off by default
-/// on NVIDIA, and overrideable via `LARP_BVH_FENCES=0|1`.
+/// memory fence (`dx.op.barrier(2)`): on by default on AMD GPUs with hardware RT,
+/// off on non-RT GPUs (e.g. RDNA 1 where BVH builders never run) and NVIDIA,
+/// overrideable via `LARP_BVH_FENCES=0|1`.
 pub fn bvh_fences_enabled() -> bool {
     match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed),
+        _ => HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed) && !super::sites::missed(),
     }
 }
 
@@ -3828,7 +3864,7 @@ impl<'a> Lower<'a> {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && i.name().contains("load")
             })
-            && coherent_views_enabled()
+            && coherent_views_for_current()
         {
             s.coherent_views = true;
         }
@@ -16375,7 +16411,7 @@ impl<'a> Lower<'a> {
                 let i32t = self.s.t.i32;
                 let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
                 let r = self.s.op(c, "bufferLoad.i32", Attr::ReadOnly, ret, 68, &[h, index, iu]);
-                if uav && self.s.coherent_views {
+                if uav && self.s.coherent_views && super::on_wine() {
                     self.written_too(c, h, false);
                 }
                 r
@@ -16389,7 +16425,7 @@ impl<'a> Lower<'a> {
                     68,
                     &[h, index, iu],
                 );
-                if uav && self.s.coherent_views {
+                if uav && self.s.coherent_views && super::on_wine() {
                     self.written_too(c, h, true);
                 }
                 r

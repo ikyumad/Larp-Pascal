@@ -6296,15 +6296,15 @@ impl State {
         if cap == 0 {
             return false;
         }
-        if let Some(fast) = emu.fast.as_ref()
-            && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe)
-        {
+        if let Some(fast) = emu.fast.as_ref() {
             let fast_cap = bufs.fast_group_cap(&emu.info);
             if fast_cap != 0 {
-                if crate::mesh_emu::fast_batch_enabled()
+                let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
+                    && p.stages.iter().all(Self::mesh_emu_batch_safe)
+                    && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe);
+                if batch_ok
+                    && crate::mesh_emu::fast_batch_enabled()
                     && crate::mesh_emu::batch_enabled()
-                    && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
                 {
                     return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap, None);
                 }
@@ -6339,7 +6339,7 @@ impl State {
                 list.keep(&p.root);
             }
             if total <= cap {
-                let slot = bufs.next_slot();
+                let slot = list.mesh_emu_next_slot(bufs);
                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                     slot_index: slot.index,
                     direct_groups: total,
@@ -6368,7 +6368,7 @@ impl State {
                 let mut base = 0u32;
                 while base < total {
                     let count = (total - base).min(cap);
-                    let slot = bufs.next_slot();
+                    let slot = list.mesh_emu_next_slot(bufs);
                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                         slot_index: slot.index,
                         direct_groups: count,
@@ -6419,7 +6419,7 @@ impl State {
         let mut base = 0u32;
         while base < total {
             let count = (total - base).min(cap);
-            let slot = bufs.next_slot();
+            let slot = list.mesh_emu_next_slot(bufs);
             if !self.bind_inner(
                 list,
                 p,
@@ -6501,7 +6501,7 @@ impl State {
         let mut base = 0;
         while base < total {
             let count = (total - base).min(cap);
-            let slot = bufs.next_slot();
+            let slot = list.mesh_emu_next_slot(bufs);
             if !self.bind_inner(list, p, &fast.cs_pso, &fast.cs_root, std::slice::from_ref(&emu.cs_stage), false, true) {
                 return false;
             }
@@ -6651,7 +6651,7 @@ impl State {
             }
         };
         if direct_groups == 0 {
-            let slot = bufs.next_slot();
+            let slot = list.mesh_emu_next_slot(bufs);
             list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
@@ -6659,7 +6659,7 @@ impl State {
             let mut base = 0u32;
             while base < direct_groups {
                 let count = (direct_groups - base).min(cap);
-                let slot = bufs.next_slot();
+                let slot = list.mesh_emu_next_slot(bufs);
                 list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
                 base += count;
             }
@@ -6696,7 +6696,7 @@ impl State {
         let single = safe_max == 1 && has_count == 0;
         list.flush_mesh_emu();
         self.sync_mesh_emu_flush(list);
-        let slot = bufs.next_slot();
+        let slot = list.mesh_emu_next_slot(bufs);
         let l = &list.list;
         let ind_before = list.mesh_emu_take_indirect(slot.index);
         let out_before = list.mesh_emu_take_output(slot.index);
@@ -6903,13 +6903,12 @@ impl State {
             has_count,
         });
         if let Some(fast) = emu.fast.as_ref() {
-            if Self::mesh_emu_batch_safe(&emu.cs_stage)
-                && p.stages.iter().all(Self::mesh_emu_batch_safe)
-                && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe)
-                && (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()))
-            {
+            if single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()) {
                 if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info)) {
-                    if crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
+                    let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
+                        && p.stages.iter().all(Self::mesh_emu_batch_safe)
+                        && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe);
+                    if batch_ok && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
                         return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap, multi);
                     }
                     return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
@@ -6947,7 +6946,7 @@ impl State {
                 list.keep(&p.pso);
                 list.keep(&p.root);
             }
-            let slot = bufs.next_slot();
+            let slot = list.mesh_emu_next_slot(bufs);
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                 slot_index: slot.index,
                 direct_groups: 0,
@@ -6987,7 +6986,7 @@ impl State {
         self.sync_mesh_emu_flush(list);
 
 
-        let slot = bufs.next_slot();
+        let slot = list.mesh_emu_next_slot(bufs);
         let l = &list.list;
         let ind_before = list.mesh_emu_take_indirect(slot.index);
         let out_before = list.mesh_emu_take_output(slot.index);

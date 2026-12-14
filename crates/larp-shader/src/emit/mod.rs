@@ -222,7 +222,7 @@ pub fn loop_report() -> bool {
 
 /// Whether this process runs under Wine (ntdll exports `wine_get_version`), as `larp-gpu`'s
 /// `host::on_wine` tells: the default of the translator switches measured on Windows only.
-fn on_wine() -> bool {
+pub(super) fn on_wine() -> bool {
     static WINE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *WINE.get_or_init(|| {
         #[cfg(windows)]

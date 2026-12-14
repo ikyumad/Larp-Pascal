@@ -650,19 +650,86 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
+/// Upstream RTGI Screen-Probe compute shaders (trace/filter/inject/sprays) whose
+/// outputs are empty without DXR and completely overwritten when `ambient.rs`
+/// replaces/overwrites ScreenProbes GI (`LARP_AMBIENT_ONLY` + `!rt::on()`).
+/// Verified in `aura-rx580` (`skip_sptrace`, `skip_spfilter`, `skip_spinject`, `skip_sprays`).
+const NORT_DEAD_PROBE_HASHES: &[&str] = &[
+    // sptrace
+    "f22a76fcb967ee59",
+    // spfilter
+    "8cb27ccf2d50c606",
+    "51b2cf55e244b3f5",
+    "17e736204a05a105",
+    // spinject
+    "6bb493a39685ddcc",
+    "b48d48f8304e5bd3",
+    "b538852f58c99307",
+    "af702fa3ced4e6be",
+    // sprays
+    "39f0e9aeb156a61c",
+    "cb6adcc6da2613ff",
+    "66d8f8f6a74feddb",
+    "2809db6c31de483d",
+    "df93b9fe80e2b9c2",
+    "76fdb58dbf701cbe",
+    "ffdb43445541c981",
+];
+
+fn skip_nort_probes() -> bool {
+    static ENV: OnceLock<Option<bool>> = OnceLock::new();
+    let asked = *ENV.get_or_init(|| {
+        match std::env::var("LARP_SKIP_NORT_PROBES").ok().as_deref().map(str::trim) {
+            Some("0" | "off" | "OFF" | "false" | "FALSE") => Some(false),
+            Some("1" | "on" | "ON" | "true" | "TRUE") => Some(true),
+            _ => None,
+        }
+    });
+    let on = asked.unwrap_or_else(|| crate::ambient::overwrites_probes());
+    if on {
+        static SAID: std::sync::Once = std::sync::Once::new();
+        SAID.call_once(|| {
+            tracing::info!(
+                count = NORT_DEAD_PROBE_HASHES.len(),
+                "ambient: skipping dead non-RT RTGI screen-probe compute passes (LARP_SKIP_NORT_PROBES=0 to disable)"
+            );
+        });
+    }
+    on
+}
+
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
     let hashes = HASHES.get_or_init(|| {
         let value = std::env::var("LARP_SKIP_PIPELINES").unwrap_or_default();
         parse_skip_hashes(&value)
     });
-    if hashes.is_empty() || shaders.iter().any(|shader| shader.cull) {
+    if shaders.iter().any(|shader| shader.cull) {
         return None;
     }
-    shaders
-        .iter()
-        .find(|shader| hashes.contains(&shader.hash))
-        .map(|shader| shader.hash.as_str())
+    if !hashes.is_empty() {
+        if let Some(found) = shaders
+            .iter()
+            .find(|shader| hashes.contains(&shader.hash))
+            .map(|shader| shader.hash.as_str())
+        {
+            return Some(found);
+        }
+    }
+    if skip_nort_probes() {
+        if let Some(found) = shaders
+            .iter()
+            .find(|shader| {
+                shader.stage == "compute"
+                    && shader.ambient.is_none()
+                    && NORT_DEAD_PROBE_HASHES.contains(&shader.hash.as_str())
+            })
+            .map(|shader| shader.hash.as_str())
+        {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(crate) fn is_skipped(this: This) -> bool {

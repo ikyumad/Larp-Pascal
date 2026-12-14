@@ -5223,6 +5223,7 @@ struct Deferred {
     mesh_emu_compact_read: u64,
     mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
     mesh_emu_batch_mask: u64,
+    mesh_emu_slot_cursor: Option<usize>,
     mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
@@ -5273,6 +5274,7 @@ impl Deferred {
             mesh_emu_compact_read,
             mesh_emu_batch,
             mesh_emu_batch_mask,
+            mesh_emu_slot_cursor,
             mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -5307,6 +5309,7 @@ impl Deferred {
         *mesh_emu_compact_read = 0;
         mesh_emu_batch.clear();
         *mesh_emu_batch_mask = 0;
+        *mesh_emu_slot_cursor = None;
         mesh_emu_om_tail.clear();
     }
 }
@@ -12446,6 +12449,19 @@ impl HostList {
         true
     }
 
+    /// Allocates the next `mesh_emu` ring slot sequentially for this command list,
+    /// eliminating cross-thread atomic contention and premature `mesh_emu_batch_mask` flushes.
+    pub(crate) fn mesh_emu_next_slot<'a>(&self, bufs: &'a crate::mesh_emu::Buffers) -> &'a crate::mesh_emu::Slot {
+        let len = bufs.slot_count();
+        let mut d = self.deferred();
+        let cur = match d.mesh_emu_slot_cursor {
+            Some(c) => c % len,
+            None => bufs.reserve_list_start(),
+        };
+        d.mesh_emu_slot_cursor = Some((cur + 1) % len);
+        bufs.slot(cur)
+    }
+
     /// Stash an emulated mesh draw for batched 3-phase processing on
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
     /// would collide or the batch reached `RING` items.
@@ -12601,6 +12617,37 @@ impl HostList {
         let Some(bufs) = crate::mesh_emu::buffers() else {
             return;
         };
+        if crate::mesh_emu::precise_sync() {
+            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::RING * 4] =
+                [None; crate::mesh_emu::RING * 4];
+            let mut n = 0usize;
+            for i in 0..bufs.slot_count() {
+                let bit = 1u64 << i;
+                let slot = bufs.slot(i);
+                if (out_mask & bit) != 0 && n < rel.len() {
+                    rel[n] = Some((&slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                    n += 1;
+                }
+                if (ind_mask & bit) != 0 && n < rel.len() {
+                    rel[n] = Some((&slot.indirect, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                    n += 1;
+                }
+                if (map_mask & bit) != 0 && n < rel.len() {
+                    rel[n] = Some((&slot.slot_map, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
+                    n += 1;
+                }
+                if (compact_mask & bit) != 0 && n < rel.len() {
+                    rel[n] = Some((
+                        &slot.compact,
+                        D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    ));
+                    n += 1;
+                }
+            }
+            if crate::mesh_emu::sync_release_to_compute(self, &rel[..n]) {
+                return;
+            }
+        }
         let mut barriers = Vec::new();
         for i in 0..bufs.slot_count() {
             let bit = 1u64 << i;
@@ -12715,6 +12762,7 @@ impl HostList {
             deferred.clear();
             deferred.mesh_emu_batch.clear();
             deferred.mesh_emu_batch_mask = 0;
+            deferred.mesh_emu_slot_cursor = None;
             deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
             deferred.mesh_emu_ind_arg = 0;
@@ -15139,10 +15187,17 @@ pub(crate) fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
 
 const BUFFERS: u32 = 2;
 
-/// The swap chain's back buffers: [`BUFFERS`], or more where Streamline's
-/// frame generation owns it (`crate::slfg::buffers`).
+/// The swap chain's back buffers: [`BUFFERS`], 3 when XeSS-FG / MVFG / FSR-FG is
+/// active (prevents `Present` stalls on backbuffer acquisition when GPU frames exceed
+/// 50 ms), or `crate::slfg::buffers()` where Streamline's frame generation owns it.
 fn buffers() -> u32 {
-    if crate::slfg::ready() { crate::slfg::buffers() } else { BUFFERS }
+    if crate::slfg::ready() {
+        crate::slfg::buffers()
+    } else if crate::xefg::on() || crate::dlssfg::asked_count() > 0 {
+        3
+    } else {
+        BUFFERS
+    }
 }
 
 /// Whether the swap chain was made to present without waiting for the

@@ -231,6 +231,13 @@ pub(crate) fn zero_replace_resolve() -> bool {
     only_mode() == OnlyMode::ZeroAndReplace && !crate::rt::on() && set() != Set::Off
 }
 
+/// True when the non-RT ambient stand-in is replacing/overwriting ScreenProbes
+/// diffuse GI (`LARP_AMBIENT_ONLY` active and hardware RT is off), making upstream
+/// screen-probe ray trace/filter/inject/spray compute passes dead work.
+pub(crate) fn overwrites_probes() -> bool {
+    overwrite_resolve()
+}
+
 fn overwrite_resolve() -> bool {
     only_mode() != OnlyMode::Off && !crate::rt::on() && set() != Set::Off
 }
@@ -1306,7 +1313,7 @@ fn uav_barrier(list: &HostList) {
     if crate::mesh_emu::precise_sync() {
         let g = D3D12_GLOBAL_BARRIER {
             SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
             AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
             AccessAfter: D3D12_BARRIER_ACCESS(
                 D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
