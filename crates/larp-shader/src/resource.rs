@@ -151,6 +151,10 @@ pub struct Resources {
     /// ([`Tracer::lane_copies`]): they read one address, so their dwords
     /// stand in for each other.
     pub lane_copied: Vec<Site>,
+    /// The `v_readfirstlane_b32` results of descriptors kept per lane
+    /// ([`Tracer::lane_copies`]): every active lane holds the same constant
+    /// descriptor dwords.
+    pub lane_copied_reads: Vec<Value>,
     pub waterfall: Waterfall,
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
@@ -241,6 +245,9 @@ pub fn track(
                 // and needs no proof.
                 if !t.kept_per_lane(inst, op) {
                     first_lane.extend(t.first_lane_words(inst, op).unwrap_or_default());
+                } else {
+                    out.lane_copied_reads
+                        .extend(t.first_lane_words(inst, op).unwrap_or_default());
                 }
                 if let Source::Loaded { load, .. } = source
                     && out.scalar.iter().any(|s| s.0 == load)
@@ -367,6 +374,8 @@ pub fn track(
     out.lane_copied = t.lane_copied.take();
     out.lane_copied.sort_unstable();
     out.lane_copied.dedup();
+    out.lane_copied_reads.sort_unstable();
+    out.lane_copied_reads.dedup();
     out.root_indexed_views = out
         .descriptors
         .iter()

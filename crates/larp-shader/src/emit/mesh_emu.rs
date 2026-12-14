@@ -948,4 +948,28 @@ mod tests {
         .expect("exec-scoped sop-mask readfirstlane must succeed in mesh vertex mode");
         assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
     }
+
+    #[test]
+    fn fast_mesh_vertex_accepts_narrowed_exec_sop_mask_readfirstlane() {
+        use super::super::{emit, lower};
+        // Outer EXEC mask built before narrowing EXEC with v_cmpx_lt_u32 (MS_VS_TransformSkin
+        // pattern): s_cselect_b64(exec_0, 0) stays uniform on exec_1 ⊆ exec_0.
+        let body = [
+            0xBF06_8000, // s_cmp_eq_u32 s0, 0
+            0x8580_807E, // s_cselect_b64 s[0:1], exec, 0   (uniform on exec_0)
+            0x7D92_0081, // v_cmpx_lt_u32 v0, 1             (narrows exec_0 -> exec_1)
+            0xD501_0005, // v_cndmask_b32 v5, 0, 1, s[0:1]  (uniform on exec_1)
+            0x0001_0280,
+            0x7E0C_0505, // v_readfirstlane_b32 s6, v5      (reads uniform value on exec_1)
+        ];
+        let cs = lower::with_mesh_index_only(|| fixture_fast_mesh_wave(true, 0, &body, emit))
+            .expect("index compute");
+        let emu = cs.mesh_emu.as_ref().expect("mesh layout");
+        let plan = vertex_plan(emu, None).expect("plan");
+        let vs = lower::with_mesh_vertex(plan, || {
+            lower::with_mesh_vertex_indexed(|| fixture_fast_mesh_wave(true, 0, &body, emit))
+        })
+        .expect("narrowed-exec sop-mask readfirstlane must succeed in mesh vertex mode");
+        assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
+    }
 }
