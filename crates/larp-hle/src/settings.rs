@@ -304,7 +304,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "1" => Some(1.0),
             "2" => Some(2.0),
             "3" => Some(3.0),
-            "4" if s.target == Target::FrameGenerator => Some(4.0),
+            "4" => Some(4.0),
+            "5" if s.target == Target::FrameGenerator => Some(5.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
         // A strength from 0 to 1, or off.
@@ -414,8 +415,8 @@ fn env_values(s: &Setting) -> String {
     match s.target {
         Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
         Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
-        Target::Upscaler => format!("{}, or 0 to 3", names()),
-        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::Upscaler => format!("{}, or 0 to 4", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 5", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
         Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Fov(_) => names(),
@@ -1041,7 +1042,16 @@ mod dyn_lod {
         start: Option<Instant>,
         frames: u32,
         changes: u32,
+        /// The window's frame times (ms): its median decides, so the long
+        /// frames of a camera cut or a load inside the window do not.
+        times: Vec<f32>,
     }
+
+    /// The lowest scale the governor holds, whatever `min` says: under 0.5
+    /// the title's characters fall to their coarsest models (and vanish in
+    /// cutscenes), the world around the camera thins out and streamed
+    /// models arrive late.
+    const FLOOR: f32 = 0.5;
 
     static GOV: Mutex<Option<Gov>> = Mutex::new(None);
 
@@ -1051,9 +1061,9 @@ mod dyn_lod {
             let text = std::env::var("LARP_DYN_LOD").ok()?;
             let v: Vec<f32> = text.split(',').filter_map(|x| x.trim().parse().ok()).collect();
             let c = match v.as_slice() {
-                [low, high, min, max] => Config { low: *low, high: *high, min: *min, max: *max },
+                [low, high, min, max] => Config { low: *low, high: *high, min: min.max(FLOOR), max: max.max(FLOOR) },
                 _ => {
-                    tracing::warn!(value = %text, "LARP_DYN_LOD: expected low,high,min,max (e.g. 15,19,0.25,0.75); off");
+                    tracing::warn!(value = %text, "LARP_DYN_LOD: expected low,high,min,max (e.g. 22,28,0.5,0.85); off");
                     return None;
                 }
             };
@@ -1083,31 +1093,40 @@ mod dyn_lod {
         let mut slot = GOV.lock().unwrap_or_else(|e| e.into_inner());
         let g = slot.get_or_insert_with(|| {
             let from = if asked == 0 { c.max } else { f32::from_bits(asked) };
-            Gov { scale: from.clamp(c.min, c.max), last: None, start: None, frames: 0, changes: 0 }
+            Gov { scale: from.clamp(c.min, c.max), last: None, start: None, frames: 0, changes: 0, times: Vec::new() }
         });
-        let gap = g.last.is_none_or(|last| now.duration_since(last) > GAP) || super::menu_open();
+        let since = g.last.map(|last| now.duration_since(last));
+        let gap = since.is_none_or(|d| d > GAP) || super::menu_open();
         g.last = Some(now);
         if gap {
             g.start = Some(now);
             g.frames = 0;
+            g.times.clear();
             return Some(g.scale.to_bits());
         }
         g.frames += 1;
+        if let Some(d) = since {
+            g.times.push(d.as_secs_f32() * 1000.0);
+        }
         let start = *g.start.get_or_insert(now);
         let elapsed = now.duration_since(start);
         if elapsed < WINDOW {
             return Some(g.scale.to_bits());
         }
-        let fps = g.frames as f32 / elapsed.as_secs_f32();
+        let mean_fps = g.frames as f32 / elapsed.as_secs_f32();
+        g.times.sort_by(f32::total_cmp);
+        let median_ms = g.times.get(g.times.len() / 2).copied().unwrap_or(0.0);
+        let fps = if median_ms > 0.0 { 1000.0 / median_ms } else { mean_fps };
+        g.times.clear();
         g.start = Some(now);
         g.frames = 0;
         let was = g.scale;
         let next = if fps < c.low {
-            // Far under: a bigger step down.
-            let step = if fps < c.low - 3.0 { 0.75 } else { 0.87 };
+            // Far under: a bigger step down, never past the floor.
+            let step = if fps < c.low - 3.0 { 0.87 } else { 0.93 };
             (was * step).max(c.min)
         } else if fps > c.high {
-            (was * 1.05).min(c.max)
+            (was * 1.08).min(c.max)
         } else {
             was
         };
@@ -2059,7 +2078,7 @@ mod tests {
         );
         assert_eq!(
             env_values(by_key("upscaler")),
-            "off, dlss, fsr, dittosr, or 0 to 3"
+            "off, dlss, fsr, dittosr, xess, or 0 to 4"
         );
         assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
         assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);

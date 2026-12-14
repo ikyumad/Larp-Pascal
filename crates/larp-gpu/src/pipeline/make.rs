@@ -988,6 +988,9 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     }
     if p.made.get().is_none() {
         start(p, REQUESTED);
+        if p.shaders.iter().any(|shader| shader.cull) {
+            wait_for(p, frame);
+        } else {
         match budgeted_wait(
             p.lasting(),
             p.base.is_some(),
@@ -1024,6 +1027,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
                     }
                 }
             }
+        }
         }
     }
     p.made.get()?.as_ref()
@@ -3812,6 +3816,7 @@ mod tests {
             stage,
             hash: name.to_owned(),
             ambient: None,
+            cull: false,
             container: Default::default(),
             translated: OnceLock::new(),
             quad: OnceLock::new(),
@@ -3844,6 +3849,7 @@ mod tests {
             hash: name.to_owned(),
             container: Default::default(),
             ambient: None,
+            cull: false,
             translated: OnceLock::new(),
             quad: OnceLock::new(),
         })
