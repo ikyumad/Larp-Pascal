@@ -187,19 +187,42 @@ pub(crate) fn on(role: Role) -> bool {
     runs(role, true, matches!(set, Set::Estimate(_)), builder, builder && band_now().is_some())
 }
 
-/// `LARP_AMBIENT_ONLY=1` (opt-in, non-RT only): replaces `CS_ScreenProbes_TemporalResolve`
-/// directly with the fast screen-space GI stand-in instead of running the title's broken
-/// ray-less RTGI resolve and blending with its stale probe output.
-pub(crate) fn replace_resolve() -> bool {
-    static ASKED: OnceLock<bool> = OnceLock::new();
-    let asked = *ASKED.get_or_init(|| {
-        let on = std::env::var_os("LARP_AMBIENT_ONLY").is_some_and(|v| v == "1");
-        if on {
-            tracing::info!("ambient fast-GI replace enabled (LARP_AMBIENT_ONLY=1)");
+/// `LARP_AMBIENT_ONLY`:
+/// - `1`: skips `CS_ScreenProbes_TemporalResolve` and replaces its diffuse light directly.
+/// - `overwrite` / `2`: lets `CS_ScreenProbes_TemporalResolve` run (so all 7 UAVs stay
+///   initialized without fireflies) and then cleanly overwrites `light[p]` with the
+///   screen-space GI stand-in (`replace_only=1`), discarding broken non-RT sky-miss speckles.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OnlyMode {
+    Off,
+    SkipAndReplace,
+    OverwriteAfter,
+}
+
+fn only_mode() -> OnlyMode {
+    static MODE: OnceLock<OnlyMode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let raw = std::env::var("LARP_AMBIENT_ONLY").unwrap_or_default();
+        let mode = match raw.trim().to_ascii_lowercase().as_str() {
+            "1" => OnlyMode::SkipAndReplace,
+            "2" | "overwrite" | "clean" => OnlyMode::OverwriteAfter,
+            _ => OnlyMode::Off,
+        };
+        match mode {
+            OnlyMode::SkipAndReplace => tracing::info!("ambient fast-GI replace enabled (LARP_AMBIENT_ONLY=1)"),
+            OnlyMode::OverwriteAfter => tracing::info!("ambient clean overwrite enabled (LARP_AMBIENT_ONLY=overwrite): discarding non-RT ScreenProbes speckles after resolve"),
+            OnlyMode::Off => {}
         }
-        on
-    });
-    asked && !crate::rt::on() && set() != Set::Off
+        mode
+    })
+}
+
+pub(crate) fn replace_resolve() -> bool {
+    only_mode() == OnlyMode::SkipAndReplace && !crate::rt::on() && set() != Set::Off
+}
+
+fn overwrite_resolve() -> bool {
+    only_mode() != OnlyMode::Off && !crate::rt::on() && set() != Set::Off
 }
 
 /// `LARP_AMBIENT_HYBRID=0` (opt-in): skips the 3 extra screen-space history-reprojection
@@ -1657,7 +1680,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     words[11] = if once() { 1.0f32 } else { 0.0 }.to_bits();
     words[12] = u32::from(chroma_scrub());
     words[LEAST] = least.to_bits();
-    words[38] = u32::from(role == Role::Resolve && replace_resolve());
+    words[38] = u32::from(role == Role::Resolve && overwrite_resolve());
     let hybrid = pass.hybrid.as_ref().filter(|_| !crate::rt::on() && hybrid_enabled());
     if hybrid.is_some() && matches!(role, Role::Resolve | Role::Radiance) {
         words[14] = u32::from(role == Role::Resolve && constant == 0.0);
