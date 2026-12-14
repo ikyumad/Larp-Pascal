@@ -1282,10 +1282,38 @@ pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resour
     Some((&pass.cells, &pass.points, level, constant))
 }
 
-fn uav_barrier(list: &ID3D12GraphicsCommandList) {
+/// Whether `CS_RayMiss` (`Role::Miss`) can be skipped on non-RT GPUs because
+/// `ambient::without_depth` (`bound_light`) immediately overwrites 100% of `MISS_LIGHT`
+/// (`sky == 0.0`, `fill_asked() == true`).
+pub(crate) fn replace_miss() -> bool {
+    !crate::rt::on()
+        && only_mode() != OnlyMode::Off
+        && fill_asked()
+        && specular().is_some_and(|s| s.sky == 0.0)
+}
+
+fn uav_barrier(list: &HostList) {
+    if crate::mesh_emu::precise_sync() {
+        let g = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_ALL_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS(
+                D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0 | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0,
+            ),
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &g },
+        };
+        // SAFETY: an open list7; `g` outlives the Barrier call.
+        unsafe { list.list7.Barrier(&[group]) };
+        return;
+    }
     let barrier = D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() };
     // SAFETY: an open list; the barrier names no resource.
-    unsafe { list.ResourceBarrier(&[barrier]) };
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
 }
 
 fn parse_neutral(value: &str) -> Option<f32> {
@@ -1373,13 +1401,13 @@ pub(crate) fn neutral_after(list: &HostList, role: Role, desc: &D3D12_RESOURCE_D
     // SAFETY: the title just wrote this UAV; its heap remains set and its
     // lifetime is held by the title's dispatch. No depth descriptor is bound.
     unsafe {
-        uav_barrier(l);
+        uav_barrier(list);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 3, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, image);
         l.SetPipelineState(&pass.pipeline);
         l.Dispatch((desc.Width as u32).div_ceil(8), desc.Height.div_ceil(8), 1);
-        uav_barrier(l);
+        uav_barrier(list);
     }
     static SAID: std::sync::Once = std::sync::Once::new();
     SAID.call_once(|| tracing::info!(level, "neutral probe replacement recorded (LARP_PROBE_NEUTRAL)"));
@@ -1580,7 +1608,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
     // state the view needs; the pass reads no depth (the table is given the
     // image's view, as the keep is: `draw.rs`); buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        uav_barrier(list);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.image);
@@ -1589,7 +1617,7 @@ pub(crate) fn without_depth(list: &HostList, views: &Views) -> bool {
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
         l.SetPipelineState(bound);
         l.Dispatch(views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
-        uav_barrier(l);
+        uav_barrier(list);
     }
     true
 }
@@ -1702,7 +1730,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        uav_barrier(list);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, WORDS as u32, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -1712,7 +1740,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            uav_barrier(list);
         };
         match role {
             Role::Radiance => {

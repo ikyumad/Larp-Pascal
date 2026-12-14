@@ -4784,11 +4784,19 @@ impl State {
         #[cfg(not(feature = "diagnostics"))]
         list.note_program(|| self.program_text("dispatch"));
         let role = p.stages.first().and_then(|s| s.shader.ambient);
-        if role == Some(crate::ambient::Role::Resolve)
-            && crate::ambient::replace_resolve()
+        let can_skip_miss = role == Some(crate::ambient::Role::Miss)
+            && crate::ambient::replace_miss()
+            && p.stages.first().is_some_and(|s| {
+                s.translated().used.iter().filter(|u| u.kind == ResourceType::Uav).count() == 1
+            });
+        if ((role == Some(crate::ambient::Role::Resolve) && crate::ambient::replace_resolve()) || can_skip_miss)
             && ![x, y, z].contains(&0)
-            && self.ambient(list, p, crate::ambient::Role::Resolve)
+            && self.ambient(list, p, role.unwrap())
         {
+            if can_skip_miss {
+                static MISS_SAID: std::sync::Once = std::sync::Once::new();
+                MISS_SAID.call_once(|| tracing::info!("ambient: skipping redundant CS_RayMiss (replaced directly by bound_light)"));
+            }
             #[cfg(feature = "diagnostics")]
             self.note_views(list, true, None);
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
@@ -4927,6 +4935,23 @@ impl State {
         let Some((of, image)) = entry(ResourceType::Uav, at) else {
             return false;
         };
+        if role == Role::Resolve {
+            static RESOLVE_UAVS_LOGGED: std::sync::Once = std::sync::Once::new();
+            RESOLVE_UAVS_LOGGED.call_once(|| {
+                let mut uavs = Vec::new();
+                for u in &t.used {
+                    if u.kind == ResourceType::Uav && u.root == RootType::Table {
+                        if let Some((d, _)) = entry(ResourceType::Uav, (u.slot, u.table_offset_dwords)) {
+                            uavs.push(format!(
+                                "s{}+{} dim={:?} fmt={:?} {}x{}x{}",
+                                u.slot, u.table_offset_dwords, d.Dimension, d.Format, d.Width, d.Height, d.DepthOrArraySize
+                            ));
+                        }
+                    }
+                }
+                tracing::info!("ambient resolve UAVs ({}): {}", uavs.len(), uavs.join("; "));
+            });
+        }
         if role == Role::Miss && crate::ambient::fill_asked() {
             return crate::ambient::without_depth(list, &Views {
                 image,
@@ -5955,13 +5980,37 @@ impl State {
 
     fn mesh_emu_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
         let t = stage.translated();
-        !t.stores
+        let rt_on = crate::rt::on();
+        let ok = !t.stores
             && !t.stores_images
             && !t.stores_by_address
             && stage.root_uavs.is_empty()
             && !stage.plan.structures
             && !stage.heap_structures
-            && !stage.walks_listed
+            && (!rt_on || !stage.walks_listed);
+        if !ok {
+            static IMM_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !IMM_DONE.load(Ordering::Relaxed) {
+                static IMM_LOCK: std::sync::Mutex<(u64, [u64; 7])> = std::sync::Mutex::new((0, [0; 7]));
+                if let Ok(mut g) = IMM_LOCK.try_lock() {
+                    g.0 += 1;
+                    if t.stores { g.1[0] += 1; }
+                    if t.stores_images { g.1[1] += 1; }
+                    if t.stores_by_address { g.1[2] += 1; }
+                    if !stage.root_uavs.is_empty() { g.1[3] += 1; }
+                    if stage.plan.structures { g.1[4] += 1; }
+                    if stage.heap_structures { g.1[5] += 1; }
+                    if rt_on && stage.walks_listed { g.1[6] += 1; }
+                    if g.0 >= 4_000 && !IMM_DONE.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            "mesh_emu_batch_safe refusal summary (4k checks): stores={} stores_images={} stores_by_addr={} root_uavs={} structures={} heap_structures={} walks={}",
+                            g.1[0], g.1[1], g.1[2], g.1[3], g.1[4], g.1[5], g.1[6]
+                        );
+                    }
+                }
+            }
+        }
+        ok
     }
 
     /// Pre-resolves all descriptor tables, root constants, and root CBV/SRV/Table
