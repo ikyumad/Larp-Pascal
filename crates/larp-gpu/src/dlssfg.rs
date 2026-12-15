@@ -1073,6 +1073,7 @@ fn take_pending<T>(pending: &mut Vec<(usize, T)>, list: usize) -> Option<T> {
 pub(crate) struct XefgInputs {
     pub(crate) depth: ID3D12Resource,
     pub(crate) vectors: ID3D12Resource,
+    pub(crate) _copies: Arc<dyn std::any::Any + Send + Sync>,
     pub(crate) vectors_size: [u32; 2],
     pub(crate) vectors_scale: [f32; 2],
     pub(crate) jitter: [f32; 2],
@@ -1090,6 +1091,7 @@ pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
     Some(XefgInputs {
         depth: i.copies.depth.clone(),
         vectors: i.copies.vectors.clone(),
+        _copies: i.copies,
         vectors_size: i.vectors_size,
         vectors_scale: i.vectors_scale,
         jitter: i.jitter,

@@ -225,6 +225,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
     let guard_bb = guard_pos.map(|_| s.m.new_block());
     let cull_bb = s.m.new_block();
     let draw_bb = s.m.new_block();
+    let mut guard_loads: Option<[super::bitcode::V; 3]> = None;
     if let (Some(pos), Some(guard_bb)) = (guard_pos, guard_bb) {
         s.m.terminate(e, Term::CondBr(culled, cull_bb, guard_bb));
         let mut bad_position = None;
@@ -233,12 +234,14 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
         let mask4 = s.m.i8(15);
         let align4 = s.m.i32(4);
         let exp_mask = s.m.i32(0x7f80_0000);
-        for &idx in &indices {
+        let mut loads = [zero_i; 3];
+        for (slot_k, &idx) in indices.iter().enumerate() {
             let rel = s.m.bin(guard_bb, Bin::Mul, idx, stride);
             let base = s.m.bin(guard_bb, Bin::Add, group_base, rel);
             let addr = s.m.bin(guard_bb, Bin::Add, base, offset);
             let load = s.op(guard_bb, "rawBufferLoad.i32", Attr::ReadOnly, int_ret, 139,
                 &[buf, addr, undef_i32, mask4, align4]);
+            loads[slot_k] = load;
             for channel in 0..4 {
                 let bits = s.m.extract(guard_bb, load, channel);
                 let exp = s.m.bin(guard_bb, Bin::And, bits, exp_mask);
@@ -249,6 +252,7 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
                 });
             }
         }
+        guard_loads = Some(loads);
         s.m.terminate(guard_bb, Term::CondBr(bad_position.unwrap(), cull_bb, draw_bb));
     } else {
         s.m.terminate(e, Term::CondBr(culled, cull_bb, draw_bb));
@@ -380,6 +384,41 @@ pub fn unpack_vertex_shader(emu: &MeshEmu, ps_dxil: Option<&[u8]>) -> Result<Vec
                 continue;
             }
         };
+
+        // Reuse already-loaded SV_Position from guard_bb (avoids duplicate 16-byte buffer load per vertex).
+        if let (Some(loads), Some(pos)) = (guard_loads, guard_pos)
+            && out.sig.kind == 3
+            && out.sig.comp == 9
+            && out.sig.cols == 4
+            && matches!(
+                out.src,
+                OutputSource::Vertex { dword_offset, avail_cols } | OutputSource::Corner { dword_offset, avail_cols, .. }
+                    if dword_offset == pos.dword_offset && avail_cols >= 4
+            )
+        {
+            let k1 = s.m.i32(1);
+            let k2 = s.m.i32(2);
+            let is_c1 = s.m.cmp(draw_bb, pred::EQ, corner, k1);
+            let is_c2 = s.m.cmp(draw_bb, pred::EQ, corner, k2);
+            for c in 0..4u8 {
+                let bits = match out.src {
+                    OutputSource::Corner { k, .. } => s.m.extract(draw_bb, loads[k as usize], u32::from(c)),
+                    OutputSource::Vertex { .. } => {
+                        let b0 = s.m.extract(draw_bb, loads[0], u32::from(c));
+                        let b1 = s.m.extract(draw_bb, loads[1], u32::from(c));
+                        let b2 = s.m.extract(draw_bb, loads[2], u32::from(c));
+                        let b01 = s.m.select(draw_bb, is_c1, b1, b0);
+                        s.m.select(draw_bb, is_c2, b2, b01)
+                    }
+                    _ => unreachable!(),
+                };
+                let val = s.m.cast(draw_bb, Cast::Bitcast, bits, s.t.f32);
+                let id_k = s.m.i32(id as u32);
+                let col_k = s.m.i8(c);
+                s.op(draw_bb, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[id_k, zero_i, col_k, val]);
+            }
+            continue;
+        }
 
         let load_cols = out.sig.cols.min(avail_cols).min(4);
         let loaded = if load_cols > 0 {

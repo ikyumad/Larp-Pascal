@@ -35,6 +35,7 @@ const INIT_JITTERED_MV: u32 = 1 << 4;
 const RES_HUDLESS_COLOR: u32 = 0;
 const RES_DEPTH: u32 = 1;
 const RES_MOTION_VECTOR: u32 = 2;
+const RV_UNTIL_NEXT_PRESENT: u32 = 0;
 const RV_ONLY_NOW: u32 = 1;
 const UI_MODE_BACKBUFFER_HUDLESS: u32 = 4;
 const LOG_WARNING: u32 = 2;
@@ -308,6 +309,11 @@ struct Running {
     sim_marked: Option<u32>,
     /// Measured wall-clock duration of the previous real frame in ms (for `FrameConstants`).
     last_frame_ms: f32,
+    /// Keeps pooled `InputCopies` alive across in-flight presents so XeSS-FG can
+    /// read depth & motion vectors directly (`RV_UNTIL_NEXT_PRESENT`) without a
+    /// duplicate full-res GPU copy.
+    kept_inputs: [Option<crate::dlssfg::XefgInputs>; 3],
+    kept_cursor: usize,
     meter: Meter,
 }
 
@@ -466,6 +472,8 @@ pub(crate) fn swap_chain(
         slept: None,
         sim_marked: None,
         last_frame_ms: 0.0,
+        kept_inputs: [None, None, None],
+        kept_cursor: 0,
         meter: Meter::new(),
     });
     SHOWN_EACH.store(0, Relaxed);
@@ -540,9 +548,9 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
         set_enabled(api, r, false);
         return;
     }
-    let tag = |kind: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
+    let tag = |kind: u32, validity: u32, res: &ID3D12Resource, size: [u32; 2], state: D3D12_RESOURCE_STATES| ResourceData {
         kind,
-        validity: RV_ONLY_NOW,
+        validity,
         base: [0, 0],
         size,
         resource: res.as_raw(),
@@ -559,21 +567,25 @@ pub(crate) fn tag(list: &ID3D12GraphicsCommandList, hudless: &ID3D12Resource, hu
         frame_render_time: r.last_frame_ms,
     };
     let raw = list.as_raw();
-    // SAFETY: a live context and an open list; the resources live until the list has run (the frame's copies are
-    // kept by the next frame's dispatch only after this present).
+    // SAFETY: a live context and an open list; depth/motion copies are kept alive in
+    // `r.kept_inputs` across 3 presents (`RV_UNTIL_NEXT_PRESENT`) so XeSS-FG skips
+    // recording duplicate full-res GPU copies.
     let code = unsafe {
-        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, &input.depth, input.vectors_size, rest));
+        let mut code = (api.tag_resource)(r.fg, raw, id, &tag(RES_DEPTH, RV_UNTIL_NEXT_PRESENT, &input.depth, input.vectors_size, rest));
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, &input.vectors, input.vectors_size, rest));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_MOTION_VECTOR, RV_UNTIL_NEXT_PRESENT, &input.vectors, input.vectors_size, rest));
         }
         if code == SUCCESS {
-            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, hudless, size, hudless_state));
+            code = (api.tag_resource)(r.fg, raw, id, &tag(RES_HUDLESS_COLOR, RV_ONLY_NOW, hudless, size, hudless_state));
         }
         if code == SUCCESS {
             code = (api.tag_constants)(r.fg, id, &constants);
         }
         code
     };
+    let slot = r.kept_cursor % r.kept_inputs.len();
+    r.kept_inputs[slot] = Some(input);
+    r.kept_cursor = r.kept_cursor.wrapping_add(1);
     if code != SUCCESS {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {

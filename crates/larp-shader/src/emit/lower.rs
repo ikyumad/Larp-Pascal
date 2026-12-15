@@ -3062,6 +3062,7 @@ pub fn host_is_rdna2() -> bool {
 enum CoherentMode {
     Off,
     Targeted,
+    Smart,
     All,
 }
 
@@ -3071,13 +3072,14 @@ fn coherent_views_mode() -> CoherentMode {
         match std::env::var("LARP_COHERENT_VIEWS").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
             Some("0" | "off" | "none" | "false") => Some(CoherentMode::Off),
             Some("1" | "all" | "on" | "true") => Some(CoherentMode::All),
+            Some("smart") => Some(CoherentMode::Smart),
             Some("targeted" | "auto") => Some(CoherentMode::Targeted),
             _ => None,
         }
     });
     asked.unwrap_or_else(|| {
         if host_is_amd() {
-            CoherentMode::All
+            CoherentMode::Smart
         } else {
             CoherentMode::Off
         }
@@ -3093,11 +3095,100 @@ pub fn coherent_views_enabled() -> bool {
     coherent_views_mode() != CoherentMode::Off
 }
 
-fn coherent_views_for_current() -> bool {
+/// Returns true if a compute shader with `s_barrier` both writes (store/atomic)
+/// and loads through the same resource descriptor (or dynamically-indexed
+/// per-lane descriptors), rather than only loading read-only SRVs and writing
+/// write-only output UAVs. Preserves 100% cross-WGP coherence while restoring
+/// RDNA 1 L0 vector cache hits on write-only UAV compute passes.
+fn uav_read_after_write(p: &Program, resources: &crate::resource::Resources) -> bool {
+    use crate::resource::{Role, Source};
+    if COHERENT_WGP_HASHES.contains(&super::by_hash::current_hash()) {
+        return true;
+    }
+    let scalar_addr = |site: (usize, usize)| -> Option<crate::resource::Address> {
+        resources.scalar.iter().find(|&&(s, _)| s == site).map(|&(_, a)| a)
+    };
+    #[derive(PartialEq, Eq)]
+    enum Key {
+        Static(usize, u32),
+        Dynamic(usize),
+        Fetched,
+        Unknown,
+    }
+    let classify = |leaf: &Source| -> Key {
+        match *leaf {
+            Source::Loaded { load, .. } => match scalar_addr(load) {
+                Some(a) if a.dynamic.is_some() => Key::Dynamic(a.param),
+                Some(a) => Key::Static(a.param, a.offset),
+                None => Key::Unknown,
+            },
+            Source::Built { address, .. } => {
+                if address.dynamic.is_some() {
+                    Key::Dynamic(address.param)
+                } else {
+                    Key::Static(address.param, address.offset)
+                }
+            }
+            Source::Fetched { .. } => Key::Fetched,
+            Source::Constant(_) => Key::Unknown,
+            Source::Phi { .. } | Source::Select { .. } | Source::Lanes { .. } | Source::LanePhi { .. } => Key::Unknown,
+        }
+    };
+    let mut written: Vec<Key> = Vec::new();
+    let mut loaded: Vec<Key> = Vec::new();
+    for d in &resources.descriptors {
+        if d.role != Role::Resource {
+            continue;
+        }
+        let Some(inst) = p.blocks.get(d.site.0).and_then(|b| b.insts.get(d.site.1)) else {
+            continue;
+        };
+        if !matches!(inst.fields, Fields::Image { .. } | Fields::Buffer { .. }) {
+            continue;
+        }
+        let name = inst.name();
+        let is_write = name.contains("store") || name.contains("atomic");
+        let is_load = name.contains("load");
+        if !is_write && !is_load {
+            continue;
+        }
+        for leaf in d.source.leaves() {
+            let k = classify(leaf);
+            if is_write {
+                written.push(k);
+            } else {
+                loaded.push(k);
+            }
+        }
+    }
+    if written.is_empty() || loaded.is_empty() {
+        return false;
+    }
+    for w in &written {
+        for l in &loaded {
+            match (w, l) {
+                (Key::Static(wp, wo), Key::Static(lp, lo)) if wp == lp && wo == lo => return true,
+                (Key::Static(wp, _), Key::Dynamic(lp))
+                | (Key::Dynamic(wp), Key::Static(lp, _))
+                | (Key::Dynamic(wp), Key::Dynamic(lp))
+                    if wp == lp =>
+                {
+                    return true;
+                }
+                (Key::Fetched, Key::Fetched) | (Key::Unknown, _) | (_, Key::Unknown) => return true,
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn coherent_views_for_current(p: &Program, resources: &crate::resource::Resources) -> bool {
     match coherent_views_mode() {
         CoherentMode::Off => false,
         CoherentMode::All => true,
         CoherentMode::Targeted => COHERENT_WGP_HASHES.contains(&super::by_hash::current_hash()),
+        CoherentMode::Smart => uav_read_after_write(p, resources),
     }
 }
 
@@ -3182,6 +3273,49 @@ pub fn host_float_bits() -> u32 {
         }).unwrap_or(0)
     });
     resolve_host_float_bits(bits, host_nvidia())
+}
+
+/// Bitmask of native AMD RDNA hardware float fast-paths (ported from aura-rx580
+/// `VICTORY_RDNA_FLOAT`, bit-exact on GCN/RDNA hardware):
+/// - bit 0 (`1`): `FMax`/`FMin` (RDNA natively orders `-0 < +0`)
+/// - bit 1 (`2`): `v_mul_legacy_f32` (plain `Mul` when `bounded()` proves finite, or 1-compare for finite non-zero const)
+/// - bit 2 (`4`): `v_med3_f32(x, lo, hi)` -> `Saturate(x)` for `[0,1]` or `FMin(FMax(x, lo), hi)`
+/// - bit 3 (`8`): `v_fract_f32` (RDNA hardware `Frc` natively stays `< 1.0`)
+/// Defaults to `0b1111` on AMD hosts (`LARP_RDNA_FLOAT=0` disables).
+pub fn rdna_float_bits() -> u32 {
+    static ASKED: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_RDNA_FLOAT").ok().and_then(|v| {
+            let s = v.trim();
+            if s == "0" || s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") {
+                Some(0)
+            } else if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
+                Some(0b1111)
+            } else {
+                s.parse::<u32>().ok().map(|b| b & 0b1111)
+            }
+        })
+    });
+    match asked {
+        Some(bits) => bits,
+        None if host_is_amd() => 0b1111,
+        None => 0,
+    }
+}
+
+/// Whether f32->f16 narrowing uses hardware 1-op `dx.op.legacyF32ToF16` instead
+/// of the 22-24 op software bit-twiddling sequence, WITHOUT enabling LLVM `0x1f`
+/// fast-math (`nnan/ninf`) flags. Defaults ON for AMD (`LARP_F16_HW_CVT=0` disables).
+pub fn f16_hw_cvt_enabled() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_F16_HW_CVT").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "false" | "no") => Some(false),
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(host_is_amd)
 }
 
 #[cfg(test)]
@@ -3538,13 +3672,15 @@ fn emulated_corner_input(inputs: &mut Vec<SigElement>, id: usize, k: u8) -> Resu
 /// default here; never with something that builds the console's structures in title memory).
 /// From LumeGX-RDNA1 (gabztoo, GPL-3.0-or-later) 0fc7e85, on by default there without ray queries.
 pub(super) fn empty_walks() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        std::env::var("LARP_EMPTY_WALKS").is_ok_and(|v| {
-            let v = v.trim();
-            v == "1" || v.eq_ignore_ascii_case("on")
-        })
-    })
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_EMPTY_WALKS").ok().as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+            Some("0" | "off" | "false" | "no") => Some(false),
+            Some("1" | "on" | "true" | "yes") => Some(true),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(super::sites::missed)
 }
 
 fn approximate_barycentrics() -> bool {
@@ -3862,7 +3998,7 @@ impl<'a> Lower<'a> {
                 matches!(i.fields, Fields::Image { .. } | Fields::Buffer { .. })
                     && i.name().contains("load")
             })
-            && coherent_views_for_current()
+            && coherent_views_for_current(p, x.res)
         {
             s.coherent_views = true;
         }
@@ -6439,8 +6575,8 @@ impl<'a> Lower<'a> {
     fn max_min(&mut self, max: bool, a: V, b: V) -> V {
         let c = self.cur;
         let r = self.binary(if max { 35 } else { 36 }, a, b);
-        // NVIDIA native FMax/FMin (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4).
-        if host_float_bits() & 1 != 0 {
+        // Native FMax/FMin (NVIDIA `LARP_HOST_FLOAT` or AMD RDNA `LARP_RDNA_FLOAT`).
+        if (host_float_bits() | rdna_float_bits()) & 1 != 0 {
             return r;
         }
         let (ia, ib) = (self.as_int(a), self.as_int(b));
@@ -6600,7 +6736,7 @@ impl<'a> Lower<'a> {
     /// (default), or [`Self::f16_emulated`] (43 ops) when `LARP_F16_NATIVE=0`.
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
         let c = self.cur;
-        if super::shader_opt() & super::FAST_FP != 0 {
+        if super::shader_opt() & super::FAST_FP != 0 || f16_hw_cvt_enabled() {
             return self
                 .s
                 .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
@@ -6798,8 +6934,8 @@ impl<'a> Lower<'a> {
     /// is the smallest number among them).
     fn med3(&mut self, a: V, b: V, third: V) -> V {
         let c = self.cur;
-        // Native clamp for med3(x, lo_const, hi_const) (ported from longroad 630bdb4 / Darner).
-        if host_float_bits() & 4 != 0 {
+        // Native clamp for med3(x, lo_const, hi_const) (NVIDIA `LARP_HOST_FLOAT` or AMD RDNA `LARP_RDNA_FLOAT`).
+        if (host_float_bits() | rdna_float_bits()) & 4 != 0 {
             let k = [a, b, third].map(|x| self.s.m.float_k(x));
             let ordered = match k {
                 [None, Some(x), Some(y)] => Some((a, b, third, x, y)),
@@ -6810,10 +6946,18 @@ impl<'a> Lower<'a> {
             if let Some((v, k1, k2, x, y)) = ordered
                 && !x.is_nan()
                 && !y.is_nan()
+                && x != y
             {
-                let (lo, hi) = if x.total_cmp(&y).is_le() { (k1, k2) } else { (k2, k1) };
-                let raised = self.binary(35, v, lo);
-                return self.binary(36, raised, hi);
+                let (lo_v, hi_v, lo_f, hi_f) = if x.total_cmp(&y).is_le() {
+                    (k1, k2, x, y)
+                } else {
+                    (k2, k1, y, x)
+                };
+                if lo_f.to_bits() == 0 && hi_f.to_bits() == 1.0f32.to_bits() {
+                    return self.unary(7, v);
+                }
+                let raised = self.binary(35, v, lo_v);
+                return self.binary(36, raised, hi_v);
             }
         }
         let lo = self.binary(36, a, b);
@@ -6838,6 +6982,9 @@ impl<'a> Lower<'a> {
     fn fract(&mut self, a: V, threshold: f32, below_one: f32) -> V {
         let c = self.cur;
         let r = self.unary(22, a);
+        if rdna_float_bits() & 8 != 0 {
+            return r;
+        }
         let limit = self.s.m.f32(threshold.to_bits());
         let k = self.s.m.f32(below_one.to_bits());
         let over = self.s.m.cmp(c, pred::OGE, r, limit);
@@ -6899,11 +7046,18 @@ impl<'a> Lower<'a> {
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
         let zero = self.s.m.f32(0);
-        // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
+        // RDNA exact finite check (`bounded()`): 0 * finite == 0 in IEEE Mul directly.
+        if rdna_float_bits() & 2 != 0
+            && self.s.m.bounded(a, 12).is_some()
+            && self.s.m.bounded(b, 12).is_some()
+        {
+            return m;
+        }
+        // Host float fast-path (NVIDIA `LARP_HOST_FLOAT` or AMD RDNA `LARP_RDNA_FLOAT`):
         // check only the non-constant factor when one factor is a finite non-zero constant;
         // for two dynamic operands fall through to the 2-compare baseline instead of emitting
         // FAbs + FAbs + FMin + OEQ (which bloats DXIL without helping).
-        if host_float_bits() & 2 != 0 {
+        if (host_float_bits() | rdna_float_bits()) & 2 != 0 {
             let nonzero_normal = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
             let asked = if nonzero_normal(a) {
                 Some(b)

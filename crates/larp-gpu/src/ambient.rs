@@ -1886,6 +1886,12 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         }
     }
     let l = &list.list;
+    crate::cardzones::own(list, match role {
+        Role::Radiance => "layer: ambient radiance",
+        Role::Air | Role::Alpha => "layer: ambient air",
+        Role::Resolve => "layer: ambient resolve",
+        Role::Miss => "layer: ambient miss",
+    });
     // SAFETY: an open list with the heap of the views set; the title's
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.

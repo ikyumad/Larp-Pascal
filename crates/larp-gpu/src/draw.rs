@@ -6088,10 +6088,25 @@ impl State {
     }
 
     fn mesh_emu_batch_safe(stage: &crate::pipeline::host::Stage) -> bool {
+        Self::mesh_emu_batch_safe_stage(stage, false)
+    }
+
+    fn mesh_emu_batch_safe_ps(stage: &crate::pipeline::host::Stage) -> bool {
+        Self::mesh_emu_batch_safe_stage(stage, true)
+    }
+
+    fn mesh_emu_batch_safe_stage(stage: &crate::pipeline::host::Stage, allow_ps_uavs: bool) -> bool {
         let t = stage.translated();
         let rt_on = crate::rt::on();
-        let ok = !t.stores
-            && !t.stores_images
+        // Pixel stages inside a single mesh_emu batch have no D3D12 barrier
+        // between them (host_list() flushes on every barrier/copy/clear/dispatch)
+        // and execute in exact title order during Phase 3. Allowing texture UAV
+        // writes (e.g. VT feedback) and table-only buffer UAV writes on PS stages
+        // recovers batching for ~700+ direct mesh draws/5s with zero visual loss.
+        let stores_ok = !t.stores || (allow_ps_uavs && !t.stores_by_address && stage.root_uavs.is_empty());
+        let stores_images_ok = !t.stores_images || allow_ps_uavs;
+        let ok = stores_ok
+            && stores_images_ok
             && !t.stores_by_address
             && stage.root_uavs.is_empty()
             && !stage.plan.structures
@@ -6103,8 +6118,8 @@ impl State {
                 static IMM_LOCK: std::sync::Mutex<(u64, [u64; 7])> = std::sync::Mutex::new((0, [0; 7]));
                 if let Ok(mut g) = IMM_LOCK.try_lock() {
                     g.0 += 1;
-                    if t.stores { g.1[0] += 1; }
-                    if t.stores_images { g.1[1] += 1; }
+                    if !stores_ok { g.1[0] += 1; }
+                    if !stores_images_ok { g.1[1] += 1; }
                     if t.stores_by_address { g.1[2] += 1; }
                     if !stage.root_uavs.is_empty() { g.1[3] += 1; }
                     if stage.plan.structures { g.1[4] += 1; }
@@ -6141,7 +6156,7 @@ impl State {
         if plan.memory && !plan.structures {
             crate::rt::walks_unbuilt(&stage.shader.hash);
         }
-        STORES.set(false);
+        STORES.set(t.stores);
         let mut made = std::mem::take(&mut self.scratch.made);
         made.clear();
         let list_view = if plan.lists {
@@ -6300,8 +6315,9 @@ impl State {
             let fast_cap = bufs.fast_group_cap(&emu.info);
             if fast_cap != 0 {
                 let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
-                    && p.stages.iter().all(Self::mesh_emu_batch_safe)
-                    && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe);
+                    && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
+                    && fast.gfx_stages.first().is_none_or(Self::mesh_emu_batch_safe)
+                    && fast.gfx_stages.get(1..).is_none_or(|s| s.iter().all(Self::mesh_emu_batch_safe_ps));
                 if batch_ok
                     && crate::mesh_emu::fast_batch_enabled()
                     && crate::mesh_emu::batch_enabled()
@@ -6314,7 +6330,7 @@ impl State {
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+            && p.stages.iter().all(Self::mesh_emu_batch_safe_ps);
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -6906,8 +6922,9 @@ impl State {
             if single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()) {
                 if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info)) {
                     let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
-                        && p.stages.iter().all(Self::mesh_emu_batch_safe)
-                        && fast.gfx_stages.iter().all(Self::mesh_emu_batch_safe);
+                        && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
+                        && fast.gfx_stages.first().is_none_or(Self::mesh_emu_batch_safe)
+                        && fast.gfx_stages.get(1..).is_none_or(|s| s.iter().all(Self::mesh_emu_batch_safe_ps));
                     if batch_ok && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
                         return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap, multi);
                     }
@@ -6922,7 +6939,7 @@ impl State {
         let can_batch = (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some() && !crate::mesh_emu::compact_enabled()))
             && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
-            && p.stages.iter().all(Self::mesh_emu_batch_safe);
+            && p.stages.iter().all(Self::mesh_emu_batch_safe_ps);
 
         if can_batch {
             self.ensure_mesh_emu_heaps(list);
@@ -9121,6 +9138,25 @@ impl State {
                 },
             }),
         );
+        let can_skip_indirect_miss = kind == DISPATCH
+            && p.stages.first().and_then(|s| s.shader.ambient) == Some(crate::ambient::Role::Miss)
+            && crate::ambient::replace_miss()
+            && p.stages.first().is_some_and(|s| {
+                s.translated().used.iter().filter(|u| u.kind == ResourceType::Uav).count() == 1
+            });
+        if can_skip_indirect_miss && self.ambient(list, p, crate::ambient::Role::Miss) {
+            static MISS_IND_SAID: std::sync::Once = std::sync::Once::new();
+            MISS_IND_SAID.call_once(|| {
+                tracing::info!("ambient: skipping redundant indirect CS_RayMiss (replaced directly by bound_light)")
+            });
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, true, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            self.host_roots[1] = 0;
+            self.host_pipeline = 0;
+            self.sent.begin(true);
+            return true;
+        }
         #[cfg(feature = "diagnostics")]
         let cells = if kind == DISPATCH { None } else { self.cells_before(list) };
         #[cfg(feature = "diagnostics")]

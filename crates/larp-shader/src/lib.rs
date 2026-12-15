@@ -154,6 +154,8 @@ pub const SWITCHES: &[&str] = &[
     "LARP_RT_MISS",
     "LARP_EMPTY_WALKS",
     "LARP_AMD_FAST_FP",
+    "LARP_RDNA_FLOAT",
+    "LARP_F16_HW_CVT",
     "LARP_F16_NATIVE",
     "LARP_KILLS_GO_ON",
     "LARP_LOOP_SHAPE",
