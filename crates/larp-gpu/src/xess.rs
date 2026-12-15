@@ -35,12 +35,307 @@
 //! (blocking) when the title makes its context, at its start or reset.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
 use crate::object::This;
+
+/// `LARP_XESS_SANITIZE` (default ON): runs a lightweight 1-pass compute shader
+/// before `xessD3D12Execute` that heals NaN/Inf/negative/FP16-overflow HDR texels
+/// so Intel XeSS DP4a's temporal feedback loop cannot blow them up into neon
+/// cyan/blue/purple/white bloom clouds. Set `LARP_XESS_SANITIZE=0` to disable.
+fn sanitize_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_XESS_SANITIZE").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "OFF" | "false" | "FALSE")
+        )
+    })
+}
+
+const SANITIZE_HLSL: &str = r#"
+cbuffer Size : register(b0) {
+    uint width;
+    uint height;
+};
+Texture2D<float4> src : register(t0);
+RWTexture2D<float4> dst : register(u0);
+
+bool is_clean(float3 v) {
+    return !any(isnan(v)) && !any(isinf(v)) && all(v >= 0.0) && all(v <= 65000.0);
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    int2 p = int2(id.xy);
+    float4 c = src.Load(int3(p, 0));
+    if (!is_clean(c.rgb)) {
+        int2 lim = int2(width - 1, height - 1);
+        float3 acc = float3(0.0, 0.0, 0.0);
+        float w = 0.0;
+        [unroll]
+        for (int dy = -1; dy <= 1; ++dy) {
+            [unroll]
+            for (int dx = -1; dx <= 1; ++dx) {
+                if (dx == 0 && dy == 0) continue;
+                int2 q = clamp(p + int2(dx, dy), int2(0, 0), lim);
+                float3 n = src.Load(int3(q, 0)).rgb;
+                if (is_clean(n)) {
+                    acc += min(n, 256.0);
+                    w += 1.0;
+                }
+            }
+        }
+        c.rgb = (w > 0.0) ? (acc / w) : float3(0.0, 0.0, 0.0);
+    } else {
+        float peak = max(c.r, max(c.g, c.b));
+        if (peak > 1024.0) {
+            c.rgb *= (1024.0 / peak);
+        }
+    }
+    if (isnan(c.a) || isinf(c.a)) c.a = 1.0;
+    dst[p] = c;
+}
+"#;
+
+const SANITIZE_VIEWS: u32 = 64;
+
+struct Sanitizer {
+    views: ID3D12DescriptorHeap,
+    cpu: usize,
+    gpu: u64,
+    step: u32,
+    next: AtomicU32,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    clean: Mutex<Option<ID3D12Resource>>,
+}
+
+// SAFETY: D3D12 interfaces are free-threaded; mutable `clean` is behind a Mutex.
+unsafe impl Send for Sanitizer {}
+unsafe impl Sync for Sanitizer {}
+
+fn sanitize_usable(device: &ID3D12Device, format: DXGI_FORMAT) -> bool {
+    let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: format, ..Default::default() };
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut support).cast(), size_of_val(&support) as u32)
+    };
+    asked.is_ok()
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 != 0
+        && support.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
+        && support.Support2.0 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE.0 != 0
+}
+
+fn sanitizer_transition(
+    resource: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                StateBefore: before,
+                StateAfter: after,
+            }),
+        },
+    }
+}
+
+impl Sanitizer {
+    fn new(device: &ID3D12Device) -> windows::core::Result<Sanitizer> {
+        use windows::core::s;
+        let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        let ranges = [
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 0,
+            },
+            D3D12_DESCRIPTOR_RANGE {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                NumDescriptors: 1,
+                BaseShaderRegister: 0,
+                RegisterSpace: 0,
+                OffsetInDescriptorsFromTableStart: 1,
+            },
+        ];
+        let params = [
+            crate::host::root_param_constants(0, 2),
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE {
+                        NumDescriptorRanges: ranges.len() as u32,
+                        pDescriptorRanges: ranges.as_ptr(),
+                    },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+        ];
+        let desc = D3D12_ROOT_SIGNATURE_DESC {
+            NumParameters: params.len() as u32,
+            pParameters: params.as_ptr(),
+            Flags: D3D12_ROOT_SIGNATURE_FLAG_NONE,
+            ..Default::default()
+        };
+        let code = crate::host::compile(SANITIZE_HLSL, s!("main"), s!("cs_5_1"))?;
+        unsafe {
+            let mut blob: Option<windows::Win32::Graphics::Direct3D::ID3DBlob> = None;
+            D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None)?;
+            let blob = blob.ok_or_else(windows::core::Error::empty)?;
+            let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, bytes)?;
+            let pso: ID3D12PipelineState = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            })?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: kind,
+                NumDescriptors: SANITIZE_VIEWS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            Ok(Sanitizer {
+                cpu: views.GetCPUDescriptorHandleForHeapStart().ptr,
+                gpu: views.GetGPUDescriptorHandleForHeapStart().ptr,
+                step: device.GetDescriptorHandleIncrementSize(kind),
+                views,
+                next: AtomicU32::new(0),
+                root,
+                pso,
+                clean: Mutex::new(None),
+            })
+        }
+    }
+
+    fn target(&self, device: &ID3D12Device, src_desc: &D3D12_RESOURCE_DESC) -> Option<ID3D12Resource> {
+        let mut slot = self.clean.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(existing) = slot.as_ref() {
+            let d = unsafe { existing.GetDesc() };
+            if (d.Width, d.Height, d.Format) == (src_desc.Width, src_desc.Height, src_desc.Format) {
+                return Some(existing.clone());
+            }
+        }
+        if src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || src_desc.DepthOrArraySize != 1
+            || src_desc.SampleDesc.Count != 1
+            || !sanitize_usable(device, src_desc.Format)
+        {
+            return None;
+        }
+        let made_desc = D3D12_RESOURCE_DESC {
+            MipLevels: 1,
+            Alignment: 0,
+            Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..*src_desc
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut made: Option<ID3D12Resource> = None;
+        let res = unsafe {
+            device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &made_desc,
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut made,
+            )
+        };
+        let tex = res.ok().and(made)?;
+        tracing::info!(
+            size = format_args!("{}x{}", src_desc.Width, src_desc.Height),
+            format = src_desc.Format.0,
+            "XeSS: HDR NaN/Inf color sanitizer active (LARP_XESS_SANITIZE=1)"
+        );
+        *slot = Some(tex.clone());
+        Some(tex)
+    }
+
+    /// Sanitizes `color` (in `NON_PIXEL_SHADER_RESOURCE`) into a persistent
+    /// UAV-backed texture and leaves the returned texture in
+    /// `NON_PIXEL_SHADER_RESOURCE` ready for `xessD3D12Execute`.
+    fn run(
+        &self,
+        device: &ID3D12Device,
+        list: &ID3D12GraphicsCommandList,
+        color: &ID3D12Resource,
+        render: [u32; 2],
+    ) -> Option<ID3D12Resource> {
+        let src_desc = unsafe { color.GetDesc() };
+        let dst = self.target(device, &src_desc)?;
+        let width = render[0].min(src_desc.Width as u32);
+        let height = render[1].min(src_desc.Height);
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let slot = (self.next.fetch_add(1, Relaxed) % (SANITIZE_VIEWS / 2)) * 2;
+        let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: self.cpu + ((slot + at) * self.step) as usize };
+        let gpu = D3D12_GPU_DESCRIPTOR_HANDLE { ptr: self.gpu + u64::from(slot * self.step) };
+        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: src_desc.Format,
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+            },
+        };
+        let uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: src_desc.Format,
+            ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 },
+            },
+        };
+        let dims = [width, height];
+        unsafe {
+            device.CreateShaderResourceView(color, Some(&srv), cpu(0));
+            device.CreateUnorderedAccessView(&dst, None, Some(&uav), cpu(1));
+            list.ResourceBarrier(&[sanitizer_transition(
+                &dst,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            )]);
+            list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+            list.SetComputeRootSignature(&self.root);
+            list.SetPipelineState(&self.pso);
+            list.SetComputeRoot32BitConstants(0, 2, dims.as_ptr().cast(), 0);
+            list.SetComputeRootDescriptorTable(1, gpu);
+            list.Dispatch(width.div_ceil(8), height.div_ceil(8), 1);
+            list.ResourceBarrier(&[sanitizer_transition(
+                &dst,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            )]);
+        }
+        Some(dst)
+    }
+}
+
+fn sanitizer(device: &ID3D12Device) -> Option<&'static Sanitizer> {
+    static PASS: OnceLock<Option<Sanitizer>> = OnceLock::new();
+    PASS.get_or_init(|| match Sanitizer::new(device) {
+        Ok(s) => Some(s),
+        Err(e) => {
+            tracing::warn!("XeSS: HDR color sanitizer unavailable ({e}); passing raw color to XeSS");
+            None
+        }
+    })
+    .as_ref()
+}
 
 /// `xess_context_handle_t`.
 type Handle = *mut c_void;
@@ -609,8 +904,18 @@ pub(crate) fn dispatch(
     } else {
         std::ptr::null_mut()
     };
+    let sanitized_color = if sanitize_enabled()
+        && let Some(host) = crate::host::host()
+        && let Some(pass) = sanitizer(&host.device)
+    {
+        crate::cardzones::own(list, "layer: XeSS HDR sanitize");
+        pass.run(&host.device, &list.list, &color, d.render)
+    } else {
+        None
+    };
+    let color_raw = sanitized_color.as_ref().map_or_else(|| color.as_raw(), |c| c.as_raw());
     let params = ExecuteParams {
-        color: color.as_raw(),
+        color: color_raw,
         velocity: vectors.as_raw(),
         depth: depth.as_raw(),
         exposure_scale: exposure_texture,
@@ -633,6 +938,16 @@ pub(crate) fn dispatch(
     // SAFETY: an initialised context, an open host list and live host
     // resources in the states the runtime asks.
     let result = unsafe { (api.execute)(runtime.handle, list.list.as_raw(), &params) };
+    if let Some(clean) = sanitized_color {
+        unsafe {
+            list.list.ResourceBarrier(&[sanitizer_transition(
+                &clean,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+        }
+        list.hold(Box::new(clean));
+    }
     drop(s);
     // The runtime set its own heaps, root signature and pipeline.
     state.after_foreign(list);
@@ -682,5 +997,55 @@ mod tests {
         assert_eq!(init_flags(0x29, false), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(0x29, true), INVERTED_DEPTH | ENABLE_AUTOEXPOSURE);
         assert_eq!(init_flags(FFX_DEPTH_INVERTED, true), LDR_INPUT_COLOR | INVERTED_DEPTH | EXPOSURE_SCALE_TEXTURE);
+    }
+
+    #[test]
+    fn xess_hdr_sanitizer_compiles_and_records_on_host_gpu() {
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC};
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let pass = Sanitizer::new(&host.device).expect("Sanitizer::new failed");
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let mut src: Option<ID3D12Resource> = None;
+        unsafe {
+            host.device.CreateCommittedResource(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                None,
+                &mut src,
+            )
+        }
+        .expect("CreateCommittedResource failed");
+        let src = src.unwrap();
+        let alloc: ID3D12CommandAllocator = unsafe {
+            host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }
+        .expect("CreateCommandAllocator failed");
+        let list: ID3D12GraphicsCommandList = unsafe {
+            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None)
+        }
+        .expect("CreateCommandList failed");
+        let clean = pass.run(&host.device, &list, &src, [64, 64]).expect("Sanitizer::run returned None");
+        unsafe {
+            list.ResourceBarrier(&[sanitizer_transition(
+                &clean,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            list.Close().expect("Command list with XeSS sanitizer failed to close");
+        }
     }
 }
