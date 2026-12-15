@@ -1241,6 +1241,39 @@ impl HostHeap {
         true
     }
 
+    /// Clears title view slots whose expired object-view key belongs to a
+    /// superseded alias-pool placement. Caller has drained all host queues.
+    pub(super) fn unmake_reset_views(
+        &self,
+        start: u64,
+        step: u64,
+        keys: &std::collections::HashSet<u64>,
+    ) -> u32 {
+        let mut cleared = 0;
+        for (i, slot) in self.made.iter().enumerate() {
+            let key = slot.load(std::sync::atomic::Ordering::Acquire);
+            if key == 0 || !keys.contains(&key) {
+                continue;
+            }
+            let index = i as u32;
+            let _stripe = self.made_locks[self.stripes.at(index)]
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.load(std::sync::atomic::Ordering::Acquire) == key
+                && view_at(key as u32, (key >> 32) as u32).is_none()
+                && crate::texevents::linger_over(start + step * u64::from(index))
+                && self.keeps(index)
+            {
+                self.unmake(index);
+                self.set_shift(index, 0);
+                self.note_buffer(index, None);
+                cleared += 1;
+            }
+        }
+        cleared
+    }
+
     /// Whether title slot `index` holds a host resource for what it shows.
     pub(crate) fn keeps(&self, index: u32) -> bool {
         self.kept.get(index as usize).is_some_and(|k| k.lock().unwrap_or_else(|e| e.into_inner()).is_some())

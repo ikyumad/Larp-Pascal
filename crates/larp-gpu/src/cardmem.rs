@@ -457,7 +457,15 @@ pub(crate) fn compaction_threshold(f: Figures) -> u64 {
 
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
+    // On 8 GB AMD cards (`pack_copies`), allow hot mirrored/window buffers up
+    // to 86% of budget (~6.05 GB on 7.04 GB) so they stay in 224 GB/s VRAM
+    // instead of spilling to PCIe 3.0 x8 PC RAM while leaving ~1 GB headroom.
+    let limit = if pack_copies() {
+        f.budget / 100 * 86
+    } else {
+        f.budget / 10 * 8
+    };
+    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= limit;
     if may {
         PLACED_SINCE.fetch_add(bytes, Relaxed);
     }

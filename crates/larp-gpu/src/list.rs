@@ -258,6 +258,7 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
     let list = host_list_raw(this)?;
     list.flush_mesh_emu();
+    list.mesh_emu_mark_title_args_dirty();
     Some(list)
 }
 

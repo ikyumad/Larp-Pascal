@@ -172,21 +172,25 @@ pub(crate) struct Buffers {
     pub(crate) prep_fast_pso: ID3D12PipelineState,
     pub(crate) prep_fast_batch_root: ID3D12RootSignature,
     pub(crate) prep_fast_batch_pso: ID3D12PipelineState,
-    /// Single contiguous 4 KiB (`RING * 64`) indirect-argument buffer for batched
-    /// `single_fast` draws: collapses up to 32 per-slot `slot.indirect` barriers
-    /// and 32 `PREP_FAST` `Dispatch(1,1,1)` launches into 1 barrier + 1 Wave32 dispatch.
-    pub(crate) indirect_batch: ID3D12Resource,
-    pub(crate) indirect_batch_va: u64,
+    /// Double-buffered 4 KiB (`RING * 64`) indirect-argument buffers for batched
+    /// `single_fast` draws: ping-ponging across consecutive flushes lets Batch K's
+    /// `PREP_FAST_BATCH` overlap Batch K-1's Phase 3 `ExecuteIndirect`.
+    pub(crate) indirect_batch: [ID3D12Resource; 2],
+    pub(crate) indirect_batch_va: [u64; 2],
     pub(crate) prep_compact_root: ID3D12RootSignature,
     pub(crate) prep_compact_pso: ID3D12PipelineState,
     pub(crate) compact_root: ID3D12RootSignature,
     pub(crate) compact_pso: ID3D12PipelineState,
     /// Permanent zeroed upload-heap (`GENERIC_READ`) buffer bound as the unused
-    /// `slot_map` SRV during direct dispatches and `single_fast` indirect draws
-    /// so `slot.slot_map` is never implicitly promoted on those paths.
+    /// `slot_map` SRV (and unused `output` SRV for `indices_only` fast draws).
     #[allow(dead_code)]
     dummy_srv: ID3D12Resource,
     pub(crate) dummy_srv_va: u64,
+    /// Permanent 256-byte UAV buffer bound as the unused `output` UAV for
+    /// `indices_only` fast draws so `slot.output` is never touched or barriered.
+    #[allow(dead_code)]
+    dummy_uav: ID3D12Resource,
+    pub(crate) dummy_uav_va: u64,
     pub(crate) dispatch_sig: ID3D12CommandSignature,
     pub(crate) draw_sig: ID3D12CommandSignature,
     pub(crate) draw_indexed_sig: ID3D12CommandSignature,
@@ -437,6 +441,14 @@ pub(crate) struct FastDraw {
     pub(crate) gfx_base_param: u32,
     pub(crate) gfx_map_param: u32,
     pub(crate) indexed: bool,
+    pub(crate) indices_only: bool,
+}
+
+impl PendingMeshDraw {
+    #[inline]
+    fn indices_only(&self) -> bool {
+        self.fast.is_some_and(|f| f.indices_only)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -617,6 +629,7 @@ pub(crate) fn flush_batch(
     let mut n_pre_cs = 0usize;
     crate::cardzones::own(list, "mesh emulation prepare");
 
+    let mut batch_ind_bank = 0usize;
     if use_compact {
         let mut to_prep_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
             [None; RING * 2];
@@ -632,7 +645,7 @@ pub(crate) fn flush_batch(
                 ));
                 n_prep_uav += 1;
             }
-            let comp_before = list.mesh_emu_take_compact(item.slot_index);
+            let comp_before = list.mesh_emu_take_compact(item.slot_index, false);
             if comp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_prep_uav < RING * 2 {
                 to_prep_uav[n_prep_uav] = Some((
                     &slot.compact,
@@ -642,7 +655,12 @@ pub(crate) fn flush_batch(
                 n_prep_uav += 1;
             }
         }
-        sync_point(list, &to_prep_uav[..n_prep_uav], if has_indirect { Wait::TitleArgs } else { Wait::None }, false);
+        let wait_title = if has_indirect && list.mesh_emu_take_title_args_dirty() {
+            Wait::TitleArgs
+        } else {
+            Wait::None
+        };
+        sync_point(list, &to_prep_uav[..n_prep_uav], wait_title, false);
 
         // Phase 1: Initialize `compact` header (and `indirect` for indirect draws) in ONE PSO bind.
         unsafe {
@@ -730,27 +748,45 @@ pub(crate) fn flush_batch(
             }
         }
         if has_batch_single {
-            let batch_before = list.mesh_emu_take_batch_ind();
+            batch_ind_bank = list.mesh_emu_next_batch_ind_bank();
+            let batch_before = list.mesh_emu_take_batch_ind(batch_ind_bank);
             if batch_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
                 to_ind_uav[n_ind_uav] = Some((
-                    &bufs.indirect_batch,
+                    &bufs.indirect_batch[batch_ind_bank],
                     batch_before,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 ));
                 n_ind_uav += 1;
             }
         }
-        // Flush any prior compute UAV writes into the title's indirect args buffer
-        // before PREP reads `item.args_base` via root SRV (critical on AMD RDNA 1).
-        sync_point(list, &to_ind_uav[..n_ind_uav], Wait::TitleArgs, !use_compact);
+        // Flush any prior title compute/copy UAV writes into indirect args before
+        // PREP reads `item.args_base` via root SRV, skipping the global UAV flush
+        // on back-to-back ring-full mesh flushes where no title compute/copy ran.
+        let wait_title = if list.mesh_emu_take_title_args_dirty() {
+            Wait::TitleArgs
+        } else {
+            Wait::None
+        };
+        sync_point(list, &to_ind_uav[..n_ind_uav], wait_title, !use_compact);
 
         unsafe {
             if has_batch_single {
                 l.SetComputeRootSignature(&bufs.prep_fast_batch_root);
                 l.SetPipelineState(&bufs.prep_fast_batch_pso);
-                l.SetComputeRootUnorderedAccessView(2, bufs.indirect_batch_va);
+                l.SetComputeRootUnorderedAccessView(2, bufs.indirect_batch_va[batch_ind_bank]);
                 const MAX_BATCH: usize = 26;
                 let mut consts = [0u32; 4 + MAX_BATCH * 2];
+                // Group batched single-indirect items by `args_base` so interleaved
+                // indirect argument buffers still coalesce into minimal Wave32 dispatches.
+                let mut prep_order = [0usize; RING];
+                let mut n_prep_items = 0usize;
+                for (i, item) in items.iter().enumerate() {
+                    if can_batch_single(item) && n_prep_items < RING {
+                        prep_order[n_prep_items] = i;
+                        n_prep_items += 1;
+                    }
+                }
+                prep_order[..n_prep_items].sort_by_key(|&i| items[i].args_base);
                 let mut cur_base = 0u64;
                 let mut count = 0usize;
                 let flush_prep = |l: &ID3D12GraphicsCommandList, base: u64, n: usize, c: &mut [u32; 4 + MAX_BATCH * 2]| {
@@ -762,10 +798,8 @@ pub(crate) fn flush_batch(
                     l.SetComputeRootShaderResourceView(1, base);
                     l.Dispatch(1, 1, 1);
                 };
-                for item in items {
-                    if !can_batch_single(item) {
-                        continue;
-                    }
+                for &idx in &prep_order[..n_prep_items] {
+                    let item = &items[idx];
                     if count > 0 && (item.args_base != cur_base || count == MAX_BATCH) {
                         flush_prep(l, cur_base, count, &mut consts);
                         count = 0;
@@ -844,7 +878,7 @@ pub(crate) fn flush_batch(
 
         if has_batch_single && n_pre_cs < pre_cs_buf.len() {
             pre_cs_buf[n_pre_cs] = Some((
-                &bufs.indirect_batch,
+                &bufs.indirect_batch[batch_ind_bank],
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
             ));
@@ -875,19 +909,22 @@ pub(crate) fn flush_batch(
     }
 
     // Queue all batch slots' `output` (-> UAV) and emit ONE combined barrier before Phase 2.
+    // `indices_only` fast draws never touch `slot.output` in CS or VS, so skip its barrier!
     for item in items {
         let slot = bufs.slot(item.slot_index);
-        let out_before = list.mesh_emu_take_output(item.slot_index);
-        if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
-            pre_cs_buf[n_pre_cs] = Some((
-                &slot.output,
-                out_before,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            ));
-            n_pre_cs += 1;
+        if !item.indices_only() {
+            let out_before = list.mesh_emu_take_output(item.slot_index);
+            if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
+                pre_cs_buf[n_pre_cs] = Some((
+                    &slot.output,
+                    out_before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                n_pre_cs += 1;
+            }
         }
         if item.fast.is_some() {
-            let ib_before = list.mesh_emu_take_compact(item.slot_index);
+            let ib_before = list.mesh_emu_take_compact(item.slot_index, true);
             if ib_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
                 pre_cs_buf[n_pre_cs] = Some((&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 n_pre_cs += 1;
@@ -896,13 +933,28 @@ pub(crate) fn flush_batch(
     }
     sync_point(list, &pre_cs_buf[..n_pre_cs], Wait::None, !use_compact);
 
-    // Phase 2: All emulated mesh compute dispatches back-to-back.
+    // Phase 2: All emulated mesh compute dispatches back-to-back, grouped by
+    // `(cs_root, cs_pso)` to slash Compute PSO switches and root rebinds (all
+    // dispatches in the batch are read-only on title memory and write disjoint
+    // scratch slots; Phase 3 raster remains in exact title draw order).
     crate::cardzones::own(list, "mesh emulation compute");
+    let mut cs_order = [0usize; RING];
+    let n_cs_items = items.len().min(RING);
+    for i in 0..n_cs_items {
+        cs_order[i] = i;
+    }
+    cs_order[..n_cs_items].sort_by_key(|&i| {
+        (
+            windows::core::Interface::as_raw(&items[i].cs_root) as usize,
+            windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
+        )
+    });
     let mut cur_cs_root = 0usize;
     let mut cur_cs_pso = 0usize;
     let mut prev_cs: Option<&PendingMeshDraw> = None;
     unsafe {
-        for item in items {
+        for &idx in &cs_order[..n_cs_items] {
+            let item = &items[idx];
             let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
@@ -935,7 +987,8 @@ pub(crate) fn flush_batch(
                 }
             }
             prev_cs = Some(item);
-            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, slot.output_va);
+            let out_uav_va = if item.indices_only() { bufs.dummy_uav_va } else { slot.output_va };
+            l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
             if let Some(fast) = item.fast {
                 l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
             }
@@ -955,7 +1008,7 @@ pub(crate) fn flush_batch(
                     format!(
                         "mesh_emu cs direct slot={} out={:#x} g={} {}",
                         item.slot_index,
-                        slot.output_va,
+                        out_uav_va,
                         item.direct_groups,
                         item.dred_label.as_deref().unwrap_or("")
                     )
@@ -966,7 +1019,7 @@ pub(crate) fn flush_batch(
                     format!(
                         "mesh_emu cs indirect slot={} out={:#x} ind={:#x} {}",
                         item.slot_index,
-                        slot.output_va,
+                        out_uav_va,
                         slot.indirect_va,
                         item.dred_label.as_deref().unwrap_or("")
                     )
@@ -977,7 +1030,7 @@ pub(crate) fn flush_batch(
                     && item.max_primitives <= 0x3FF
                     && item.slot_index < RING;
                 let (ind_res, ind_off) = if use_batch_ind {
-                    (&bufs.indirect_batch, (item.slot_index as u64) * 64 + INDIRECT_DISPATCH_OFFSET)
+                    (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DISPATCH_OFFSET)
                 } else {
                     (&slot.indirect, INDIRECT_DISPATCH_OFFSET)
                 };
@@ -993,13 +1046,14 @@ pub(crate) fn flush_batch(
         }
     }
 
-    // Transition all batch slots' `output` from UAV -> NON_PIXEL_SHADER_RESOURCE in ONE call.
+    // Transition touched `output` slots from UAV -> NON_PIXEL_SHADER_RESOURCE and
+    // fast `compact` slots from UAV -> INDEX_BUFFER (no INDIRECT_ARGUMENT stall!) in ONE call.
     let mut to_srv_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
         [None; RING * 2];
     let mut n_srv = 0usize;
     for item in items {
         let slot = bufs.slot(item.slot_index);
-        if n_srv < RING * 2 {
+        if !item.indices_only() && n_srv < RING * 2 {
             to_srv_buf[n_srv] = Some((
                 &slot.output,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1008,7 +1062,11 @@ pub(crate) fn flush_batch(
             n_srv += 1;
         }
         if item.fast.is_some() && n_srv < RING * 2 {
-            to_srv_buf[n_srv] = Some((&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, COMPACT_READ_STATE));
+            to_srv_buf[n_srv] = Some((
+                &slot.compact,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            ));
             n_srv += 1;
         }
     }
@@ -1126,7 +1184,8 @@ pub(crate) fn flush_batch(
                 }
             }
             prev_gfx = Some(item);
-            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, slot.output_va);
+            let out_srv_va = if item.indices_only() { bufs.dummy_srv_va } else { slot.output_va };
+            l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, out_srv_va);
             if let Some(fast) = item.fast {
                 let (gfx_base, gfx_map) = if item.multi.is_some() {
                     (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
@@ -1160,7 +1219,7 @@ pub(crate) fn flush_batch(
                     && item.max_primitives <= 0x3FF
                     && item.slot_index < RING;
                 let (ind_res, ind_draw_off) = if use_batch_ind {
-                    (&bufs.indirect_batch, (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                    (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
                 } else {
                     (&slot.indirect, INDIRECT_DRAW_OFFSET)
                 };
@@ -1225,7 +1284,7 @@ pub(crate) fn flush_batch(
                     && item.max_primitives <= 0x3FF
                     && item.slot_index < RING;
                 let (ind_res, ind_draw_off) = if use_batch_ind {
-                    (&bufs.indirect_batch, (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                    (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
                 } else {
                     (&slot.indirect, INDIRECT_DRAW_OFFSET)
                 };
@@ -1333,8 +1392,8 @@ pub(crate) fn sync_release_to_compute(
     if items.is_empty() {
         return true;
     }
-    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 1] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 1];
+    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 2] =
+        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 2];
     let mut n = 0usize;
     for &(res, before) in items.iter().flatten() {
         let Some((sync_before, access_before)) = enhanced_state_mode(before, true, true) else {
@@ -1411,8 +1470,8 @@ fn enhanced_state_mode(
 /// [`sync_point`] as one enhanced `Barrier` (zero heap allocation); false if a state has no
 /// enhanced form here, for the legacy path to record instead.
 fn precise_barriers(list: &crate::host::HostList, items: &[SlotTransition], wait: Wait, vs_only: bool) -> bool {
-    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 1] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 1];
+    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 2] =
+        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 2];
     let mut n_buf = 0usize;
     for &(res, before, after) in items.iter().flatten() {
         if before == after {
@@ -1963,12 +2022,20 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
     let (prep_fast_batch_root, prep_fast_batch_pso) = create_prep_fast_batch_pipeline(&h.device)?;
-    let indirect_batch = h.uav_buffer_now((RING as u64) * 64)?;
-    // SAFETY: live D3D12 buffer.
-    let indirect_batch_va = unsafe { indirect_batch.GetGPUVirtualAddress() };
+    let indirect_batch_0 = h.uav_buffer_now((RING as u64) * 64)?;
+    let indirect_batch_1 = h.uav_buffer_now((RING as u64) * 64)?;
+    // SAFETY: live D3D12 buffers.
+    let indirect_batch_va = [
+        unsafe { indirect_batch_0.GetGPUVirtualAddress() },
+        unsafe { indirect_batch_1.GetGPUVirtualAddress() },
+    ];
+    let indirect_batch = [indirect_batch_0, indirect_batch_1];
     let (prep_compact_root, prep_compact_pso) = create_prep_compact_pipeline(&h.device)?;
     let (compact_root, compact_pso) = create_compact_pipeline(&h.device)?;
     let (dummy_srv, dummy_srv_va) = create_dummy_srv(&h.device)?;
+    let dummy_uav = h.uav_buffer_now(256)?;
+    // SAFETY: live D3D12 buffer.
+    let dummy_uav_va = unsafe { dummy_uav.GetGPUVirtualAddress() };
     let dispatch_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
     let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
@@ -2013,6 +2080,8 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         compact_pso,
         dummy_srv,
         dummy_srv_va,
+        dummy_uav,
+        dummy_uav_va,
         dispatch_sig,
         draw_sig,
         draw_indexed_sig,

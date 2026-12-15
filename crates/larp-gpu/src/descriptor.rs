@@ -66,7 +66,7 @@ pub(crate) struct Heap {
     /// Shader-visible view and sampler heaps get a host heap with the same
     /// descriptor order when a draw first uses them (decision 0007, step
     /// 3); slots written before wait in `pending`.
-    host: std::sync::OnceLock<Option<host::HostHeap>>,
+    host: std::sync::OnceLock<Option<std::sync::Arc<host::HostHeap>>>,
     pending: std::sync::Mutex<Vec<u32>>,
 }
 
@@ -86,7 +86,7 @@ impl Heap {
     /// costs over 100 MB of commit, which its boot needs for its page pool.
     pub(crate) fn host(&self) -> Option<&host::HostHeap> {
         if let Some(h) = self.host.get() {
-            return h.as_ref();
+            return h.as_deref();
         }
         if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
         {
@@ -98,13 +98,18 @@ impl Heap {
         self.host
             .get_or_init(|| {
                 let step = u64::from(increment(self.desc.kind)?);
-                let h = host::HostHeap::new(self.samplers(), self.desc.count)?;
+                let h = std::sync::Arc::new(host::HostHeap::new(self.samplers(), self.desc.count)?);
                 for i in pending.drain(..) {
                     h.mirror(i, self.start + u64::from(i) * step, false);
                 }
+                if !self.samplers() {
+                    let mut heaps = VIEW_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+                    heaps.retain(|(_, w)| w.strong_count() > 0);
+                    heaps.push((self.start, std::sync::Arc::downgrade(&h)));
+                }
                 Some(h)
             })
-            .as_ref()
+            .as_deref()
     }
 
     /// The handle of descriptor `index` of this heap.
@@ -147,6 +152,23 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
+
+/// Live shader-visible view heaps by title start address, weakly held so
+/// `poolheap::reset_views` can clear expired alias-pool descriptor slots
+/// without reading through a title pointer.
+static VIEW_HEAPS: std::sync::Mutex<Vec<(u64, std::sync::Weak<host::HostHeap>)>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn unmake_reset_views(keys: &std::collections::HashSet<u64>) -> u32 {
+    let heaps: Vec<_> = VIEW_HEAPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|(start, heap)| Some((*start, heap.upgrade()?)))
+        .collect();
+    let step = u64::from(increment(VIEWS_KIND).expect("view descriptor size"));
+    heaps.into_iter().map(|(start, heap)| heap.unmake_reset_views(start, step, keys)).sum()
+}
 
 /// [`SHADER_HEAPS`] as of its last change, for [`shader_slot`]: every
 /// recording thread asks at every descriptor the title writes, and a lock's
@@ -1451,6 +1473,27 @@ pub(crate) fn entry_at(handle: u64) -> Option<u32> {
     }
     let [tag, i, generation] = read_record::<3>(handle);
     (tag == VIEW_TAG && generation >> KIND_SHIFT == 0).then_some(i)
+}
+
+/// The exact object view keys (`generation << 32 | index`) about to expire in
+/// `forget` for `resource` (primary resource only).
+pub(crate) fn pool_view_keys(resource: usize) -> Vec<u64> {
+    VIEWS.lock().unwrap_or_else(|e| e.into_inner()).pool_view_keys(resource)
+}
+
+impl Views {
+    fn pool_view_keys(&self, resource: usize) -> Vec<u64> {
+        self.by_resource
+            .get(&resource)
+            .into_iter()
+            .flatten()
+            .filter_map(|&i| {
+                let (view, generation) = &self.list[i as usize];
+                (view.resources()[0] == resource && self.index.get(view) == Some(&i))
+                    .then_some(u64::from(*generation) << 32 | u64::from(i))
+            })
+            .collect()
+    }
 }
 
 /// The title released `resource`: the views naming it go stale.

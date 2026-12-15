@@ -2192,6 +2192,15 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        // On compact-copy cards (AMD < 10 GiB on Windows), pack small copies
+        // (<= 192 KiB) into 256 KiB copyheaps first so a single surviving 64 KiB
+        // copy does not pin a multi-MiB ownedslab heap.
+        let pooled = pooled.or_else(|| {
+            if crate::cardmem::pack_copies() && size <= crate::copyheaps::MOST {
+                return crate::copyheaps::buffer(size, |heap, offset| host()?.owned_title_buffer(size, Some((heap, offset))));
+            }
+            None
+        });
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size)?;
             let buffer = host()?
@@ -2368,13 +2377,23 @@ impl Shadow {
     fn uploaded_copy(object: Arc<crate::bufobj::Object>) -> Option<Shadow> {
         let (start, len) = (object.start as u64, object.len as u64);
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, slab) = match crate::ownedslab::shadow_buffer(size, false) {
-            Some((buffer, placed)) => (buffer, Some(placed)),
-            None => (
-                crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
-            .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
-                None,
-            ),
+        let (buffer, slab) = if crate::cardmem::pack_copies() && size <= crate::copyheaps::MOST {
+            if let Some(buffer) = crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size)) {
+                (buffer, None)
+            } else if let Some((buffer, placed)) = crate::ownedslab::shadow_buffer(size, false) {
+                (buffer, Some(placed))
+            } else {
+                (host()?.uav_buffer(crate::hostmem::Pool::Copies, size)?, None)
+            }
+        } else {
+            match crate::ownedslab::shadow_buffer(size, false) {
+                Some((buffer, placed)) => (buffer, Some(placed)),
+                None => (
+                    crate::copyheaps::buffer(size, |heap, offset| host()?.uav_buffer_from(heap, offset, size))
+                        .or_else(|| host()?.uav_buffer(crate::hostmem::Pool::Copies, size))?,
+                    None,
+                ),
+            }
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.

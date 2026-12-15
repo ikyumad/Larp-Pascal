@@ -6528,7 +6528,7 @@ impl State {
                 return false;
             }
             let out_before = list.mesh_emu_take_output(slot.index);
-            let ib_before = list.mesh_emu_take_compact(slot.index);
+            let ib_before = list.mesh_emu_take_compact(slot.index, true);
             crate::mesh_emu::sync_transitions(
                 list,
                 &[
@@ -6553,7 +6553,7 @@ impl State {
                 list,
                 &[
                     (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+                    (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
                 ],
                 false,
             );
@@ -6645,6 +6645,7 @@ impl State {
             gfx_base_param: fast.gfx_base_param,
             gfx_map_param: fast.gfx_map_param,
             indexed: fast.indexed,
+            indices_only: fast.indices_only,
         };
         let item = |slot_index: usize, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
             crate::mesh_emu::PendingMeshDraw {
@@ -6722,7 +6723,7 @@ impl State {
         let l = &list.list;
         let ind_before = list.mesh_emu_take_indirect(slot.index);
         let out_before = list.mesh_emu_take_output(slot.index);
-        let ib_before = list.mesh_emu_take_compact(slot.index);
+        let ib_before = list.mesh_emu_take_compact(slot.index, true);
         let (base, map) = if single {
             crate::mesh_emu::sync_transitions(
                 list,
@@ -6793,7 +6794,7 @@ impl State {
                 list,
                 &[
                     (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                    (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+                    (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
                 ],
                 false,
             );
@@ -6816,7 +6817,7 @@ impl State {
             list,
             &[
                 (&slot.output, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE),
-                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, crate::mesh_emu::COMPACT_READ_STATE),
+                (&slot.compact, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_INDEX_BUFFER),
             ],
             false,
         );
@@ -6897,8 +6898,21 @@ impl State {
         }
         self.sync_mesh_emu_flush(list);
         let args_gpu = args.gpu(arguments);
-        let args_base = args_gpu & !15;
-        let args_off = (args_gpu - args_base) as u32;
+        // Use the Shadow buffer's base GPU VA (`args.gpu`, 64 KiB aligned) + full
+        // 32-bit byte offset so consecutive indirect draws from the same arguments
+        // buffer share `args_base` and coalesce into a single `PREP_FAST_BATCH`
+        // Wave32 dispatch instead of degenerating to 1 draw per dispatch.
+        let (args_base, args_off) = if let Some(rel) = args.offset_in(arguments)
+            && let Ok(off) = u32::try_from(rel)
+            && u64::from(off)
+                .saturating_add(u64::from(stride).saturating_mul(u64::from(max.min(4096))))
+                <= u64::from(u32::MAX) - 16
+        {
+            (args.gpu(args.span().0), off)
+        } else {
+            let base = args_gpu & !15;
+            (base, (args_gpu - base) as u32)
+        };
         let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
         if safe_max == 0 {
             return true;

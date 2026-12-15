@@ -563,6 +563,7 @@ pub(crate) struct FastMeshPipeline {
     pub(crate) gfx_base_param: u32,
     pub(crate) gfx_map_param: u32,
     pub(crate) indexed: bool,
+    pub(crate) indices_only: bool,
     pub(crate) used: std::sync::atomic::AtomicBool,
 }
 
@@ -1281,7 +1282,7 @@ impl HostPipeline {
                 tracing::info!(shader = %ms_shader.hash, indexed, indices_only, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
-                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed,
+                    gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed, indices_only,
                     used: std::sync::atomic::AtomicBool::new(false),
                 })
             })();
