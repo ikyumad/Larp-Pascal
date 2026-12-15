@@ -1118,14 +1118,21 @@ fn dedup_globals(kept: &mut Vec<Global>) {
 /// Sanitizes an enhanced-barrier `D3D12_BARRIER_SYNC` mask for a
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` command list (`LARP_ASYNC_COMPUTE=1`).
 fn compute_sync(sync: u32) -> u32 {
-    const VALID: u32 = 0x1 | 0x80 | 0x200 | 0x800 | 0x80_0000 | 0x100_0000 | 0x200_0000 | 0x400_0000 | 0x8000_0000;
-    if sync == SYNC_NONE || sync == SYNC_ALL {
+    // Valid D3D12_BARRIER_SYNC bits on D3D12_COMMAND_LIST_TYPE_COMPUTE:
+    // ALL (0x1), COMPUTE_SHADING (0x80), RAYTRACING (0x100), COPY (0x200),
+    // EXECUTE_INDIRECT/PREDICATION (0x800), EMIT_RTAS_POSTBUILD_INFO (0x4000),
+    // CLEAR_UNORDERED_ACCESS_VIEW (0x8000), BUILD_RTAS (0x80_0000), COPY_RTAS (0x100_0000).
+    const VALID: u32 = 0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x4000 | 0x8000 | 0x80_0000 | 0x100_0000;
+    if sync == SYNC_NONE || sync == SYNC_ALL || sync == SYNC_SPLIT {
         return sync;
     }
-    let kept = sync & VALID;
-    if kept & SYNC_ALL != 0 {
+    if sync & SYNC_ALL != 0 {
         return SYNC_ALL;
     }
+    if sync & SYNC_SPLIT != 0 {
+        return SYNC_SPLIT;
+    }
+    let kept = sync & VALID;
     if sync & !VALID != 0 {
         kept | SYNC_COMPUTE_SHADING
     } else {
@@ -1133,12 +1140,55 @@ fn compute_sync(sync: u32) -> u32 {
     }
 }
 
+/// Ensures `sync` includes every `D3D12_BARRIER_SYNC` stage required by the
+/// bits present in `access` on a `COMPUTE` command list.
+fn compute_sync_for_access(mut sync: u32, access: u32) -> u32 {
+    if sync == SYNC_ALL || sync == SYNC_NONE || sync == SYNC_SPLIT || access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
+        return sync;
+    }
+    const ACCESS_CBV: u32 = 0x2;
+    const ACCESS_RTAS_READ: u32 = 0x4000;
+    const ACCESS_RTAS_WRITE: u32 = 0x8000;
+    const SYNC_RAYTRACING: u32 = 0x100;
+    const SYNC_CLEAR_UAV: u32 = 0x8000;
+    const SYNC_BUILD_RTAS: u32 = 0x80_0000;
+    const SYNC_COPY_RTAS: u32 = 0x100_0000;
+
+    if access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 {
+        sync |= SYNC_COPY;
+    }
+    if access & ACCESS_INDIRECT_ARGUMENT != 0 {
+        sync |= SYNC_EXECUTE_INDIRECT;
+    }
+    if access & (ACCESS_CBV | ACCESS_SHADER_RESOURCE) != 0 && sync & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING) == 0 {
+        sync |= SYNC_COMPUTE_SHADING;
+    }
+    if access & ACCESS_UNORDERED_ACCESS != 0
+        && sync & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV) == 0
+    {
+        sync |= SYNC_COMPUTE_SHADING;
+    }
+    if access & ACCESS_RTAS_READ != 0
+        && sync & (SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS) == 0
+    {
+        sync |= SYNC_COMPUTE_SHADING;
+    }
+    if access & ACCESS_RTAS_WRITE != 0 && sync & (SYNC_BUILD_RTAS | SYNC_COPY_RTAS) == 0 {
+        sync |= SYNC_BUILD_RTAS;
+    }
+    sync
+}
+
 fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
     let sync = compute_sync(sync);
-    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+    if sync == SYNC_NONE || sync == SYNC_SPLIT || access == ACCESS_NO_ACCESS {
         return (sync, ACCESS_NO_ACCESS);
     }
-    const VALID: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x10_0000 | 0x20_0000;
+    // Valid D3D12_BARRIER_ACCESS bits on D3D12_COMMAND_LIST_TYPE_COMPUTE:
+    // CONSTANT_BUFFER (0x2), UNORDERED_ACCESS (0x10), SHADER_RESOURCE (0x80),
+    // INDIRECT_ARGUMENT/PREDICATION (0x200), COPY_DEST (0x400), COPY_SOURCE (0x800),
+    // RTAS_READ (0x4000), RTAS_WRITE (0x8000).
+    const VALID: u32 = 0x2 | 0x10 | 0x80 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x8000;
     if access == ACCESS_COMMON {
         return (sync, ACCESS_COMMON);
     }
@@ -1146,41 +1196,46 @@ fn compute_global_side(sync: u32, access: u32) -> (u32, u32) {
     if kept == 0 {
         (SYNC_NONE, ACCESS_NO_ACCESS)
     } else {
-        (sync, kept)
+        (compute_sync_for_access(sync, kept), kept)
     }
 }
 
-fn compute_layout(layout: u32) -> u32 {
+fn compute_layout(layout: u32, allow_undefined: bool) -> u32 {
     match layout {
-        LAYOUT_UNDEFINED
-        | LAYOUT_COMMON
+        LAYOUT_UNDEFINED if allow_undefined => LAYOUT_UNDEFINED,
+        LAYOUT_COMMON
         | LAYOUT_GENERIC_READ
         | LAYOUT_UNORDERED_ACCESS
         | LAYOUT_SHADER_RESOURCE
         | LAYOUT_COPY_SOURCE
         | LAYOUT_COPY_DEST
         | 24..=29 => layout,
-        16..=21 => layout + 8,
+        // D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON..=COPY_DEST (18..=23)
+        // map 1:1 to COMPUTE_QUEUE_COMMON..=COPY_DEST (24..=29).
+        18..=23 => layout + 6,
         _ => LAYOUT_COMMON,
     }
 }
 
-fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) {
-    let layout = compute_layout(layout);
+fn compute_texture_side(sync: u32, access: u32, layout: u32, allow_undefined: bool) -> (u32, u32, u32) {
+    let layout = compute_layout(layout, allow_undefined);
     if layout == LAYOUT_UNDEFINED {
         return (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED);
     }
     let sync = compute_sync(sync);
-    if sync == SYNC_NONE || access == ACCESS_NO_ACCESS {
+    if sync == SYNC_NONE || sync == SYNC_SPLIT || access == ACCESS_NO_ACCESS {
         return (sync, ACCESS_NO_ACCESS, layout);
     }
+    // D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_* enum values (Windows SDK / windows crate):
+    // 24=COMMON, 25=GENERIC_READ, 26=UNORDERED_ACCESS, 27=SHADER_RESOURCE,
+    // 28=COPY_SOURCE, 29=COPY_DEST.
     let layout_mask = match layout {
         LAYOUT_COMMON | 24 => ACCESS_UNORDERED_ACCESS | ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
-        LAYOUT_GENERIC_READ | 27 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
-        LAYOUT_UNORDERED_ACCESS | 29 => ACCESS_UNORDERED_ACCESS,
-        LAYOUT_SHADER_RESOURCE | 28 => ACCESS_SHADER_RESOURCE,
-        LAYOUT_COPY_SOURCE | 25 => ACCESS_COPY_SOURCE,
-        LAYOUT_COPY_DEST | 26 => ACCESS_COPY_DEST,
+        LAYOUT_GENERIC_READ | 25 => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_UNORDERED_ACCESS | 26 => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_SHADER_RESOURCE | 27 => ACCESS_SHADER_RESOURCE,
+        LAYOUT_COPY_SOURCE | 28 => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST | 29 => ACCESS_COPY_DEST,
         _ => 0,
     };
     let is_common_layout = matches!(layout, LAYOUT_COMMON | 24);
@@ -1188,12 +1243,12 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32) -> (u32, u32, u32) 
         return if is_common_layout {
             (sync, ACCESS_COMMON, layout)
         } else {
-            (sync, layout_mask, layout)
+            (compute_sync_for_access(sync, layout_mask), layout_mask, layout)
         };
     }
     let kept = access & layout_mask;
     if kept != 0 {
-        (sync, kept, layout)
+        (compute_sync_for_access(sync, kept), kept, layout)
     } else if is_common_layout {
         (sync, ACCESS_COMMON, layout)
     } else {
@@ -1208,8 +1263,8 @@ fn sanitize_compute_global(b: &Global) -> Global {
 }
 
 fn sanitize_compute_texture(b: &Texture) -> Texture {
-    let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0]);
-    let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1]);
+    let (sb, ab, lb) = compute_texture_side(b.sync[0], b.access[0], b.layout[0], true);
+    let (sa, aa, la) = compute_texture_side(b.sync[1], b.access[1], b.layout[1], false);
     Texture { sync: [sb, sa], access: [ab, aa], layout: [lb, la], ..*b }
 }
 
@@ -2122,5 +2177,143 @@ mod tests {
             false,
         );
         assert_eq!(sync, SYNC_ALL);
+    }
+
+    #[test]
+    fn compute_sanitizer_maps_direct_and_compute_layouts_accurately() {
+        // DIRECT_QUEUE_COMMON..=COPY_DEST (18..=23) -> COMPUTE_QUEUE_COMMON..=COPY_DEST (24..=29)
+        for direct in 18..=23u32 {
+            assert_eq!(compute_layout(direct, false), direct + 6);
+        }
+        // Verify each COMPUTE_QUEUE_* layout keeps its exact SDK access mask.
+        assert_eq!(
+            compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 25, false),
+            (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, 25),
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 26, false),
+            (SYNC_COMPUTE_SHADING, ACCESS_UNORDERED_ACCESS, 26),
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 27, false),
+            (SYNC_COMPUTE_SHADING, ACCESS_SHADER_RESOURCE, 27),
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 28, false),
+            (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_COPY_SOURCE, 28),
+        );
+        assert_eq!(
+            compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 29, false),
+            (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_COPY_DEST, 29),
+        );
+        // LayoutAfter may never stay UNDEFINED.
+        let (_, _, la) = compute_texture_side(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED, false);
+        assert_eq!(la, LAYOUT_COMMON);
+        // SYNC_SPLIT is never combined with another bit and pairs with ACCESS_NO_ACCESS.
+        assert_eq!(
+            compute_global_side(SYNC_SPLIT | SYNC_PIXEL_SHADING, ACCESS_UNORDERED_ACCESS),
+            (SYNC_SPLIT, ACCESS_NO_ACCESS),
+        );
+        // Video access bits (0x10_0000 | 0x20_0000) must be stripped on compute lists.
+        assert_eq!(
+            compute_global_side(SYNC_COMPUTE_SHADING, 0x10_0000 | 0x20_0000),
+            (SYNC_NONE, ACCESS_NO_ACCESS),
+        );
+    }
+
+    #[test]
+    fn compute_list_accepts_sanitized_enhanced_barriers_on_host_gpu() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES,
+            D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DESC1, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, ID3D12CommandAllocator, ID3D12Device10,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let Ok(dev10) = host.device.cast::<ID3D12Device10>() else {
+            return;
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC1 {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: 64,
+            Height: 64,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut tex: Option<ID3D12Resource> = None;
+        unsafe {
+            dev10.CreateCommittedResource3(
+                &heap,
+                D3D12_HEAP_FLAG_NONE,
+                &desc,
+                windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT(0),
+                None,
+                None,
+                None,
+                &mut tex,
+            )
+        }
+        .expect("CreateCommittedResource3 failed");
+        let tex = tex.unwrap();
+        let alloc: ID3D12CommandAllocator = unsafe {
+            host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE)
+        }
+        .expect("CreateCommandAllocator(COMPUTE) failed");
+        let list: ID3D12GraphicsCommandList7 = unsafe {
+            host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None)
+        }
+        .expect("CreateCommandList(COMPUTE) failed");
+
+        let globals = [
+            sanitize_compute_global(&Global { sync: [SYNC_ALL_SHADING, SYNC_DRAW], access: [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE] }),
+            sanitize_compute_global(&Global { sync: [SYNC_COMPUTE_SHADING, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COPY_DEST | ACCESS_COPY_SOURCE] }),
+            sanitize_compute_global(&Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] }),
+        ];
+        let layouts = [LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_UNORDERED_ACCESS, LAYOUT_SHADER_RESOURCE, LAYOUT_COPY_SOURCE, LAYOUT_COPY_DEST, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29];
+        let mut textures = Vec::new();
+        for &l in &layouts {
+            let raw = Texture {
+                sync: [SYNC_ALL_SHADING, SYNC_COMPUTE_SHADING],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [LAYOUT_COMMON, l],
+                resource: tex.as_raw(),
+                sub: WHOLE,
+                flags: 0,
+            };
+            textures.push(sanitize_compute_texture(&raw));
+            let back = Texture {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+                layout: [l, LAYOUT_COMMON],
+                resource: tex.as_raw(),
+                sub: WHOLE,
+                flags: 0,
+            };
+            textures.push(sanitize_compute_texture(&back));
+        }
+        let groups = [
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_GLOBAL,
+                NumBarriers: globals.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: globals.as_ptr().cast() },
+            },
+            D3D12_BARRIER_GROUP {
+                Type: D3D12_BARRIER_TYPE_TEXTURE,
+                NumBarriers: textures.len() as u32,
+                Anonymous: D3D12_BARRIER_GROUP_0 { pTextureBarriers: textures.as_ptr().cast() },
+            },
+        ];
+        unsafe {
+            list.Barrier(&groups);
+            list.Close().expect("COMPUTE command list failed to close with sanitized barriers");
+        }
     }
 }

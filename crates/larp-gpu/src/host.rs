@@ -12467,8 +12467,8 @@ impl HostList {
                 "; LARP_D3D12_DRED=1 lists the commands noted into it".to_owned()
             };
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={}){last}",
-                self.id(), self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
+                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, compute={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={}){last}",
+                self.id(), self.compute, self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
                 crate::mesh_emu::batch_enabled(), crate::mesh_emu::compact_enabled()
             ));
         }
@@ -13154,6 +13154,9 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::barriers::stats::add(crate::barriers::stats::TWINS_OUT, 1);
         let Some(plane) = &twin.plane else { return };
+        if self.compute {
+            return;
+        }
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
             crate::barriers::record_textures(&self.list, &[write]);
