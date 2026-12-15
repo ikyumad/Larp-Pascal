@@ -129,7 +129,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use f16native::{F16Native, f16_native, f16_native_live, f16_native_setting};
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, f16_hw_cvt_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, ps_keep_waterfall_enabled, rdna_float_bits, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_ps_keep_waterfall_default};
+pub use lower::{bvh_fences_enabled, coherent_views_enabled, f16_hw_cvt_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, native_f16_enabled, ps_keep_waterfall_enabled, rdna_float_bits, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_ps_keep_waterfall_default};
 pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{

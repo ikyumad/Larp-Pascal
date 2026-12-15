@@ -110,6 +110,8 @@ pub(crate) struct Usage {
     pub rovs: bool,
     /// A 64-bit integer, as a result or an operand.
     pub int64: bool,
+    /// A native 16-bit value (`half` or `i16`), as a result or an operand.
+    pub native_16bit: bool,
     /// A typed load of several components from a UAV.
     pub typed_uav_loads: bool,
     /// A handle from the view heap.
@@ -162,7 +164,8 @@ impl KeyCtx<'_> {
     fn bin_commutes(&self, op: Bin, ty: Ty) -> bool {
         matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
             && (matches!(self.types[ty.0 as usize], TypeDef::Int(_))
-                || (self.fast_fp && matches!(self.types[ty.0 as usize], TypeDef::Float)))
+                || (self.fast_fp
+                    && matches!(self.types[ty.0 as usize], TypeDef::Float | TypeDef::Half)))
     }
 
     #[inline]
@@ -184,7 +187,8 @@ impl KeyCtx<'_> {
         ) || (self.fast_fp
             && matches!(
                 (name, args.len(), opcode),
-                ("dx.op.binary.f32", 3, Some(35 | 36)) | ("dx.op.tertiary.f32", 4, Some(46))
+                ("dx.op.binary.f32" | "dx.op.binary.f16", 3, Some(35 | 36))
+                    | ("dx.op.tertiary.f32" | "dx.op.tertiary.f16", 4, Some(46))
             ))
     }
 }
@@ -1476,8 +1480,17 @@ impl Module {
             {
                 Some(self.f32(bits as u32))
             }
+            Const::Int(bits)
+                if self.types[to.0 as usize] == TypeDef::Half
+                    && self.int_bits(from) == Some(16) =>
+            {
+                Some(self.f16(bits as u16))
+            }
             Const::Float(bits) if self.int_bits(to) == Some(32) => {
                 Some(self.int_const(to, i64::from(bits as i32)))
+            }
+            Const::Half(bits) if self.int_bits(to) == Some(16) => {
+                Some(self.int_const(to, i64::from(bits as i16)))
             }
             _ => None,
         }
@@ -2872,6 +2885,102 @@ impl Module {
                         {
                             return Some(z);
                         }
+                        // Packed half-word extract cancellations: keeps consecutive
+                        // native f16 ops in pure `half`/`i16` SSA without i32 pack/unpack.
+                        if op == Cast::Trunc && to == 16 {
+                            let is_low_zero = |v: V| -> bool {
+                                match self.op_of(v) {
+                                    Some(&Op::Bin(Bin::Shl, _, sh)) => {
+                                        self.int_k(sh).is_some_and(|(_, k)| k >= 16)
+                                    }
+                                    Some(&Op::Bin(Bin::And, _, m)) => {
+                                        self.int_k(m).is_some_and(|(_, k)| (k & 0xFFFF) == 0)
+                                    }
+                                    _ => self.int_k(v).is_some_and(|(_, k)| (k & 0xFFFF) == 0),
+                                }
+                            };
+                            let is_high_zero = |v: V| -> bool {
+                                match self.op_of(v) {
+                                    Some(&Op::Cast(Cast::ZExt, z)) => self.int_bits(self.type_of(z)) == Some(16),
+                                    Some(&Op::Bin(Bin::And, _, m)) => {
+                                        self.int_k(m).is_some_and(|(_, k)| (k & !0xFFFF) == 0)
+                                    }
+                                    _ => self.int_k(v).is_some_and(|(_, k)| (k & !0xFFFF) == 0),
+                                }
+                            };
+                            let shifted_zext16 = |v: V| -> Option<V> {
+                                let &Op::Bin(Bin::Shl, inner, sh) = self.op_of(v)? else {
+                                    return None;
+                                };
+                                if self.int_k(sh).is_none_or(|(_, k)| k != 16) {
+                                    return None;
+                                }
+                                let &Op::Cast(Cast::ZExt, z) = self.op_of(inner)? else {
+                                    return None;
+                                };
+                                (self.type_of(z) == ty).then_some(z)
+                            };
+                            let x_bin = match self.op_of(x) {
+                                Some(&Op::Bin(op, a, b)) => Some((op, a, b)),
+                                _ => None,
+                            };
+                            match x_bin {
+                                // trunc(and(a, 0xFFFF) to i16) -> trunc(a to i16)
+                                Some((Bin::And, a, m))
+                                    if self.int_k(m).is_some_and(|(_, k)| (k & 0xFFFF) == 0xFFFF) =>
+                                {
+                                    self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                    *changed = true;
+                                }
+                                Some((Bin::And, m, a))
+                                    if self.int_k(m).is_some_and(|(_, k)| (k & 0xFFFF) == 0xFFFF) =>
+                                {
+                                    self.insts[i as usize].op = Op::Cast(Cast::Trunc, a);
+                                    *changed = true;
+                                }
+                                // trunc(or(zext(a16), hi_shifted) to i16) -> a16
+                                Some((Bin::Or, a, b)) => {
+                                    if let Some(&Op::Cast(Cast::ZExt, z)) = self.op_of(a)
+                                        && self.type_of(z) == ty
+                                        && is_low_zero(b)
+                                    {
+                                        return Some(z);
+                                    }
+                                    if let Some(&Op::Cast(Cast::ZExt, z)) = self.op_of(b)
+                                        && self.type_of(z) == ty
+                                        && is_low_zero(a)
+                                    {
+                                        return Some(z);
+                                    }
+                                }
+                                // trunc(lshr(or(shl(zext(a16), 16), lo16), 16) to i16) -> a16
+                                Some((Bin::LShr, y, sh))
+                                    if self.int_k(sh).is_some_and(|(_, k)| k == 16) =>
+                                {
+                                    if let Some(z) = shifted_zext16(y) {
+                                        return Some(z);
+                                    }
+                                    if let Some(&Op::Bin(Bin::Or, a, b)) = self.op_of(y) {
+                                        if let Some(z) = shifted_zext16(a) && is_high_zero(b) {
+                                            return Some(z);
+                                        }
+                                        if let Some(z) = shifted_zext16(b) && is_high_zero(a) {
+                                            return Some(z);
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        None
+                    }
+                    Cast::FpTrunc => {
+                        // Exact IEEE identity: fptrunc (fpext h to f32) to half == h.
+                        if let Some((Cast::FpExt, z)) = through
+                            && self.type_of(z) == ty
+                        {
+                            return Some(z);
+                        }
                         None
                     }
                     _ => None,
@@ -3890,7 +3999,8 @@ impl Module {
                 // round; float ones commute when fast_fp is enabled.
                 let commutes = matches!(op, Bin::Add | Bin::Mul | Bin::And | Bin::Or | Bin::Xor)
                     && (self.int_bits(inst.ty).is_some()
-                        || (self.fast_fp && matches!(self.types[inst.ty.0 as usize], TypeDef::Float)));
+                        || (self.fast_fp
+                            && matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half)));
                 let (a, b) = if commutes && b < a {
                     (*b, *a)
                 } else {
@@ -3913,8 +4023,8 @@ impl Module {
                 ) || (self.fast_fp
                     && matches!(
                         (name, key_args.len(), opcode),
-                        ("dx.op.binary.f32", 3, Some(35 | 36))
-                            | ("dx.op.tertiary.f32", 4, Some(46))
+                        ("dx.op.binary.f32" | "dx.op.binary.f16", 3, Some(35 | 36))
+                            | ("dx.op.tertiary.f32" | "dx.op.tertiary.f16", 4, Some(46))
                     ));
                 if commutes && key_args[2] < key_args[1] {
                     key_args.swap(1, 2);
@@ -4790,7 +4900,7 @@ impl Module {
                     let ty = self.insts[p as usize].ty;
                     let select_legal = matches!(
                         self.types[ty.0 as usize],
-                        TypeDef::Int(_) | TypeDef::Float | TypeDef::Double
+                        TypeDef::Int(_) | TypeDef::Half | TypeDef::Float | TypeDef::Double
                     );
                     if vt != vf && !select_legal {
                         phis_ok = false;
@@ -8030,6 +8140,7 @@ impl Module {
         let mut u = Usage::default();
         let reached = self.reached();
         let wide = |ty: Ty| self.types[ty.0 as usize] == TypeDef::Int(64);
+        let narrow16 = |ty: Ty| matches!(self.types[ty.0 as usize], TypeDef::Half | TypeDef::Int(16));
         let mut call_kind = Vec::with_capacity(self.funcs.len());
         let mut annotate_id = None;
         for (idx, f) in self.funcs.iter().enumerate() {
@@ -8082,7 +8193,12 @@ impl Module {
             for &i in blk.phis.iter().chain(&blk.body) {
                 let inst = &self.insts[i as usize];
                 u.int64 |= wide(inst.ty);
-                for_each_operand(&inst.op, |v| u.int64 |= wide(self.type_of(v)));
+                u.native_16bit |= narrow16(inst.ty);
+                for_each_operand(&inst.op, |v| {
+                    let vt = self.type_of(v);
+                    u.int64 |= wide(vt);
+                    u.native_16bit |= narrow16(vt);
+                });
                 let Op::Call(f, args) = &inst.op else {
                     continue;
                 };

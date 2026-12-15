@@ -91,6 +91,7 @@ pub(crate) struct Ty(u32);
 enum TypeDef {
     Void,
     Int(u32),
+    Half,
     Float,
     Double,
     /// Pointee and address space.
@@ -126,6 +127,7 @@ struct Global {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Const {
     Int(i64),
+    Half(u16),
     Float(u32),
     Undef,
     Aggregate(Vec<u32>),
@@ -172,6 +174,8 @@ pub(crate) enum Cast {
     FpToSi = 4,
     UiToFp = 5,
     SiToFp = 6,
+    FpTrunc = 7,
+    FpExt = 8,
     Bitcast = 11,
 }
 
@@ -288,7 +292,9 @@ pub(crate) struct Module {
     ty_void: Option<Ty>,
     ty_i1: Option<Ty>,
     ty_i8: Option<Ty>,
+    ty_i16: Option<Ty>,
     ty_i32: Option<Ty>,
+    ty_f16: Option<Ty>,
     ty_f32: Option<Ty>,
     consts: Vec<(Ty, Const)>,
     const_ids: FxHashMap<(Ty, Const), u32>,
@@ -321,7 +327,9 @@ impl Module {
             TypeDef::Void => self.ty_void = Some(t),
             TypeDef::Int(1) => self.ty_i1 = Some(t),
             TypeDef::Int(8) => self.ty_i8 = Some(t),
+            TypeDef::Int(16) => self.ty_i16 = Some(t),
             TypeDef::Int(32) => self.ty_i32 = Some(t),
+            TypeDef::Half => self.ty_f16 = Some(t),
             TypeDef::Float => self.ty_f32 = Some(t),
             _ => {}
         }
@@ -348,6 +356,11 @@ impl Module {
                     return t;
                 }
             }
+            16 => {
+                if let Some(t) = self.ty_i16 {
+                    return t;
+                }
+            }
             32 => {
                 if let Some(t) = self.ty_i32 {
                     return t;
@@ -356,6 +369,12 @@ impl Module {
             _ => {}
         }
         self.ty(TypeDef::Int(bits))
+    }
+    pub fn half(&mut self) -> Ty {
+        if let Some(t) = self.ty_f16 {
+            return t;
+        }
+        self.ty(TypeDef::Half)
     }
     pub fn float(&mut self) -> Ty {
         if let Some(t) = self.ty_f32 {
@@ -412,6 +431,10 @@ impl Module {
         let t = self.int(1);
         self.int_const(t, -i64::from(v))
     }
+    pub fn f16(&mut self, bits: u16) -> V {
+        let t = self.half();
+        self.constant(t, Const::Half(bits))
+    }
     pub fn f32(&mut self, bits: u32) -> V {
         let t = self.float();
         self.constant(t, Const::Float(bits))
@@ -436,6 +459,17 @@ impl Module {
         match v {
             V::Const(i) => match self.consts[i as usize].1 {
                 Const::Int(x) => Some(x),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The IEEE binary16 bits of an f16 constant; `None` for anything else.
+    pub fn f16_bits(&self, v: V) -> Option<u16> {
+        match v {
+            V::Const(i) => match self.consts[i as usize].1 {
+                Const::Half(bits) => Some(bits),
                 _ => None,
             },
             _ => None,
@@ -477,16 +511,19 @@ impl Module {
     /// bitcasts, negations, and `fabs`.
     pub(crate) fn may_be_non_finite(&self, v: V, depth: u32) -> bool {
         match v {
-            V::Const(_) => self.f32_value(v).is_some_and(|x| !x.is_finite()),
+            V::Const(_) => {
+                self.f32_value(v).is_some_and(|x| !x.is_finite())
+                    || self.f16_bits(v).is_some_and(|b| (b & 0x7c00) == 0x7c00)
+            }
             V::Inst(idx) => {
                 let inst = &self.insts[idx as usize];
                 match &inst.op {
                     Op::Bin(Bin::SDiv, _, _) => {
-                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float)
+                        matches!(self.types[inst.ty.0 as usize], TypeDef::Float | TypeDef::Half)
                     }
                     Op::Call(f, args) => {
                         let name = self.funcs[*f as usize].name.as_str();
-                        if name == "dx.op.unary.f32" {
+                        if name == "dx.op.unary.f32" || name == "dx.op.unary.f16" {
                             match args.first().and_then(|&op| self.int_value(op)) {
                                 // 21 = Exp, 23 = Log, 25 = Rsqrt
                                 Some(21 | 23 | 25) => true,
@@ -1408,6 +1445,7 @@ impl Module {
                 TypeDef::Double => w.record(4, &[]),
                 TypeDef::Int(b) => w.record(7, &[u64::from(*b)]),
                 TypeDef::Ptr(p, space) => w.record(8, &[u64::from(p.0), u64::from(*space)]),
+                TypeDef::Half => w.record(10, &[]),
                 TypeDef::Array(n, e) => w.record(11, &[u64::from(*n), u64::from(e.0)]),
                 TypeDef::Struct(name, fields) => {
                     r.clear();
@@ -1497,6 +1535,7 @@ impl Module {
             match c {
                 Const::Undef => w.record(3, &[]),
                 Const::Int(v) => w.record(4, &[signed(*v)]),
+                Const::Half(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Float(bits) => w.record(6, &[u64::from(*bits)]),
                 Const::Aggregate(ids) => {
                     r.clear();

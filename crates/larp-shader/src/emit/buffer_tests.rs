@@ -1167,6 +1167,241 @@ mod gpu {
         }
     }
 
+    mod native_f16_tests {
+        use super::*;
+
+        struct ResetNativeF16(Option<bool>);
+        impl Drop for ResetNativeF16 {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_NATIVE_F16.set(self.0);
+            }
+        }
+
+        fn with_native_f16<R>(on: bool, f: impl FnOnce() -> R) -> R {
+            let prev = crate::emit::lower::TEST_NATIVE_F16.replace(Some(on));
+            let _guard = ResetNativeF16(prev);
+            f()
+        }
+
+        /// GFX10 VOP3P encoding: op in [22:16], clamp at 15, opsel_hi[2] at 14,
+        /// opsel[2:0] at [13:11], neg_hi[2:0] at [10:8], vdst at [7:0];
+        /// w1: neg[2:0] at [31:29], opsel_hi[1:0] at [28:27], src2 [26:18], src1 [17:9], src0 [8:0].
+        fn vop3p(op: u32, vdst: u32, src0: u16, src1: u16, src2: u16, opsel: u8, opsel_hi: u8, neg: u8, neg_hi: u8, clamp: bool) -> [u32; 2] {
+            let w0 = 0xCC00_0000
+                | ((op & 0x7F) << 16)
+                | (u32::from(clamp) << 15)
+                | (u32::from((opsel_hi >> 2) & 1) << 14)
+                | (u32::from(opsel & 7) << 11)
+                | (u32::from(neg_hi & 7) << 8)
+                | (vdst & 0xFF);
+            let w1 = (u32::from(neg & 7) << 29)
+                | (u32::from(opsel_hi & 3) << 27)
+                | (u32::from(src2 & 0x1FF) << 18)
+                | (u32::from(src1 & 0x1FF) << 9)
+                | u32::from(src0 & 0x1FF);
+            [w0, w1]
+        }
+
+        #[test]
+        fn native_f16_packed_and_scalar_validate_and_match_baseline_on_gpu() {
+            // Chained packed FP16 ops:
+            //   v4 = v_pk_mul_f16(v1, v2)
+            //   v5 = v_pk_add_f16(v4, v3)
+            //   v6 = v_pk_fma_f16(v5, v1, -v2) with clamp
+            //   v0 = v_pk_max_f16(v6, v5)
+            let mut body = Vec::new();
+            body.extend_from_slice(&vop3p(0x010, 4, vgpr(1), vgpr(2), 0, 0, 3, 0, 0, false));
+            body.extend_from_slice(&vop3p(0x00f, 5, vgpr(4), vgpr(3), 0, 0, 3, 0, 0, false));
+            body.extend_from_slice(&vop3p(0x00e, 6, vgpr(5), vgpr(1), vgpr(2), 0, 7, 4, 4, true));
+            body.extend_from_slice(&vop3p(0x012, 0, vgpr(6), vgpr(5), 0, 0, 3, 0, 0, false));
+
+            let base_shader = with_native_f16(false, || build_valu_cs(&body));
+            let f16_shader = with_native_f16(true, || build_valu_cs(&body));
+            eprintln!(
+                "packed native f16 DXIL size: base={} bytes -> native_f16={} bytes ({:.1}%)",
+                base_shader.dxil.len(),
+                f16_shader.dxil.len(),
+                100.0 * f16_shader.dxil.len() as f64 / base_shader.dxil.len() as f64
+            );
+            assert_ne!(base_shader.dxil, f16_shader.dxil, "LARP_NATIVE_F16=1 must emit distinct native half DXIL");
+
+            // Validate with dxil.dll Validator 1.6 (must pass 100% cleanly!).
+            if let Ok(mut v) = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut bytes = f16_shader.dxil.clone();
+                v.validate(&mut bytes).expect("dxil.dll rejected packed native f16 shader");
+            }
+
+            let cases: Vec<[u32; 4]> = vec![
+                [0x4000_3C00, 0x3800_3800, 0x3400_3400, 0], // (1.0, 2.0), (0.5, 0.5), (0.25, 0.25)
+                [0xBC00_3800, 0x4000_4000, 0x3C00_0000, 0], // (0.5, -1.0), (2.0, 2.0), (0.0, 1.0)
+                [0x0000_3400, 0x3C00_BC00, 0x3800_3800, 0], // (0.25, 0.0), (-1.0, 1.0), (0.5, 0.5)
+                [0x4200_3E00, 0x3600_3A00, 0xB800_3400, 0], // (1.5, 3.0), (0.75, 0.375), (0.25, -0.5)
+            ];
+
+            let mut base_out: Vec<(String, Vec<u32>)> = Vec::new();
+            let mut f16_out: Vec<(String, Vec<u32>)> = Vec::new();
+            run_cases(&base_shader, &cases, |backend, _, got| {
+                if let Some(entry) = base_out.iter_mut().find(|(b, _)| b == backend) {
+                    entry.1.push(got);
+                } else {
+                    base_out.push((backend.to_string(), vec![got]));
+                }
+            });
+            run_cases(&f16_shader, &cases, |backend, _, got| {
+                if let Some(entry) = f16_out.iter_mut().find(|(b, _)| b == backend) {
+                    entry.1.push(got);
+                } else {
+                    f16_out.push((backend.to_string(), vec![got]));
+                }
+            });
+
+            assert!(!f16_out.is_empty(), "expected at least one GPU backend to run native f16 test");
+            for ((b_name, b_vals), (f_name, f_vals)) in base_out.iter().zip(f16_out.iter()) {
+                assert_eq!(b_name, f_name);
+                for (idx, (&b, &f)) in b_vals.iter().zip(f_vals.iter()).enumerate() {
+                    assert_eq!(
+                        f, b,
+                        "{f_name} packed native f16 mismatch at case {idx}: native={f:#010x}, base={b:#010x}"
+                    );
+                }
+            }
+        }
+
+        const fn vop2(op: u32, vdst: u8, vsrc1: u8, src0: u16) -> u32 {
+            (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | (src0 as u32 & 0x1FF)
+        }
+
+        #[test]
+        fn native_f16_scalar_and_cvt_validate_and_match_baseline_on_gpu() {
+            let body = [
+                vop1(0x00a, 4, vgpr(1)),    // v_cvt_f16_f32
+                vop1(0x00a, 5, vgpr(2)),    // v_cvt_f16_f32
+                vop2(0x032, 6, 5, vgpr(4)), // v_add_f16 v6, v4, v5
+                vop2(0x035, 7, 5, vgpr(6)), // v_mul_f16 v7, v6, v5
+                vop1(0x00b, 0, vgpr(7)),    // v_cvt_f32_f16 v0, v7
+            ];
+
+            let base_shader = with_native_f16(false, || build_valu_cs(&body));
+            let f16_shader = with_native_f16(true, || build_valu_cs(&body));
+            assert_ne!(base_shader.dxil, f16_shader.dxil);
+
+            if let Ok(mut v) = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut bytes = f16_shader.dxil.clone();
+                v.validate(&mut bytes).expect("dxil.dll rejected scalar native f16 shader");
+            }
+
+            let cases: Vec<[u32; 4]> = vec![
+                [1.5f32.to_bits(), 0.5f32.to_bits(), 0, 0],
+                [(-2.25f32).to_bits(), 4.0f32.to_bits(), 0, 0],
+                [0.125f32.to_bits(), 0.25f32.to_bits(), 0, 0],
+                [0.0f32.to_bits(), (-1.0f32).to_bits(), 0, 0],
+            ];
+            let mut base_out: Vec<(String, Vec<u32>)> = Vec::new();
+            let mut f16_out: Vec<(String, Vec<u32>)> = Vec::new();
+            run_cases(&base_shader, &cases, |backend, _, got| {
+                if let Some(entry) = base_out.iter_mut().find(|(b, _)| b == backend) {
+                    entry.1.push(got);
+                } else {
+                    base_out.push((backend.to_string(), vec![got]));
+                }
+            });
+            run_cases(&f16_shader, &cases, |backend, _, got| {
+                if let Some(entry) = f16_out.iter_mut().find(|(b, _)| b == backend) {
+                    entry.1.push(got);
+                } else {
+                    f16_out.push((backend.to_string(), vec![got]));
+                }
+            });
+            for ((b_name, b_vals), (f_name, f_vals)) in base_out.iter().zip(f16_out.iter()) {
+                assert_eq!(b_name, f_name);
+                for (idx, (&b, &f)) in b_vals.iter().zip(f_vals.iter()).enumerate() {
+                    assert_eq!(
+                        f, b,
+                        "{f_name} scalar native f16 mismatch at case {idx}: native={f:#010x}, base={b:#010x}"
+                    );
+                }
+            }
+        }
+
+        const fn vop3(op: u32, vdst: u8, src0: u16, src1: u16, src2: u16) -> [u32; 2] {
+            [
+                (0x35 << 26) | ((op & 0x3FF) << 16) | (vdst as u32),
+                ((src2 as u32 & 0x1FF) << 18) | ((src1 as u32 & 0x1FF) << 9) | (src0 as u32 & 0x1FF),
+            ]
+        }
+
+        #[test]
+        fn native_f16_transcendentals_round_med3_mix_and_cmp_validate_on_gpu() {
+            // Exercise every remaining native f16 opcode through dxil.dll Validator 1.6 and RX 5500 XT:
+            // sub/subrev/fmac/max/min, rcp/sqrt/rsq/log/exp, floor/ceil/trunc/rndne,
+            // fma/min3/max3/med3, fma_mix_f32/mixlo_f16/mixhi_f16, v_pk_min_f16, v_cmp_lt_f16.
+            let mut body = Vec::new();
+            body.push(vop1(0x00a, 4, vgpr(1)));    // v4 = f16(v1)
+            body.push(vop1(0x00a, 5, vgpr(2)));    // v5 = f16(v2)
+            body.push(vop1(0x00a, 6, vgpr(3)));    // v6 = f16(v3)
+            body.push(vop2(0x033, 7, 5, vgpr(4))); // v_sub_f16 v7, v4, v5
+            body.push(vop2(0x034, 7, 4, vgpr(7))); // v_subrev_f16 v7, v7, v4
+            body.push(vop2(0x036, 7, 5, vgpr(6))); // v_fmac_f16 v7, v6, v5
+            body.push(vop2(0x039, 7, 4, vgpr(7))); // v_max_f16 v7, v7, v4
+            body.push(vop2(0x03a, 7, 5, vgpr(7))); // v_min_f16 v7, v7, v5
+            body.push(vop1(0x054, 8, vgpr(4)));    // v_rcp_f16 v8, v4
+            body.push(vop1(0x055, 9, vgpr(4)));    // v_sqrt_f16 v9, v4
+            body.push(vop1(0x056, 10, vgpr(4)));   // v_rsq_f16 v10, v4
+            body.push(vop1(0x057, 11, vgpr(4)));   // v_log_f16 v11, v4
+            body.push(vop1(0x058, 12, vgpr(11)));  // v_exp_f16 v12, v11
+            body.push(vop1(0x05b, 13, vgpr(7)));   // v_floor_f16
+            body.push(vop1(0x05c, 14, vgpr(7)));   // v_ceil_f16
+            body.push(vop1(0x05d, 15, vgpr(7)));   // v_trunc_f16
+            body.push(vop1(0x05e, 16, vgpr(7)));   // v_rndne_f16
+            body.extend_from_slice(&vop3(0x34b, 17, vgpr(8), vgpr(9), vgpr(10)));  // v_fma_f16
+            body.extend_from_slice(&vop3(0x351, 18, vgpr(12), vgpr(13), vgpr(14))); // v_min3_f16
+            body.extend_from_slice(&vop3(0x354, 19, vgpr(15), vgpr(16), vgpr(17))); // v_max3_f16
+            body.extend_from_slice(&vop3(0x357, 20, vgpr(18), vgpr(19), vgpr(4)));  // v_med3_f16
+            // v_pk_min_f16
+            body.extend_from_slice(&vop3p(0x011, 21, vgpr(19), vgpr(20), 0, 0, 3, 0, 0, false));
+            // v_fma_mix_f32 (opsel_hi = 0b111 -> all 3 inputs are f16!)
+            body.extend_from_slice(&vop3p(0x020, 22, vgpr(21), vgpr(4), vgpr(5), 0, 7, 0, 0, false));
+            // v_fma_mixlo_f16 & v_fma_mixhi_f16 (opsel_hi = 0 -> f32 inputs, f16 output)
+            body.extend_from_slice(&vop3p(0x021, 23, vgpr(22), vgpr(1), vgpr(2), 0, 0, 0, 0, false));
+            body.extend_from_slice(&vop3p(0x022, 23, vgpr(22), vgpr(1), vgpr(2), 0, 0, 0, 0, false));
+            // v_cmp_lt_f16 vcc_lo, v4, v5 (VOPC 0x0c9) + v_cndmask_b32 v0, v23, v21, vcc_lo (VOP2 0x001)
+            body.push(0x7C00_0000 | (0x0c9 << 17) | (5 << 9) | u32::from(vgpr(4)));
+            body.push(vop2(0x001, 0, 21, vgpr(23)));
+
+            let base_shader = with_native_f16(false, || build_valu_cs(&body));
+            let f16_shader = with_native_f16(true, || build_valu_cs(&body));
+            eprintln!(
+                "all-ops native f16 DXIL size: base={} bytes -> native_f16={} bytes ({:.1}%)",
+                base_shader.dxil.len(),
+                f16_shader.dxil.len(),
+                100.0 * f16_shader.dxil.len() as f64 / base_shader.dxil.len() as f64
+            );
+            assert_ne!(base_shader.dxil, f16_shader.dxil);
+
+            if let Ok(mut v) = crate::emit::validator::Validator::load(
+                crate::emit::validator::Validator::default_path().as_deref(),
+            ) {
+                let mut bytes = f16_shader.dxil.clone();
+                v.validate(&mut bytes).expect("dxil.dll rejected all-ops native f16 shader");
+            }
+
+            let cases: Vec<[u32; 4]> = vec![
+                [1.5f32.to_bits(), 2.5f32.to_bits(), 0.75f32.to_bits(), 0],
+                [4.0f32.to_bits(), 1.25f32.to_bits(), 0.5f32.to_bits(), 0],
+                [0.25f32.to_bits(), 3.0f32.to_bits(), 1.5f32.to_bits(), 0],
+            ];
+            let mut ran = 0usize;
+            run_cases(&f16_shader, &cases, |_, _, _| {
+                ran += 1;
+            });
+            assert!(ran >= cases.len(), "expected RX 5500 XT to execute all-ops native f16 shader");
+        }
+    }
+
     const VCC_LO: u32 = 106;
     const EXEC_LO: u32 = 126;
     /// VOPC `v_cmp_eq_u32 vcc_lo, k, v0` (`k` an inline constant 0..=64; v0: the thread's id).
