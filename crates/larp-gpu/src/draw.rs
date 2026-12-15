@@ -6897,7 +6897,20 @@ impl State {
             return false;
         }
         self.sync_mesh_emu_flush(list);
-        let (args_base, args_off) = crate::mesh_emu::indirect_args_root(args.gpu(arguments));
+        // `LARP_MESH_PREP_GROUP=1`: the v16 grouping. Read from the Shadow buffer's base
+        // + 32-bit offset so consecutive draws from one arguments buffer share
+        // `args_base` and coalesce into one `PREP_FAST_BATCH` dispatch.
+        let (args_base, args_off) = if crate::mesh_emu::prep_group_enabled()
+            && let Some(rel) = args.offset_in(arguments)
+            && let Ok(off) = u32::try_from(rel)
+            && u64::from(off)
+                .saturating_add(u64::from(stride).saturating_mul(u64::from(max.min(4096))))
+                <= u64::from(u32::MAX) - 16
+        {
+            (args.gpu(args.span().0), off)
+        } else {
+            crate::mesh_emu::indirect_args_root(args.gpu(arguments))
+        };
         let safe_max = crate::mesh_emu::safe_indirect_count(args.left(arguments), stride, max, args_off);
         if safe_max == 0 {
             return true;

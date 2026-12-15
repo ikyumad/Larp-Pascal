@@ -575,6 +575,14 @@ pub(crate) fn indirect_args_root(args_gpu: u64) -> (u64, u32) {
     (base, (args_gpu - base) as u32)
 }
 
+/// `LARP_MESH_PREP_GROUP=1`: indirect mesh draws address their arguments from the
+/// arguments buffer's base and `PREP_FAST_BATCH` sorts them by it (the v16 grouping,
+/// up to 26 draws per dispatch); by default each reads from its 16-byte record in title order.
+pub(crate) fn prep_group_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_PREP_GROUP").is_some_and(|v| v == "1"))
+}
+
 pub(crate) fn indirect_fast_cap(baseline: u32, fast: u32) -> Option<u32> {
     (baseline != 0 && fast >= baseline).then_some(fast)
 }
@@ -783,6 +791,17 @@ pub(crate) fn flush_batch(
                 l.SetComputeRootUnorderedAccessView(2, bufs.indirect_batch_va[batch_ind_bank]);
                 const MAX_BATCH: usize = 26;
                 let mut consts = [0u32; 4 + MAX_BATCH * 2];
+                let mut prep_order = [0usize; RING];
+                let mut n_prep_items = 0usize;
+                for (i, item) in items.iter().enumerate() {
+                    if can_batch_single(item) && n_prep_items < RING {
+                        prep_order[n_prep_items] = i;
+                        n_prep_items += 1;
+                    }
+                }
+                if prep_group_enabled() {
+                    prep_order[..n_prep_items].sort_by_key(|&i| items[i].args_base);
+                }
                 let mut cur_base = 0u64;
                 let mut count = 0usize;
                 let flush_prep = |l: &ID3D12GraphicsCommandList, base: u64, n: usize, c: &mut [u32; 4 + MAX_BATCH * 2]| {
@@ -794,10 +813,8 @@ pub(crate) fn flush_batch(
                     l.SetComputeRootShaderResourceView(1, base);
                     l.Dispatch(1, 1, 1);
                 };
-                for item in items {
-                    if !can_batch_single(item) {
-                        continue;
-                    }
+                for &idx in &prep_order[..n_prep_items] {
+                    let item = &items[idx];
                     if count > 0 && (item.args_base != cur_base || count == MAX_BATCH) {
                         flush_prep(l, cur_base, count, &mut consts);
                         count = 0;
@@ -1769,6 +1786,9 @@ void main() {
 /// Single-wave batched `PREP_FAST`: prepares up to 26 `single_fast` indirect draws
 /// sharing one `args_buf` in a single `[numthreads(32,1,1)] Dispatch(1,1,1)` launch
 /// into the contiguous `indirect_batch` ring (`64 B` stride per slot).
+/// Each lane picks its item with constant `items[k]` indices: the RX 5500 XT driver
+/// (32.0.21045) treats a per-lane dynamic index into the root constants as uniform,
+/// so every slot after the first two was left unwritten.
 const PREP_FAST_BATCH_SOURCE: &str = r#"
 cbuffer PrepFastBatchArgs : register(b0) {
     uint4 header;
@@ -1782,7 +1802,11 @@ RWByteAddressBuffer out_ind : register(u0);
 void main(uint3 dtid : SV_DispatchThreadID) {
     uint i = dtid.x;
     if (i >= header.x) return;
-    uint4 v = items[i >> 1];
+    uint pair = i >> 1u;
+    uint4 v = items[0];
+    [unroll] for (uint k = 1u; k < 13u; ++k) {
+        v = (pair == k) ? items[k] : v;
+    }
     uint packed = ((i & 1u) == 0u) ? v.x : v.z;
     uint args_offset = ((i & 1u) == 0u) ? v.y : v.w;
     uint slot_index = packed & 63u;
@@ -2848,6 +2872,174 @@ mod tests {
             assert_eq!(&words[s..s + 3], &[emitted, 1, 1], "draw {k} at offset {:#x}", offset(k));
             assert_eq!(&words[s + 4..s + 9], &[emitted * MAX_PRIMS * 3, 1, 0, 0, 0], "draw {k}");
         }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn prep_fast_batch_writes_every_item_of_a_full_dispatch() {
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let (root, pso) = create_prep_fast_batch_pipeline(&device).expect("PREP_FAST_BATCH pipeline");
+        const MAX_BATCH: usize = 26;
+        const ARGS_BYTES: u64 = 8 << 20;
+        const OUT_BYTES: u64 = 64 * 64;
+        const SENTINEL: u32 = 0xCDCD_CDCD;
+        const MAX_PRIMS: u32 = 64;
+        const CAP: u32 = 500;
+        let buffer = |kind: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let mut buf: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut buf,
+                    )
+                    .expect("CreateCommittedResource failed");
+            }
+            buf.unwrap()
+        };
+        // Case 0: 32 draws spread over one arguments buffer, read from its base
+        // (the v16 grouping): one full 26-item dispatch and one of 6.
+        // Case 1: 26 draws whose arguments share one 16-byte record, so the v15/v16.2
+        // `args_gpu & !15` base groups them into a single full dispatch.
+        struct Case {
+            slots: Vec<u32>,
+            offsets: Vec<u32>,
+            base: u64,
+        }
+        let groups_at = |off: u32| -> u32 {
+            let k = off / 4;
+            if k % 5 == 4 { 70_000 } else { k.wrapping_mul(37) % 1200 + 1 }
+        };
+        let args = buffer(D3D12_HEAP_TYPE_UPLOAD, ARGS_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let args_va = unsafe { args.GetGPUVirtualAddress() };
+        let record = 0x31_4150u64;
+        let cases = [
+            Case {
+                slots: (0..32u32).map(|k| (k * 13 + 5) % 64).collect(),
+                offsets: (0..32u64).map(|k| (((k * 0x3_3a04 + 4 * (k % 4)) % (ARGS_BYTES - 16)) & !3) as u32).collect(),
+                base: args_va,
+            },
+            Case {
+                slots: (0..MAX_BATCH as u32).map(|k| (k * 29 + 7) % 64).collect(),
+                offsets: (0..MAX_BATCH as u32).map(|k| (k % 4) * 4).collect(),
+                base: args_va + record,
+            },
+        ];
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            args.Map(0, None, Some(&mut data)).expect("Map failed");
+            let data = data.cast::<u8>();
+            std::ptr::write_bytes(data, 0xEE, ARGS_BYTES as usize);
+            for case in &cases {
+                for &off in &case.offsets {
+                    let at = (case.base - args_va) as usize + off as usize;
+                    std::ptr::write_unaligned(data.add(at).cast::<u32>(), groups_at(at as u32));
+                }
+            }
+            args.Unmap(0, None);
+        }
+        let fill = buffer(D3D12_HEAP_TYPE_UPLOAD, OUT_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            fill.Map(0, None, Some(&mut data)).expect("Map failed");
+            std::slice::from_raw_parts_mut(data.cast::<u32>(), (OUT_BYTES / 4) as usize).fill(SENTINEL);
+            fill.Unmap(0, None);
+        }
+        let outs: Vec<ID3D12Resource> = cases
+            .iter()
+            .map(|_| buffer(D3D12_HEAP_TYPE_DEFAULT, OUT_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST))
+            .collect();
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, cases.len() as u64 * OUT_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap() };
+        for out in &outs {
+            unsafe { list.CopyBufferRegion(out, 0, &fill, 0, OUT_BYTES) };
+            transition(&list, out, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        let mut dispatches = Vec::new();
+        unsafe {
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            for (case, out) in cases.iter().zip(&outs) {
+                list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(1, case.base);
+                for chunk in (0..case.slots.len()).collect::<Vec<_>>().chunks(MAX_BATCH) {
+                    let mut c = [0u32; 4 + MAX_BATCH * 2];
+                    c[0] = chunk.len() as u32;
+                    for (n, &k) in chunk.iter().enumerate() {
+                        c[4 + n * 2] = (case.slots[k] & 0x3F) | ((MAX_PRIMS & 0x3FF) << 6) | ((CAP & 0xFFFF) << 16);
+                        c[4 + n * 2 + 1] = case.offsets[k];
+                    }
+                    list.SetComputeRoot32BitConstants(0, (4 + chunk.len() * 2) as u32, c.as_ptr().cast(), 0);
+                    list.Dispatch(1, 1, 1);
+                    dispatches.push(chunk.len());
+                }
+            }
+        }
+        assert_eq!(dispatches, [MAX_BATCH, 6, MAX_BATCH]);
+        for (i, out) in outs.iter().enumerate() {
+            transition(&list, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            unsafe { list.CopyBufferRegion(&readback, i as u64 * OUT_BYTES, out, 0, OUT_BYTES) };
+        }
+        unsafe { list.Close().unwrap() };
+        let queue: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap()
+        };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&fence, 1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().expect("PREP_FAST_BATCH device removed");
+                assert!(std::time::Instant::now() < deadline, "PREP_FAST_BATCH GPU timeout");
+                std::thread::yield_now();
+            }
+        }
+        let mut data = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut data)).unwrap() };
+        let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (cases.len() as u64 * OUT_BYTES / 4) as usize) };
+        let mut wrong = Vec::new();
+        for (i, case) in cases.iter().enumerate() {
+            for slot in 0..64u32 {
+                let s = (i * OUT_BYTES as usize + slot as usize * 64) / 4;
+                let got = &words[s..s + 9];
+                let want = match case.slots.iter().position(|&x| x == slot) {
+                    Some(k) => {
+                        let g = groups_at((case.base - args_va) as u32 + case.offsets[k]);
+                        let emitted = if g > 0 && g <= 65535 { g.min(CAP) } else { 0 };
+                        [emitted, 1, 1, SENTINEL, emitted * MAX_PRIMS * 3, 1, 0, 0, 0]
+                    }
+                    None => [SENTINEL; 9],
+                };
+                if got != want {
+                    wrong.push(format!("case {i} slot {slot}: got {got:?}, want {want:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{} PREP_FAST_BATCH slots wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
 
     #[test]
