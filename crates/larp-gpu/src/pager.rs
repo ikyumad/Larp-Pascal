@@ -325,7 +325,14 @@ fn lower_budget() {
         );
         return;
     }
-    let scale = std::env::var("LARP_STREAM_CATEGORIES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("scale"));
+    let native_pool = !matches!(
+        std::env::var("LARP_STREAM_NATIVE_POOL").ok().as_deref().map(str::trim),
+        Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+    );
+    let cat_mode = std::env::var("LARP_STREAM_CATEGORIES").ok();
+    let cat_mode = cat_mode.as_deref().map(str::trim);
+    let scale_all = cat_mode.is_some_and(|v| v.eq_ignore_ascii_case("scale"));
+    let keep_all = cat_mode.is_some_and(|v| v.eq_ignore_ascii_case("keep"));
     let mut categories = [[0u64; 2]; CATEGORIES];
     for (i, c) in categories.iter_mut().enumerate() {
         let at = (t.categories + i * 8) as *mut u64;
@@ -334,18 +341,41 @@ fn lower_budget() {
         // them before a hand-out.
         unsafe {
             c[0] = at.read_volatile();
-            c[1] = category_budget(c[0], asked, own, scale);
+            c[1] = if scale_all {
+                category_budget(c[0], asked, own, true)
+            } else if keep_all {
+                if native_pool { c[0] } else { category_budget(c[0], asked, own, false) }
+            } else if native_pool {
+                category_budget_large(c[0], asked, own)
+            } else {
+                category_budget(c[0], asked, own, false)
+            };
             if c[1] != c[0] {
                 at.write_volatile(c[1]);
             }
         }
+    }
+    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
+    if native_pool {
+        // Keep the native total pool (Vodka PR #5691): required nearby loads,
+        // map/phone opens, and scripted prestreams never hard-refuse or deadlock
+        // at +0x2279daa, while scaled large categories let RAGE's own fitter
+        // politely evict distant low-priority assets before VRAM fills.
+        tracing::info!(
+            "streamed memory: native total pool stays {} MB (LARP_STREAM_NATIVE_POOL); category target {} MB ({}), category budgets from {} MB to {} MB",
+            own >> 20,
+            asked >> 20,
+            source,
+            mb(0),
+            mb(1)
+        );
+        return;
     }
     // SAFETY: the title's pool budget, as above.
     unsafe { (t.budget as *mut u64).write_volatile(asked) };
     OWN.store(own, Relaxed);
     LOWERED.store(asked, Relaxed);
     BUDGET_FROM.store(from, Relaxed);
-    let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
         "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
@@ -354,6 +384,16 @@ fn lower_budget() {
         mb(0),
         mb(1)
     );
+}
+
+/// Scales large streaming categories (`> 32 MiB`) proportionally to `asked / own`
+/// while preserving small categories (`<= 32 MiB`: map/phone/UI) at 100%.
+fn category_budget_large(category: u64, asked: u64, own: u64) -> u64 {
+    if category <= (32 << 20) || own == 0 || asked >= own {
+        category
+    } else {
+        ((u128::from(category) * u128::from(asked) / u128::from(own)) as u64) & !0xFFFF
+    }
 }
 
 /// One of the title's category budgets (`category`) once the pool's goes
@@ -1735,6 +1775,10 @@ mod tests {
         assert_eq!(category_budget(4000 * MB, asked, own, false), asked);
         assert_eq!(category_budget(MB, asked, own, true), 512 * 1024);
         assert_eq!(category_budget(16 * MB, asked, own, true) & 0xFFFF, 0);
+        // Large categories scale while small (<= 32 MiB) stay untouched for map/UI.
+        assert_eq!(category_budget_large(16 * MB, asked, own), 16 * MB);
+        assert_eq!(category_budget_large(8 * MB, asked, own), 8 * MB);
+        assert_eq!(category_budget_large(1000 * MB, asked, own), category_budget(1000 * MB, asked, own, true));
     }
 
     #[test]
