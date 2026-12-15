@@ -59,6 +59,29 @@ unsafe extern "C" {
     ) -> HRESULT;
     fn larp_d3d12ma_bytes(heaps: *mut c_void, all: *mut u64, taken: *mut u64);
     fn larp_d3d12ma_blocks(heaps: *mut c_void, count: *mut u64, bytes: *mut u64);
+    fn larp_d3d12ma_where(
+        heaps: *mut c_void,
+        texture: *mut c_void,
+        heap: *mut u64,
+        taken: *mut u64,
+        size: *mut u64,
+    );
+    fn larp_d3d12ma_sparse(
+        heaps: *mut c_void,
+        most: u64,
+        sparse: *mut u64,
+        cap: u64,
+        count: *mut u64,
+        free: *mut u64,
+    );
+    fn larp_d3d12ma_relocate(
+        heaps: *mut c_void,
+        device: *mut c_void,
+        old: *mut c_void,
+        state: i32,
+        texture: *mut *mut c_void,
+        bytes: *mut u64,
+    ) -> HRESULT;
 }
 
 /// The size of a heap of the pools': textures of up to this are cut from
@@ -189,6 +212,11 @@ pub(crate) fn bytes() -> Option<[u64; 2]> {
 /// allocator's heaps (the rest are heaps of one texture); `None` before
 /// the first texture. A pass over the heaps: for a line, not a frame.
 pub(crate) fn blocks() -> Option<[u64; 3]> {
+    block_usage().map(|[count, pooled, all, _]| [count, pooled, all])
+}
+
+/// Same pass, including allocated bytes for compaction.
+pub(crate) fn block_usage() -> Option<[u64; 4]> {
     let allocator = ALLOCATOR.get()?.as_ref()?;
     let (mut count, mut pooled, mut all, mut taken) = (0u64, 0u64, 0u64, 0u64);
     // SAFETY: the allocator is live for the run; the out pointers are ours.
@@ -196,7 +224,58 @@ pub(crate) fn blocks() -> Option<[u64; 3]> {
         larp_d3d12ma_blocks(allocator.0, &mut count, &mut pooled);
         larp_d3d12ma_bytes(allocator.0, &mut all, &mut taken);
     }
-    Some([count, pooled, all])
+    Some([count, pooled, all, taken])
+}
+
+/// The heap `texture` was placed in, as a number (never 0); `None` for a
+/// texture with a heap of its own, or one not placed here.
+pub(crate) fn heap_of(texture: &ID3D12Resource) -> Option<u64> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let (mut heap, mut taken, mut size) = (0u64, 0u64, 0u64);
+    unsafe { larp_d3d12ma_where(allocator.0, texture.as_raw(), &mut heap, &mut taken, &mut size) };
+    (heap != 0).then_some(heap)
+}
+
+/// Sparse non-target pool heaps holding at most `most_milli` thousandths of
+/// their size (least occupied first, up to `cap`), plus free bytes elsewhere.
+pub(crate) fn sparse(most_milli: u64, cap: usize) -> Option<(Vec<u64>, u64)> {
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut heaps = vec![0u64; cap];
+    let (mut count, mut free) = (0u64, 0u64);
+    unsafe { larp_d3d12ma_sparse(allocator.0, most_milli, heaps.as_mut_ptr(), cap as u64, &mut count, &mut free) };
+    heaps.truncate(count as usize);
+    Some((heaps, free))
+}
+
+/// Relocates `old` into a denser existing heap of the same pool (in `COPY_DEST`
+/// state) without allocating a new heap.
+pub(crate) fn relocate(host: &crate::host::Host, old: &ID3D12Resource) -> Option<(ID3D12Resource, u64)> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATE_COPY_DEST;
+    let allocator = ALLOCATOR.get()?.as_ref()?;
+    let mut texture = std::ptr::null_mut();
+    let mut bytes = 0u64;
+    let made = unsafe {
+        larp_d3d12ma_relocate(
+            allocator.0,
+            host.device.as_raw(),
+            old.as_raw(),
+            D3D12_RESOURCE_STATE_COPY_DEST.0,
+            &mut texture,
+            &mut bytes,
+        )
+    };
+    if made.is_err() || texture.is_null() {
+        return None;
+    }
+    crate::made::at("texture moved to a fuller heap", bytes);
+    Some((unsafe { ID3D12Resource::from_raw(texture) }, bytes))
+}
+
+const COMPACT_SLACK_BLOCKS: u64 = 3;
+
+pub(crate) fn compaction_wanted(heaps: u64, taken: u64, block: u64, card_over: bool) -> bool {
+    let free = heaps.saturating_sub(taken);
+    block != 0 && free >= block * COMPACT_SLACK_BLOCKS && (card_over || free * 4 >= heaps)
 }
 
 #[cfg(test)]

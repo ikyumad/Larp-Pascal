@@ -294,6 +294,11 @@ fn pressure_only_default_on_for_known_small_cards() {
 }
 
 pub fn band_drop(band: u32) -> u32 {
+    // Keep nearest band (>= 3) crisp (no foreground mud/pop-in on 8 GB cards);
+    // adaptive pressure thins far/mid bands 0..=2 while LARP_COMPACT_TEXTURES reclaims VRAM.
+    if band >= 3 {
+        return texture_drop();
+    }
     texture_drop().max(adaptive_drop(PRESSURE_LEVEL.load(Relaxed) as u32, band))
 }
 
@@ -446,6 +451,10 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// before its textures and targets are on the card: the fifth is theirs.
 /// With no figures, it may. What was allowed since the frame's look is
 /// counted with the use: a load makes many copies between two looks.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    f.target().saturating_sub(256 << 20).min(f.budget / 10 * 8)
+}
+
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
     let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
@@ -572,9 +581,21 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
             mb(all.saturating_sub(pooled))
         )
     });
+    let compact = crate::mips::compacted();
+    let compact_str = if compact[0] > 0 || compact[2] > 0 {
+        format!(
+            "; texture compaction: {} moved ({} MB), {} kept dropped, {} refused",
+            compact[0],
+            mb(compact[1]),
+            compact[2],
+            compact[3]
+        )
+    } else {
+        String::new()
+    };
     format!(
         "; the card's budget: target {} of a budget of {}{}, the use {} it by {}; by class: {classes} (what no pool names \
-         is with the required){heaps}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
+         is with the required){heaps}{compact_str}; since the last line: {} of {} looks over the target, {} kept textures dropped for \
          it ({} MB), {} textures placed in a heap made past it, {} given a heap of their own; of {} streamed textures \
          placed {} on 4 KiB, {} MB less than at 64 KiB",
         mb(f.target()),

@@ -110,6 +110,13 @@ const COMPACT_FALLBACK_SIZES: &[u64] = &[2 << 20, 1 << 20, 512 << 10];
 /// meshlets so `indirect_fast_cap` does not reject indirect draws back to the slow path.
 const FAST_COMPACT_BYTES: u64 = 6 << 20;
 
+fn mesh_compact_size_for(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (1..=16).contains(&mb))
+        .map(|mb| mb << 20)
+}
+
 fn preferred_compact_size(output_size: u64, compact: bool, fast: bool) -> u64 {
     if !compact && !fast {
         64 << 10
@@ -122,6 +129,22 @@ fn preferred_compact_size(output_size: u64, compact: bool, fast: bool) -> u64 {
     } else {
         COMPACT_FALLBACK_SIZES[2]
     }
+}
+
+fn preferred_compact_size_for(
+    output_size: u64,
+    compact: bool,
+    fast: bool,
+    memory: u64,
+    custom: Option<u64>,
+) -> u64 {
+    if let Some(bytes) = custom {
+        return bytes;
+    }
+    if fast && memory != 0 && memory <= (8 << 30) && output_size <= (4 << 20) {
+        return 4 << 20;
+    }
+    preferred_compact_size(output_size, compact, fast)
 }
 
 /// One set of intermediate GPU buffers used by an emulated mesh draw.
@@ -1851,6 +1874,7 @@ fn mesh_pool_allowed(size: u64, compact_size: u64, slots: usize, memory: u64) ->
 
 fn create_buffers(h: &Host) -> Option<Buffers> {
     let custom_bytes = mesh_output_size_for(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
+    let custom_compact = mesh_compact_size_for(std::env::var("LARP_MESH_COMPACT_MB").ok().as_deref());
 
     let memory = mesh_memory_limit(h.adapter_memory(), h.video_memory_groups().map_or(0, |groups| groups[0][0]));
     let preferred_ring = mesh_ring_size(memory);
@@ -1864,9 +1888,9 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let fast = fast_enabled(h);
     let compact_on = compact_enabled();
-    let mut compact_size = preferred_compact_size(OUTPUT_FALLBACK_SIZES[0], compact_on, fast);
+    let mut compact_size = preferred_compact_size_for(OUTPUT_FALLBACK_SIZES[0], compact_on, fast, memory, custom_compact);
     'sizes: for size in candidates {
-        let preferred_compact = preferred_compact_size(size, compact_on, fast);
+        let preferred_compact = preferred_compact_size_for(size, compact_on, fast, memory, custom_compact);
         let compact_candidates: [u64; 2] = if fast && preferred_compact > COMPACT_FALLBACK_SIZES[0] {
             [preferred_compact, COMPACT_FALLBACK_SIZES[0]]
         } else {
@@ -2734,6 +2758,9 @@ mod tests {
         let fast_compact = preferred_compact_size(8 << 20, false, true);
         assert_eq!(fast_index_capacity(fast_compact, 128, MAX_GROUP_CAP), MAX_GROUP_CAP);
         assert_eq!(indirect_fast_cap(MAX_GROUP_CAP, fast_index_capacity(fast_compact, 128, MAX_GROUP_CAP)), Some(MAX_GROUP_CAP));
+        assert_eq!(preferred_compact_size_for(4 << 20, false, true, 8 << 30, None), 4 << 20);
+        assert_eq!(preferred_compact_size_for(4 << 20, false, true, 12 << 30, None), FAST_COMPACT_BYTES);
+        assert_eq!(preferred_compact_size_for(4 << 20, false, true, 8 << 30, Some(3 << 20)), 3 << 20);
     }
 
     #[test]

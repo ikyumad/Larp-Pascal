@@ -226,9 +226,9 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1726,10 +1726,35 @@ impl Store {
         }
     }
 
+    /// The kept textures `which` picks leave the store (counted, as
+    /// [`Store::drop_oldest`]'s): how many.
+    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let picked: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = 0;
+        for since in picked {
+            if let Some(name) = self.kept.remove(&since) {
+                self.drop_named(frame, name);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_named(frame, name)
+    }
+
+    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
+    /// (counted): its bytes.
+    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1808,19 +1833,131 @@ pub(crate) fn kept_bytes() -> u64 {
     with_mips(|m| m.store.kept_bytes)
 }
 
-/// The latest title frame checked by a submission, plus one. Zero means
-/// no submission has checked the store yet.
-static SUBMISSION_TRIMMED: AtomicU64 = AtomicU64::new(0);
-
-/// Check the store at the first submission of each title frame. New kept
-/// textures enforce the same limit in `Store::release`. The caller holds
-/// the host submission lock, so repeated submissions take the fast path.
+/// Check the store and compact fragmented texture heaps at most once per
+/// title frame (`Host::mips_send`).
 pub(crate) fn submission() {
-    if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
-        trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
+    maintenance::submit(crate::frame::current());
+}
+
+mod maintenance;
+
+/// Never queue the submission behind a storage worker just to trim the
+/// kept-mip cache; a later split submission can retry this frame.
+fn try_trim(mips: &Mutex<Option<Mips>>, last: &AtomicU64, frame: u64) -> bool {
+    if last.load(Relaxed) == frame {
+        return false;
+    }
+    let mut guard = match mips.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return false,
+    };
+    if last.swap(frame, Relaxed) == frame {
+        return false;
+    }
+    if let Some(m) = guard.as_mut() {
+        m.store.trim();
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Compaction (LarpCity PR #5691 / VODKA #947 & #1008).
+
+/// The most bytes and textures moved at one look.
+const COMPACT_MOST_BYTES: u64 = 32 << 20;
+const COMPACT_MOST_TEXTURES: usize = 48;
+/// The most sparse heaps looked at, and what a heap holds at most to be one
+/// (thousandths of its size).
+const COMPACT_HEAPS: usize = 64;
+const SPARSE_MILLI: u64 = 500;
+/// Relocations refused in a look before it ends (no room in fuller heaps).
+const COMPACT_MOST_REFUSED: u32 = 4;
+
+/// Since the start: textures moved and their bytes, kept ones dropped from
+/// sparse heaps, moves refused.
+static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactionMode {
+    Off,
+    UnderPressure,
+    Always,
+}
+
+fn compaction_mode(value: Option<&str>) -> CompactionMode {
+    match value {
+        Some("0") => CompactionMode::Off,
+        Some(v) if v.trim().eq_ignore_ascii_case("always") => CompactionMode::Always,
+        _ => CompactionMode::UnderPressure,
     }
 }
 
+/// The subresources of a texture of `desc` with one plane; none for a format
+/// of several planes (depth with stencil, video).
+fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels) * slices)
+}
+
+fn current_compaction_mode() -> CompactionMode {
+    static MODE: OnceLock<CompactionMode> = OnceLock::new();
+    *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
+}
+
+/// Check pressure first and sample fragmentation without holding the handles lock.
+fn sparse_heaps() -> Option<Vec<u64>> {
+    let always = match current_compaction_mode() {
+        CompactionMode::Off => return None,
+        CompactionMode::UnderPressure => false,
+        CompactionMode::Always => true,
+    };
+    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let card_over = compaction_pressure(figures, always)?;
+    let [_, pooled, all, taken_all] = crate::texheap::block_usage()?;
+    let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
+    if !crate::texheap::compaction_wanted(pooled, taken, crate::texheap::block_size(), card_over) {
+        return None;
+    }
+    let (sparse, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    (!sparse.is_empty() && free > 0).then_some(sparse)
+}
+
+fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
+    match figures {
+        Some((f, threshold)) if always || f.used > threshold => Some(f.used > f.target()),
+        _ if always => Some(false),
+        _ => None,
+    }
+}
+
+/// Compaction totals since start (`crate::cardmem`):
+/// textures moved, their bytes, kept textures dropped from sparse heaps,
+/// moves refused for room.
+pub(crate) fn compacted() -> [u64; 4] {
+    std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+#[cfg(test)]
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
     trimmed: &AtomicU64,
@@ -1963,6 +2100,12 @@ struct Loading {
     /// upload and exchange (its texture is in its resting state from then).
     unsent: Option<Unsent>,
     sent: bool,
+    /// Incremented whenever a resource object is created at this loaded handle,
+    /// so compaction rejects transient object usage between candidate scan and publish.
+    row_epoch: u64,
+    /// The last `Hosted` texture whose upload/relocation copy has been sent on
+    /// the graphics queue, safe for `level_image` GPU readback.
+    readback_hosted: Option<Arc<Hosted>>,
 }
 
 /// A loaded handle's upload memory, kept until its upload is on the queue.
@@ -2030,7 +2173,16 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
-        loaded: Some(Box::new(Loading { field: false, told: false, objects: 0, row_prefix, unsent: None, sent: false })),
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            row_prefix,
+            unsent: None,
+            sent: false,
+            row_epoch: 0,
+            readback_hosted: None,
+        })),
     };
     let mut ops = Vec::new();
     match (&shape, &hosted) {
@@ -2207,6 +2359,7 @@ pub(crate) fn object_asked(handle: u64, words: &[u32; 14], layout: u32) -> AtHan
                     && let Some(l) = r.loaded.as_mut()
                 {
                     l.row_prefix = None;
+                    l.row_epoch += 1;
                 }
             });
             add(OBJECTS_MADE, 1);
@@ -2325,6 +2478,7 @@ pub(crate) fn sent(handle: u64) {
         {
             l.unsent = None;
             l.sent = true;
+            l.readback_hosted = r.shown.as_ref().map(|(_, _, h)| h.clone());
         }
     });
 }
@@ -2390,7 +2544,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
                 add(IMAGES_UPLOAD, 1);
                 Some(Got::Image(plan.image(bytes)))
             }
-            None if l.sent => Some(Got::Card(hosted, plan)),
+            None if l.sent => Some(Got::Card(l.readback_hosted.clone().unwrap_or(hosted), plan)),
             None => {
                 premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it had no upload memory"));
                 None

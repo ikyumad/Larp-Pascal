@@ -13,10 +13,14 @@ pub struct CacheKey(blake3::Hash);
 
 impl CacheKey {
     pub fn new(converter: &dyn Converter, input: &[u8]) -> Self {
+        Self::for_version(converter.id(), converter.version(), input)
+    }
+
+    pub fn for_version(id: &str, version: u32, input: &[u8]) -> Self {
         let mut h = blake3::Hasher::new();
-        h.update(converter.id().as_bytes());
+        h.update(id.as_bytes());
         h.update(&[0]);
-        h.update(&converter.version().to_le_bytes());
+        h.update(&version.to_le_bytes());
         h.update(input);
         CacheKey(h.finalize())
     }

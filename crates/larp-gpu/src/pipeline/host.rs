@@ -763,6 +763,10 @@ impl HostPipeline {
         for &(s, _, quad) in &stages {
             translation(s, quad)?;
         }
+        let mut dxils = Vec::with_capacity(stages.len());
+        for &(s, _, quad) in &stages {
+            dxils.push(s.dxil_bytes(quad)?);
+        }
         let host = host()?;
         // The adapter does not change for the process: ask DXGI once, not
         // once per pipeline.
@@ -955,9 +959,10 @@ impl HostPipeline {
                     return None;
                 }
             };
+            let ms_dxil = &dxils[0];
             let cs_code = D3D12_SHADER_BYTECODE {
-                pShaderBytecode: ms_translated.host.dxil.as_ptr().cast(),
-                BytecodeLength: ms_translated.host.dxil.len(),
+                pShaderBytecode: ms_dxil.as_ptr().cast(),
+                BytecodeLength: ms_dxil.len(),
             };
             let cs_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: borrowed pointer never released by desc.
@@ -965,7 +970,7 @@ impl HostPipeline {
                 CS: cs_code,
                 ..Default::default()
             };
-            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[&ms_translated.host.dxil], "");
+            let cs_name = super::blobs::name("mesh-emu-cs", &cs_root_blob, &[&ms_dxil[..]], "");
             let cs_pso = match super::blobs::pipeline(&cs_name, "mesh-emu-cs", |cached| unsafe {
                 host.device.CreateComputePipelineState(&*with_cached(&cs_desc, cached, |d, c| d.CachedPSO = c))
             }) {
@@ -981,8 +986,7 @@ impl HostPipeline {
             crate::host::name(&cs_pso, || format!("mesh-emu-cs {shaders:?}"));
 
             // 2. Unpack vertex shader (`vs_6_6`) matched to the title's PS (if any).
-            let ps_translated = stages.get(1).and_then(|&(s, _, sq)| translation(s, sq));
-            let ps_dxil = ps_translated.map(|t| t.host.dxil.as_slice());
+            let ps_dxil = dxils.get(1).map(|d| &d[..]);
             let unpack_vs = match larp_shader::emit::unpack_vertex_shader(&emu_meta, ps_dxil) {
                 Ok(vs) => vs,
                 Err(e) => {
@@ -1466,17 +1470,14 @@ impl HostPipeline {
         // Only names the cached blobs from here on.
         root_blob.extend(places);
         let code = |i: usize| {
-            stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
-                D3D12_SHADER_BYTECODE::default(),
-                |t| D3D12_SHADER_BYTECODE {
-                    pShaderBytecode: t.host.dxil.as_ptr().cast(),
-                    BytecodeLength: t.host.dxil.len(),
-                },
-            )
+            dxils.get(i).map_or(D3D12_SHADER_BYTECODE::default(), |d| D3D12_SHADER_BYTECODE {
+                pShaderBytecode: d.as_ptr().cast(),
+                BytecodeLength: d.len(),
+            })
         };
         // The same code as bytes for the pipeline's name on disk, borrowed
         // (a stage's DXIL runs to hundreds of kilobytes).
-        let dxil = |i: usize| code_slice(stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)));
+        let dxil = |i: usize| -> &[u8] { dxils.get(i).map_or(&[], |d| &d[..]) };
         if compute.is_some() {
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
@@ -1591,23 +1592,23 @@ impl HostPipeline {
         // fall back on what `draw` does for rectangles.
         let mut rect_gs = None;
         if g.topology.0 == RECTANGLES {
-            let ps = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad));
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::rect_list_gs(vs, ps.map(|t| &t.host.dxil[..])) {
+            let vs = &dxils[0];
+            let ps = dxils.get(1).map(|d| &d[..]);
+            match larp_shader::emit::rect_list_gs(vs, ps) {
                 Ok(gs) => rect_gs = Some(gs),
                 Err(e) => tracing::warn!(error = %e, ?shaders, "rectangle geometry stage: not made, the draws fall back"),
             }
         }
         let mut bary_gs = None;
-        if let Some(ps) = stages.get(1).and_then(|&(s, _, quad)| translation(s, quad))
-            && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
+        if let Some(ps) = dxils.get(1).map(|d| &d[..])
+            && larp_shader::emit::reads_emulated_barycentrics(ps)
         {
             if rect_gs.is_some() || !(g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS) {
                 tracing::warn!(?shaders, "emulated barycentrics require a triangle pipeline");
                 return None;
             }
-            let vs = &stages[0].0.translated()?.host.dxil;
-            match larp_shader::emit::barycentric_gs(vs, &ps.host.dxil) {
+            let vs = &dxils[0];
+            match larp_shader::emit::barycentric_gs(vs, ps) {
                 Ok(gs) => bary_gs = Some(gs),
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "barycentric geometry stage refused");
@@ -1991,13 +1992,6 @@ fn mesh_pipeline(
     }
 }
 
-/// The bytes of a stage's shader code, borrowed from its translation (none
-/// for an absent stage): what [`HostPipeline::new`]'s `code` points the
-/// description at.
-fn code_slice(t: Option<&Translated>) -> &[u8] {
-    t.map_or(&[], |t| &t.host.dxil[..])
-}
-
 fn user_data_param(dwords: u32, visibility: D3D12_SHADER_VISIBILITY) -> D3D12_ROOT_PARAMETER1 {
     D3D12_ROOT_PARAMETER1 {
         ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
@@ -2263,7 +2257,6 @@ mod cache_tests {
                 super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
-        assert!(code_slice(None).is_empty());
     }
 
     /// A serialized root signature with `constants` root constants.

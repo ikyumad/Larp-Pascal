@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use larp_pipeline::{Cache, Converter};
+use larp_pipeline::{Cache, CacheKey, Converter};
 use larp_shader::emit::{HostShader, MeshEmu, MeshOutput, StaticSampler, UserData};
 use larp_shader::resource::RootIndexedView;
 use larp_shader::{HwStage, RootType};
@@ -140,6 +140,23 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
 pub(crate) fn host_shader_quad_masked(container: &[u8]) -> Result<HostShader, String> {
     let translate = |c: &[u8]| larp_shader::emit::translate_quad_masked(c).map_err(|e| e.to_string());
     translation(container, "shader-quad-mask.dxil", translate)
+}
+
+/// Reads a previously cached translated DXIL blob directly from disk without
+/// translating or mutating cache counters (used to reload DXIL shed by
+/// `LARP_SHED_DXIL`).
+pub(crate) fn cached_dxil(container: &[u8], quad: bool) -> Option<Vec<u8>> {
+    let cache = CACHE.get()?;
+    let id = if quad { "shader-quad-mask.dxil" } else { "shader.dxil" };
+    let build = build();
+    let wave32 = larp_shader::emit::host_uses_wave32();
+    let diagnostics = larp_shader::emit::differs_by_diagnostics(container);
+    let rules = larp_shader::emit::rules_for(container);
+    let input = [&build[..], &[u8::from(wave32)], &[u8::from(diagnostics)], &rules[..], container].concat();
+    let key = CacheKey::for_version(id, 2, &input);
+    let path = cache.path_for(&key);
+    let bytes = std::fs::read(&path).ok()?;
+    decode(&bytes).map(|shader| shader.dxil)
 }
 
 fn translation(
