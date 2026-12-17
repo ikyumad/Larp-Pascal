@@ -1117,6 +1117,9 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             None
         }
         1 => {
+            // An aliasing barrier: no depth texture's twins are known to
+            // hold what it does any more (`LARP_TWIN_KEEP`).
+            list.twin_forget(None);
             let first = if b.first.is_null() {
                 b.first
             } else {
