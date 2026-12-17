@@ -172,6 +172,34 @@ mod tests {
         bytes
     }
 
+    /// The runtime `larp` runs on, then the request for GPU upload heaps on
+    /// Windows before 24H2 (`larp_gpu::uploadheaps::opt_in`), as in `main`;
+    /// then, where the device offers the heaps, a committed buffer and a
+    /// placed one in them, written through their mapping and read back by
+    /// the GPU. The Agility SDK's runtime is the one in `D3D12\` beside this
+    /// test's program (none there: Windows' own, as `choose` falls back).
+    /// `LARP_TEST_EXPECT_GPU_UPLOAD=1`: a device without the heaps fails.
+    #[test]
+    fn gpu_upload_heaps_through_the_runtime_path_hold_what_the_cpu_wrote() {
+        use larp_gpu::uploadheaps::{RoundTrip, opt_in, round_trip, windows_build};
+        choose();
+        let asked = opt_in();
+        let found = round_trip();
+        eprintln!(
+            "Windows build {}, SDK version {}, request {asked:?}: GPU upload heaps {found:?}",
+            windows_build(),
+            D3D12SDKVersion.load(Ordering::Relaxed)
+        );
+        match found {
+            Ok(RoundTrip::Checked { .. }) => {}
+            Ok(RoundTrip::NoDevice | RoundTrip::Unavailable) => assert!(
+                std::env::var("LARP_TEST_EXPECT_GPU_UPLOAD").map_or(true, |v| v.trim() != "1"),
+                "LARP_TEST_EXPECT_GPU_UPLOAD=1 and no GPU upload heaps: {found:?}"
+            ),
+            Err(e) => panic!("GPU upload heaps offered, and the check failed: {e}"),
+        }
+    }
+
     #[test]
     fn agility_runtimes_are_read_by_their_file_version() {
         assert_eq!(agility_version(&fixed(1, 620)), Some(620));

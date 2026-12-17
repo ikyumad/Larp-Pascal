@@ -222,6 +222,11 @@ struct Feed {
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
     cards_own: Vec<(usize, usize)>,
+    /// The card buffer's first byte as the CPU maps it, where it lies in card
+    /// memory the CPU maps (`Shadow::fed_mapped`, `LARP_FED_MAPPED`): an
+    /// announcement's bytes go there at once, and no copy is queued. 0: fed
+    /// by copies. (LumeGX-RDNA1, GPL-3.)
+    mapped: usize,
     /// The heap's named parts ([`regions`]), for the check's report.
     #[cfg(feature = "diagnostics")]
     regions: Vec<Region>,
@@ -240,6 +245,7 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     queued: Vec::new(),
     staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
     cards_own: Vec::new(),
+    mapped: 0,
     #[cfg(feature = "diagnostics")]
     regions: Vec::new(),
     #[cfg(feature = "diagnostics")]
@@ -385,7 +391,26 @@ impl Feed {
     /// first; what of it is not used stays there for the caller to drop
     /// with the lock let go. `Err`: the range needs upload memory not yet
     /// made, and nothing was taken or queued.
+    ///
+    /// Where the card buffer is mapped ([`Feed::mapped`]), the bytes go
+    /// straight into it and nothing is queued (from LumeGX-RDNA1, GPL-3).
     fn queue(&mut self, start: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<(), Want> {
+        if self.mapped != 0 {
+            // Straight into the card buffer (card memory the CPU maps): no upload memory, no copy.
+            let into = (self.mapped + (from - start)) as *mut u8;
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut self.model {
+                let beside = &mut model[from - start..to - start];
+                take(from, beside.as_mut_ptr(), to - from);
+                // SAFETY: `into` is the mapped card buffer's range for `[from, to)`, apart from the model.
+                unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), into, to - from) };
+                written_through();
+                return Ok(());
+            }
+            take(from, into, to - from);
+            written_through();
+            return Ok(());
+        }
         let len = (to - from) as u64;
         let Piece { buffer, offset, data, arena } = self.staging.cut_from(len, made)?;
         // With the check: taken into the model, and from there into the
@@ -404,6 +429,20 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+}
+
+/// Bytes went straight into the mapped card buffer: the CPU's write-combined
+/// stores are drained before the feed's lock is let go, so that a submission
+/// made after the announcement sees them (a store fence: write-combined
+/// stores are not ordered by the lock alone). From LumeGX-RDNA1 (GPL-3).
+fn written_through() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: a plain store fence; SSE is in every x86-64 CPU.
+    unsafe {
+        std::arch::x86_64::_mm_sfence()
+    };
+    #[cfg(not(target_arch = "x86_64"))]
+    std::sync::atomic::fence(Ordering::SeqCst);
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -436,6 +475,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
+        feed.mapped = shadow.fed_mapped().map_or(0, |m| m as usize);
         if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
@@ -462,16 +502,24 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
             );
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        let mapped = feed.mapped != 0;
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in card memory the CPU maps, written from title \
+                 memory at the title's announcements (LARP_FED_MAPPED); no copies, nothing compared, nothing fetched back"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }

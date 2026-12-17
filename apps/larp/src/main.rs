@@ -234,6 +234,9 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
 fn main() -> Result<()> {
     agility::choose();
     larp_core::logging::init();
+    // Before any D3D12 device (the request removes devices made before it),
+    // after the runtime's version is chosen.
+    larp_gpu::uploadheaps::opt_in();
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();
     let cli = Cli::parse();
