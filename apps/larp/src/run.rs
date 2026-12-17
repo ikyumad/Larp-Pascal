@@ -256,6 +256,8 @@ pub fn run(
     larp_hle::phaseprobe::init();
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // `LARP_SAMPLE`: where the processor's time goes, sampled (any build).
+    larp_loader::sample_on_schedule();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
