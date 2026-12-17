@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 40] = [
+const RUNTIME_ONLY: [&str; 41] = [
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -92,6 +92,7 @@ const RUNTIME_ONLY: [&str; 40] = [
     "LARP_PHASE_LOG",
     "LARP_FLIGHT_RECORDER",
     "LARP_FLIGHT_RECORDER_MS",
+    "LARP_ALIAS_CLEAR_UAV",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -799,6 +800,8 @@ mod tests {
             ("LARP_FLIGHT_RECORDER", "1"),
             ("LARP_FLIGHT_RECORDER", "C:\\logs\\flight.csv"),
             ("LARP_FLIGHT_RECORDER_MS", "100"),
+            ("LARP_ALIAS_CLEAR_UAV", "0"),
+            ("LARP_ALIAS_CLEAR_UAV", "all"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

@@ -13485,6 +13485,13 @@ impl HostList {
     /// list holds the state of the pass that draws a depth plane's twin
     /// into the plane ([`HostList::twin_out`]), which the caller replaces
     /// with the title's.
+    /// A pass of ours set descriptor heaps of its own on the list
+    /// (`crate::barriers`' clears of pooled textures): the next draw or
+    /// dispatch sets the title's state again before it sets anything.
+    pub(crate) fn note_pass_state_left(&self) {
+        self.pass_state.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn has_pass_state_left(&self) -> bool {
         self.pass_state.load(Ordering::Relaxed)
     }
