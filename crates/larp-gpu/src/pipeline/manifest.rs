@@ -51,8 +51,9 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 36] = [
+const RUNTIME_ONLY: [&str; 37] = [
 const RUNTIME_ONLY: [&str; 30] = [
+const RUNTIME_ONLY: [&str; 31] = [
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -75,6 +76,7 @@ const RUNTIME_ONLY: [&str; 30] = [
     "LARP_STACKS",
     "LARP_STACKS_AT_KILL",
     "LARP_SAMPLE",
+    "LARP_RECORD_TIMES",
     "LARP_TITLE_WATCHDOG",
     "LARP_FOCUS_MASK_CLEAR",
     "LARP_MESH_ROOT_DELTA",
@@ -760,6 +762,7 @@ mod tests {
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
         for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_PHASE_LOG", "phase.csv"), ("LARP_FLIGHT_RECORDER", "1"), ("LARP_FLIGHT_RECORDER_MS", "150")] {
         for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_SAMPLE", "600,20"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_SAMPLE", "600,20"), ("LARP_RECORD_TIMES", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
@@ -787,6 +790,7 @@ mod tests {
             ("LARP_STACKS", "10,60"),
             ("LARP_STACKS_AT_KILL", "1"),
             ("LARP_SAMPLE", "600,20,2"),
+            ("LARP_RECORD_TIMES", "1"),
             ("LARP_TITLE_WATCHDOG", "0"),
             ("LARP_BCPACK_AVX2", "1"),
             ("LARP_MIPS_PRECREATE", "1"),

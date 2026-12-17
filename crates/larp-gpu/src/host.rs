@@ -12640,7 +12640,7 @@ impl HostList {
             )
         };
         if !items.is_empty() || !tail.is_empty() {
-            crate::mesh_emu::flush_batch(self, &items, &tail);
+            crate::recordtimes::timed(crate::recordtimes::MESH_FLUSH, || crate::mesh_emu::flush_batch(self, &items, &tail));
             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
         }
         items.clear();
@@ -16000,6 +16000,7 @@ impl Meter {
         let dropped = crate::draw::take_dropped() as f64 / frames;
         self.plots.taken(&TAKEN_EACH_SECOND);
         let indirect = crate::list::take_indirect() as f64 / frames;
+        crate::recordtimes::report(frames, elapsed.as_secs_f64());
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
         let mesh_groups = MESH_GROUPS[1].swap(0, Ordering::Relaxed) as f64 / frames;
         let [spent, full] = [0, 1].map(|i| BUDGET_SPENT[i].swap(0, Ordering::Relaxed));
