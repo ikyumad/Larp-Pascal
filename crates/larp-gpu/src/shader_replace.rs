@@ -201,6 +201,12 @@ pub(crate) fn identity() -> [u8; 32] {
         hash.update(hash_name.as_bytes());
         hash.update(&[0]);
     }
+    // The LumeGX-RDNA1 replacements `LARP_LUMEGX_REPLACE` turns on (`read` leaves out the others).
+    hash.update(b"lumegx");
+    for (hash_name, _) in lumegx().on.iter() {
+        hash.update(hash_name.as_bytes());
+        hash.update(&[0]);
+    }
     match FOLDER.get() {
         None => {
             hash.update(b"unopened");
@@ -282,6 +288,89 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
             | "f22a76fcb967ee59"
             | "f607780aa8e502d0"
     )
+}
+
+/// Replacements ported from LumeGX-RDNA1 (https://github.com/gabztoo/LumeGX-RDNA1, d9b9e5e,
+/// shaders/replace: CHANGELOG.md "Composite replaced", "Deferred lighting replaced", "Cloth lighting and
+/// shadow masks replaced", "Exposure histogram replaced"), GPL-3.0-or-later. Each is used only when
+/// `LARP_LUMEGX_REPLACE` names it ([`lumegx_from`]): with the variable unset the folder's files for
+/// these programs are left out as if absent, so a package that carries them runs every one of them as
+/// translated, as before they were added.
+const LUMEGX: [(&str, &str); 8] = [
+    // PS_CompositeNMB, the full-screen composite (tone curve, LUTs, bloom, vignette).
+    ("6318f669e4f17d65", "pixel"),
+    // The auto-exposure luminance histogram.
+    ("fd46520032208bed", "compute"),
+    // TL_PS_NoDir_PBR_MATERIAL_STANDARD, clustered deferred lighting without the sun.
+    ("48e74d16cbfa45e3", "pixel"),
+    // TL_PS_PBR_MATERIAL_STANDARD, clustered deferred lighting with the sun.
+    ("1cd9bc634417a981", "pixel"),
+    // TL_PS_NoDir_PBR_MATERIAL_SHEEN, cloth lighting without the sun.
+    ("21e71a8255a23fba", "pixel"),
+    // TL_PS_PBR_MATERIAL_SHEEN, cloth lighting with the sun.
+    ("78a7a69c077ecfdc", "pixel"),
+    // Local-light shadow masks, checkerboard, pixels without hair.
+    ("5cf00dc39042edaf", "compute"),
+    // Local-light shadow masks, pixels with hair.
+    ("0a5ecfee6b79e13b", "compute"),
+];
+
+/// What `LARP_LUMEGX_REPLACE` turns on.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LumeGx {
+    /// Whether the variable is set at all (the startup line is written only then).
+    set: bool,
+    /// The [`LUMEGX`] entries turned on, in that table's order.
+    on: Vec<(&'static str, &'static str)>,
+    /// The words of the value that name none of them.
+    unknown: Vec<String>,
+}
+
+/// Reads a `LARP_LUMEGX_REPLACE` value: unset, empty, `0`, `off` or `none` turns none of
+/// [`LUMEGX`] on; `1`, `on` or `all` every one; otherwise the program hashes it lists (16 hex
+/// digits, separated by commas, semicolons or spaces) those, for an A/B of one program at a time.
+fn lumegx_from(value: Option<&str>) -> LumeGx {
+    let Some(value) = value else {
+        return LumeGx::default();
+    };
+    let mut out = LumeGx { set: true, ..LumeGx::default() };
+    let words: Vec<String> = value
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(|w| w.trim_matches('"').to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.iter().any(|w| matches!(w.as_str(), "1" | "on" | "all")) {
+        out.on = LUMEGX.to_vec();
+        out.unknown = words.into_iter().filter(|w| !matches!(w.as_str(), "1" | "on" | "all")).collect();
+        return out;
+    }
+    for word in words {
+        if matches!(word.as_str(), "0" | "off" | "none") {
+            continue;
+        }
+        match LUMEGX.iter().find(|(hash, _)| *hash == word) {
+            Some(entry) if !out.on.contains(entry) => out.on.push(*entry),
+            Some(_) => {}
+            None => out.unknown.push(word),
+        }
+    }
+    out.on.sort_by_key(|entry| LUMEGX.iter().position(|e| e == entry));
+    out
+}
+
+/// `LARP_LUMEGX_REPLACE`, read once.
+fn lumegx() -> &'static LumeGx {
+    static ON: OnceLock<LumeGx> = OnceLock::new();
+    ON.get_or_init(|| lumegx_from(std::env::var("LARP_LUMEGX_REPLACE").ok().as_deref()))
+}
+
+/// Whether the folder's file `name` is for a program of [`LUMEGX`] that `on` does not turn on:
+/// such a file is left out, with any `.views`, `.interface` and heap variant of it.
+fn lumegx_left_out(name: &str, on: &[(&str, &str)]) -> bool {
+    let Some((hash, _)) = name.split_once('.') else {
+        return false;
+    };
+    LUMEGX.iter().any(|(h, _)| *h == hash) && !on.iter().any(|(h, _)| *h == hash)
 }
 
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
@@ -464,9 +553,10 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
     let entries = std::fs::read_dir(dir)
         .map_err(|e| format!("the replacement shaders' folder {} cannot be read: {e}", dir.display()))?;
     let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+    let lumegx = lumegx();
     paths.retain(|path| {
         let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
-        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash))
+        !name.split_once('.').is_some_and(|(hash, _)| native.contains(hash)) && !lumegx_left_out(name, &lumegx.on)
     });
     paths.sort();
     // The names as this pass saw them, for the warning below (no second listing).
@@ -547,6 +637,20 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
+    if lumegx.set {
+        let list = |entries: &mut dyn Iterator<Item = &(&str, &str)>| {
+            let names: Vec<String> = entries.map(|(hash, stage)| format!("{hash}.{stage}")).collect();
+            if names.is_empty() { "none".to_owned() } else { names.join(",") }
+        };
+        let missing = list(&mut lumegx.on.iter().filter(|(hash, stage)| !files.contains_key(&((*hash).to_owned(), *stage))));
+        tracing::info!(
+            active = %list(&mut lumegx.on.iter().filter(|(hash, stage)| files.contains_key(&((*hash).to_owned(), *stage)))),
+            missing = %missing,
+            off = %list(&mut LUMEGX.iter().filter(|entry| !lumegx.on.contains(entry))),
+            unknown = %if lumegx.unknown.is_empty() { "none".to_owned() } else { lumegx.unknown.join(",") },
+            "shader replacements: LumeGX-RDNA1 opt-in (LARP_LUMEGX_REPLACE): active are used, missing have no usable file in the folder"
+        );
+    }
     if let Some(why) = nothing_usable(files.len(), &names) {
         tracing::warn!(folder = %dir.display(), "shader replacements: {why}");
     }
@@ -1583,5 +1687,61 @@ mod env_tests {
         // Only spaces or quotes: as if unset, the default folders are looked for.
         assert_eq!(named_folder(OsStr::new("  ")), None);
         assert_eq!(named_folder(OsStr::new(r#""""#)), None);
+    }
+
+    #[test]
+    fn lumegx_replacements_are_off_unless_named() {
+        use super::{LUMEGX, lumegx_from};
+        let hashes = |value: Option<&str>| -> Vec<&str> { lumegx_from(value).on.iter().map(|(h, _)| *h).collect() };
+        // Unset, empty and the off words: none, and only unset counts as not set.
+        assert_eq!(lumegx_from(None), Default::default());
+        assert!(!lumegx_from(None).set);
+        for off in ["", " ", "0", "off", "OFF", "none", "\"0\""] {
+            let read = lumegx_from(Some(off));
+            assert!(read.set && read.on.is_empty() && read.unknown.is_empty(), "{off:?}");
+        }
+        // Every one, in the table's order.
+        let all: Vec<&str> = LUMEGX.iter().map(|(h, _)| *h).collect();
+        for on in ["1", "on", "ALL", " all ", "\"1\""] {
+            assert_eq!(hashes(Some(on)), all, "{on:?}");
+        }
+        // Some: any separator, any case, duplicates once, the table's order.
+        assert_eq!(
+            hashes(Some("5CF00DC39042EDAF, 6318f669e4f17d65;6318f669e4f17d65")),
+            ["6318f669e4f17d65", "5cf00dc39042edaf"]
+        );
+        assert_eq!(hashes(Some("fd46520032208bed 48e74d16cbfa45e3")), ["fd46520032208bed", "48e74d16cbfa45e3"]);
+        // A hash of no LumeGX replacement (191ecaed66eea3b1 is ours) turns nothing on and is reported.
+        let read = lumegx_from(Some("191ecaed66eea3b1,1cd9bc634417a981,bogus"));
+        assert_eq!(read.on, [("1cd9bc634417a981", "pixel")]);
+        assert_eq!(read.unknown, ["191ecaed66eea3b1", "bogus"]);
+    }
+
+    #[test]
+    fn a_lumegx_file_is_left_out_unless_its_program_is_on() {
+        use super::{LUMEGX, lumegx_from, lumegx_left_out};
+        let none = lumegx_from(None).on;
+        let some = lumegx_from(Some("21e71a8255a23fba")).on;
+        let all = lumegx_from(Some("1")).on;
+        for (hash, stage) in LUMEGX {
+            for suffix in ["dxil", "views", "interface"] {
+                let name = format!("{hash}.{stage}.{suffix}");
+                assert!(lumegx_left_out(&name, &none), "{name}");
+                assert!(!lumegx_left_out(&name, &all), "{name}");
+                assert_eq!(lumegx_left_out(&name, &some), hash != "21e71a8255a23fba", "{name}");
+            }
+        }
+        // Every other replacement stays whatever the variable says.
+        for name in ["191ecaed66eea3b1.compute.dxil", "07c93bfb77fecebb.compute.interface", "README.md", "x"] {
+            assert!(!lumegx_left_out(name, &none) && !lumegx_left_out(name, &all), "{name}");
+        }
+    }
+
+    #[test]
+    fn every_lumegx_source_is_in_shaders_replace() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        for (hash, stage) in super::LUMEGX {
+            assert!(dir.join(format!("{hash}.{stage}.hlsl")).is_file(), "{hash}.{stage}.hlsl");
+        }
     }
 }

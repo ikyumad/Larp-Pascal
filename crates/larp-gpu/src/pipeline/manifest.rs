@@ -811,7 +811,10 @@ mod tests {
     /// shader replacements, or the blobs' own switch.
     #[test]
     fn runtime_knobs_never_name_a_description_input() {
-        let inputs = larp_shader::SWITCHES.iter().copied().chain(["LARP_SHADER_REPLACE", "LARP_PIPELINE_BLOBS"]);
+        let inputs = larp_shader::SWITCHES
+            .iter()
+            .copied()
+            .chain(["LARP_SHADER_REPLACE", "LARP_LUMEGX_REPLACE", "LARP_PIPELINE_BLOBS"]);
         for input in inputs {
             assert!(affects_blobs(OsStr::new(input)), "{input} is left out of the identity");
             assert!(!RUNTIME_ONLY.contains(&input), "{input} is listed as runtime-only");
@@ -850,6 +853,22 @@ mod tests {
         let mut replaced = base.clone();
         replaced.env.extend(blob_env([(OsString::from("LARP_SHADER_REPLACE"), OsString::from("D:\\r"))].into_iter()));
         assert!(decode(&bytes, &replaced.identity()).is_none());
+    }
+
+    /// `LARP_LUMEGX_REPLACE` picks which compiled code a program gets
+    /// (`crate::shader_replace::LUMEGX`): turning it on, or naming other
+    /// programs, must not reuse a manifest written with another choice.
+    #[test]
+    fn choosing_lumegx_replacements_makes_another_manifest() {
+        let base = parts();
+        let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
+        let mut seen = std::collections::HashSet::from([base.identity()]);
+        for value in ["1", "0", "6318f669e4f17d65", "6318f669e4f17d65,5cf00dc39042edaf"] {
+            let mut chosen = base.clone();
+            chosen.env.extend(blob_env([(OsString::from("LARP_LUMEGX_REPLACE"), OsString::from(value))].into_iter()));
+            assert!(decode(&bytes, &chosen.identity()).is_none(), "LARP_LUMEGX_REPLACE={value} reused the manifest");
+            assert!(seen.insert(chosen.identity()), "LARP_LUMEGX_REPLACE={value}");
+        }
     }
 
     fn name(n: u8) -> [u8; 16] {
