@@ -23,6 +23,8 @@
 //!   where Windows itself offers them, off where only [`opt_in`] made them
 //!   available (those paths never ran there: kept off until an A/B shows
 //!   them clean and not slower).
+//! - `LARP_FED_MAPPED=1`: the fed graphics heap in such a heap too
+//!   (`crate::heapfeed`; off unless asked, and only with the paths on).
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -166,6 +168,25 @@ pub(crate) fn paths_on_now() -> bool {
     static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
     let switch = *SWITCH.get_or_init(|| switch_of(std::env::var("LARP_GPU_UPLOAD_HEAPS").ok().as_deref()));
     paths_on(switch, opted_in())
+}
+
+/// `LARP_FED_MAPPED` as read: on only for `1` / `on`.
+pub(crate) fn fed_mapped_of(value: Option<&str>) -> bool {
+    switch_of(value) == Some(true)
+}
+
+/// The title's graphics heap fed straight into card memory the CPU maps
+/// (`LARP_FED_MAPPED=1`; off unless asked). Ported from LumeGX-RDNA1
+/// (GPL-3, `perf_flags::fed_mapped`, d9b9e5e, there on by default), itself
+/// from ka1qux/clancy-larp 25f21397 (CLANCY_FED_MAPPED). Takes effect only
+/// where the host has GPU upload heaps and [`paths_on_now`].
+pub(crate) fn fed_mapped() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = fed_mapped_of(std::env::var("LARP_FED_MAPPED").ok().as_deref());
+        tracing::info!(on, "perf: the fed graphics heap in card memory the CPU maps (LARP_FED_MAPPED)");
+        on
+    })
 }
 
 /// Whether `device` offers GPU upload heaps
@@ -359,6 +380,15 @@ mod tests {
         assert!(paths_on(switch_of(Some("auto")), false));
         assert!(!paths_on(switch_of(None), true));
         assert!(!paths_on(switch_of(Some("auto")), true));
+    }
+
+    #[test]
+    fn fed_mapped_is_off_unless_asked() {
+        assert!(!fed_mapped_of(None));
+        assert!(!fed_mapped_of(Some("0")));
+        assert!(!fed_mapped_of(Some("auto")));
+        assert!(fed_mapped_of(Some("1")));
+        assert!(fed_mapped_of(Some(" on ")));
     }
 
     /// The heaps where this test's runtime has them: Windows' own here (no
