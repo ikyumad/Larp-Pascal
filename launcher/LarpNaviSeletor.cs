@@ -5,7 +5,8 @@
 // bin\launch.ps1 escondido; espera o jogo fechar e devolve o codigo de saida (codigo comum em LarpNaviCore.cs).
 // Passo extra "Mouse e teclado" (nao existe no .cmd): Ligado (padrao) ou Desligado (acrescenta LARP_KBM=0 ao user.env).
 // A ultima escolha fica em "Larp-Navi Seletor.ini", ao lado do exe (na 1a vez: 2 / 8 / 1, mouse e teclado ligados).
-// Log: logs\larp-navi-seletor.log.
+// Log: logs\larp-navi-seletor.log. Sem game-dir.txt valido (primeira vez), pede antes a pasta do jogo e grava o
+// game-dir.txt (como o configure.cmd).
 //
 // Teclado: setas/Tab navegam, Enter = Jogar, Esc = sair, Backspace = voltar um passo.
 // Controle (XInput, xinput1_4.dll): direcional/analogico navegam, A ou Start = Jogar, B = voltar um passo
@@ -60,6 +61,7 @@ static class Seletor
         try { SetProcessDPIAware(); } catch { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
+        if (!LarpCore.GarantirPastaDoJogo(root)) return 0;
 
         Escolha escolha;
         Escolha inicial = LerUltima(ultimaPath);

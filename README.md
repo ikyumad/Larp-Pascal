@@ -14,7 +14,7 @@ It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a se
 
 ## Latest Release: v16.4
 
-[**Larp-Navi v16.4**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.4) ships a prebuilt `larp.exe` (drop-in replacement for `bin\larp.exe` in an existing Larp package), the optional [Steam launchers](#steam-launchers-optional), and `SHA256SUMS.txt`. Release assets never include game files, saves, caches, or third-party runtime DLLs.
+[**Larp-Navi v16.4**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.4) ships **`Larp-Navi-v16.4-RDNA1.zip`**, a complete ready-to-play package: `bin\larp.exe` v16.4 with its runtime files (`D3D12\` Agility SDK, `fsr\`, `xess\`, `dxil.dll`, `shader-replace\`), the [launchers](#steam-launchers-optional), the `.cmd` launchers and profiles, `LEIA-ME.txt` (pt-BR), `README.txt`, `CREDITS.txt` and `THIRD-PARTY-NOTICES.txt` with every bundled license. No existing Larp package is needed. The release also keeps a standalone update (`larp.exe`, `larp.pdb`, `Larp-Navi-launchers-v16.4.zip`) for existing packages, and `SHA256SUMS.txt`. Release assets never include game files, saves, settings, or caches.
 
 ## Changelog (v16.x)
 
@@ -72,6 +72,7 @@ Two small Windows launchers sit in the package root (next to `series-s.cmd`) and
 
 - **`Larp-Navi.exe`** — one click, no console window. Applies the same preset as the interactive selector choices `2 / 8 / 1`: Xbox Series S native + AMD FSR 3.1 Native AA + Intel XeSS-FG 2x + XeLL. It rewrites `user.env`, switches `data\7952987A\settings.ini` to the stock preset (keeping the RDNA 1 ini in `settings.rdna1.ini`), runs `bin\launch.ps1 -SeriesS`, waits for the game to close, and returns its exit code. Log: `logs\larp-navi-launcher.log`.
 - **`Larp-Navi Seletor.exe`** — a window with the same steps as the `.cmd` selector (preset, upscaler, frame generation) plus **step 4/4, mouse and keyboard on/off**. Navigable with keyboard, mouse, or an XInput controller (A/Start = play, B = back). Remembers the last choice in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
+- **First run:** if `game-dir.txt` is missing or does not point to a folder with `game_scarlett_master.exe`, both launchers open the Windows folder picker and save the chosen folder to `game-dir.txt` the same way `configure.cmd` does, then continue. With a valid `game-dir.txt` nothing changes.
 - **`--sem-mouse`** (either launcher, e.g. in Steam launch options): turns mouse and keyboard off in the game by appending `LARP_KBM=0` to `user.env`. The Seletor opens with "Desligado" preselected.
 - Both launchers rewrite `user.env` and `settings.ini` on every launch, so custom lines and F10 changes saved there are lost; use `series-s.cmd` for custom/A-B setups.
 - Steam: *Add a Game → Add a Non-Steam Game → Browse…*, pick the exe, and make sure *Start In* is the package folder. To navigate the Seletor with a DualSense, keep Steam Input on (it is presented as XInput); if the game then shows doubled buttons, disable Steam Input for that shortcut. The Steam overlay may not appear because the game runs as a child process.
@@ -113,9 +114,15 @@ Two small Windows launchers sit in the package root (next to `series-s.cmd`) and
 
 ## Quick Start (RDNA 1)
 
-1. Download `larp.exe` from the [latest release](https://github.com/kazin1898/Larp-Navi/releases/latest) or build it from source (see [Building from Source](#building-from-source)), and place it inside your `Larp\bin\` folder alongside the required redistributable runtimes (`D3D12\`, `fsr\`, `xess\`, `shader-replace\`).
-2. Copy [`tools/rdna1/user.rdna1.example.env`](tools/rdna1/user.rdna1.example.env) to `Larp\user.env` (or use the interactive launcher [`tools/rdna1/Larp-Navi-Launcher.cmd`](tools/rdna1/Larp-Navi-Launcher.cmd)).
-3. Run `configure.cmd` once to point to your own unpacked game directory, then launch using the selector or `series-s.cmd`.
+**Download the zip → extract → open `Larp-Navi Seletor.exe` → choose the game folder → Play.**
+
+1. Download **`Larp-Navi-v16.4-RDNA1.zip`** from the [latest release](https://github.com/kazin1898/Larp-Navi/releases/latest). Right-click it → *Properties* → *Unblock*, then extract it to a folder you own (not *Program Files*: the package keeps its cache, logs and saves inside itself).
+2. Open **`Larp-Navi Seletor.exe`**. On first run it asks for your own unpacked game folder (the one with `game_scarlett_master.exe`) and saves it in `game-dir.txt`, exactly as `configure.cmd` does.
+3. Pick the preset, upscaler, frame generation and mouse/keyboard options and press **Jogar** (default `2 / 8 / 1`: Series S native + FSR 3.1 Native AA + XeSS-FG 2x). The first run is slow while shaders compile.
+
+Requirements: Windows 10/11 x64, an AMD RDNA 1 GPU (tested only on an RX 5500 XT 8 GB), the Microsoft Visual C++ Redistributable 2015-2022 x64, and your own legal copy of the game. `LEIA-ME.txt` in the zip has the full guide in Portuguese (Steam, controls, logs).
+
+**Updating an existing package instead:** download the standalone `larp.exe` and `Larp-Navi-launchers-v16.4.zip` from the same release and replace `bin\larp.exe`, `Larp-Navi.exe` and `Larp-Navi Seletor.exe`; saves, cache and `user.env` are kept. For a manual setup, copy [`tools/rdna1/user.rdna1.example.env`](tools/rdna1/user.rdna1.example.env) to `user.env` and start `series-s.cmd`.
 
 ### Recommended `user.env` Baseline (8 GB RDNA 1 — RX 5500 XT / 5600 XT / 5700 XT)
 

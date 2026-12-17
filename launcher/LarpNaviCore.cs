@@ -143,6 +143,60 @@ static class LarpCore
         return Path.GetDirectoryName(Path.GetFullPath(Assembly.GetEntryAssembly().Location));
     }
 
+    public const string ExeDoJogo = "game_scarlett_master.exe";
+
+    // Primeira vez (ou pasta do jogo movida): sem um game-dir.txt que aponte para o jogo, pede a pasta do jogo
+    // no seletor de pastas do Windows e grava o game-dir.txt como o configure.cmd (bin\configure.ps1) grava.
+    // Com o game-dir.txt valido nao mostra nada. false = o usuario cancelou.
+    public static bool GarantirPastaDoJogo(string root)
+    {
+        string arquivo = Path.Combine(root, "game-dir.txt");
+        string atual = LerPastaDoJogo(arquivo);
+        if (atual != null && TemJogo(root, atual)) return true;
+
+        Application.EnableVisualStyles();
+        if (atual != null)
+            MessageBox.Show("A pasta do jogo salva em game-dir.txt n\u00e3o tem o " + ExeDoJogo + ":\n\n" + atual +
+                "\n\nEscolha a pasta do jogo de novo.", "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        string inicial = Directory.GetParent(root) != null ? Directory.GetParent(root).FullName : root;
+        while (true)
+        {
+            string pasta = SeletorDePasta.Escolher("Larp-Navi: escolha a pasta do jogo (a que tem o " + ExeDoJogo + ")", inicial);
+            if (pasta == null) return false;
+            if (TemJogo(root, pasta))
+            {
+                File.WriteAllText(arquivo, Path.GetFullPath(pasta) + "\r\n", new UTF8Encoding(true));
+                return true;
+            }
+            MessageBox.Show("N\u00e3o achei o " + ExeDoJogo + " em:\n\n" + pasta +
+                "\n\nEscolha a pasta do jogo que tem esse arquivo.", "Larp-Navi", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            inicial = pasta;
+        }
+    }
+
+    // A 1a linha sem espacos, como o launch.ps1 le (Get-Content -TotalCount 1).Trim(); null se nao houver.
+    static string LerPastaDoJogo(string arquivo)
+    {
+        try
+        {
+            if (!File.Exists(arquivo)) return null;
+            using (var r = new StreamReader(arquivo, Encoding.Default, true))
+            {
+                string linha = r.ReadLine();
+                linha = linha == null ? "" : linha.Trim();
+                return linha.Length > 0 ? linha : null;
+            }
+        }
+        catch { return null; }
+    }
+
+    // Pasta relativa: a partir da pasta do pacote, onde o launch.ps1 roda.
+    static bool TemJogo(string root, string pasta)
+    {
+        try { return File.Exists(Path.Combine(Path.Combine(root, pasta), ExeDoJogo)); }
+        catch { return false; }
+    }
+
     // As linhas do :WRITE_ENV do .cmd, na mesma ordem; so a linha 1 (comentario) e de quem gerou.
     public static List<string> EnvLines(Escolha e, string cabecalho)
     {
@@ -324,5 +378,79 @@ static class LarpCore
     {
         if (a.Length > 0 && a.IndexOfAny(new[] { ' ', '\t', '"' }) < 0) return a;
         return "\"" + a.Replace("\"", "\\\"") + "\"";
+    }
+}
+
+// Seletor de pastas do Windows (IFileOpenDialog com FOS_PICKFOLDERS): aceita colar ou digitar o caminho.
+static class SeletorDePasta
+{
+    [ComImport, Guid("DC1C5A9C-E88A-4dde-A5A1-60F82A20AEF7")]
+    class FileOpenDialogCo { }
+
+    [ComImport, Guid("42f85136-db7e-439c-85f1-e4075d135fc8"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IFileDialog
+    {
+        [PreserveSig] int Show(IntPtr parent);
+        void SetFileTypes(uint count, IntPtr specs);
+        void SetFileTypeIndex(uint index);
+        void GetFileTypeIndex(out uint index);
+        void Advise(IntPtr sink, out uint cookie);
+        void Unadvise(uint cookie);
+        void SetOptions(uint options);
+        void GetOptions(out uint options);
+        void SetDefaultFolder(IShellItem item);
+        void SetFolder(IShellItem item);
+        void GetFolder(out IShellItem item);
+        void GetCurrentSelection(out IShellItem item);
+        void SetFileName([MarshalAs(UnmanagedType.LPWStr)] string name);
+        void GetFileName([MarshalAs(UnmanagedType.LPWStr)] out string name);
+        void SetTitle([MarshalAs(UnmanagedType.LPWStr)] string title);
+        void SetOkButtonLabel([MarshalAs(UnmanagedType.LPWStr)] string text);
+        void SetFileNameLabel([MarshalAs(UnmanagedType.LPWStr)] string label);
+        void GetResult(out IShellItem item);
+    }
+
+    [ComImport, Guid("43826D1E-E718-42EE-BC55-A1E261C37BFE"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IShellItem
+    {
+        void BindToHandler(IntPtr pbc, ref Guid bhid, ref Guid riid, out IntPtr ppv);
+        void GetParent(out IShellItem parent);
+        void GetDisplayName(uint sigdn, [MarshalAs(UnmanagedType.LPWStr)] out string name);
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, PreserveSig = false)]
+    static extern void SHCreateItemFromParsingName(string path, IntPtr pbc, ref Guid riid, out IShellItem item);
+
+    const uint FosNoChangeDir = 0x8, FosPickFolders = 0x20, FosForceFileSystem = 0x40, FosPathMustExist = 0x800;
+    const uint SigdnFileSysPath = 0x80058000;
+
+    // Caminho escolhido, ou null se cancelou.
+    public static string Escolher(string titulo, string inicial)
+    {
+        var dlg = (IFileDialog)new FileOpenDialogCo();
+        try
+        {
+            dlg.SetOptions(FosPickFolders | FosForceFileSystem | FosPathMustExist | FosNoChangeDir);
+            dlg.SetTitle(titulo);
+            dlg.SetOkButtonLabel("Usar esta pasta");
+            if (Directory.Exists(inicial))
+            {
+                try
+                {
+                    Guid iid = typeof(IShellItem).GUID;
+                    IShellItem pasta;
+                    SHCreateItemFromParsingName(inicial, IntPtr.Zero, ref iid, out pasta);
+                    dlg.SetFolder(pasta);
+                }
+                catch { }
+            }
+            if (dlg.Show(IntPtr.Zero) != 0) return null;
+            IShellItem item;
+            dlg.GetResult(out item);
+            string caminho;
+            item.GetDisplayName(SigdnFileSysPath, out caminho);
+            return caminho;
+        }
+        finally { Marshal.ReleaseComObject(dlg); }
     }
 }

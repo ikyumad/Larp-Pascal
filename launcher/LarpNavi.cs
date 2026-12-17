@@ -5,6 +5,7 @@
 //   2. reescreve user.env com as mesmas linhas;
 //   3. roda bin\launch.ps1 -SeriesS (sem janela de console), espera o jogo fechar e devolve o codigo de saida.
 // Tudo relativo a pasta do proprio exe. Log do launcher: logs\larp-navi-launcher.log.
+// Sem game-dir.txt valido (primeira vez), pede antes a pasta do jogo e grava o game-dir.txt (como o configure.cmd).
 // O codigo comum com o Larp-Navi Seletor.exe esta em LarpNaviCore.cs.
 //
 // Opcao escondida (teste, nao abre o jogo):
@@ -50,6 +51,8 @@ static class LarpNavi
             }
         }
 
-        return LarpCore.Jogar(LarpCore.PastaDoExe(), "Larp-Navi.exe", "larp-navi-launcher.log", EnvHeader, escolha, args);
+        string root = LarpCore.PastaDoExe();
+        if (!LarpCore.GarantirPastaDoJogo(root)) return 0;
+        return LarpCore.Jogar(root, "Larp-Navi.exe", "larp-navi-launcher.log", EnvHeader, escolha, args);
     }
 }
