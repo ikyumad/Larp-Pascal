@@ -1977,9 +1977,9 @@ fn trim_store_for_submission(
 }
 
 #[test]
-fn precreate_is_off_unless_asked_for() {
-    assert!(!precreate_flag(None));
-    assert!(!precreate_flag(Some("")));
+fn precreate_is_on_unless_turned_off() {
+    assert!(precreate_flag(None));
+    assert!(precreate_flag(Some("")));
     assert!(!precreate_flag(Some("0")));
     assert!(!precreate_flag(Some("off")));
     assert!(precreate_flag(Some("1")));
@@ -2034,11 +2034,12 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
 /// the found texture there ([`Stored::hashes`], made at its fill and
 /// carried through the card copies of the levels a change keeps). The
 /// found texture is the one shown all the same.
-/// `LARP_MIPS_PRECREATE=1`: make a mip handle's or loaded handle's host
+/// `LARP_MIPS_PRECREATE`: make a mip handle's or loaded handle's host
 /// texture on the thread that detiled its levels (no lock held), as soon as
 /// they have an upload, instead of at the drain on `Host::submit`
 /// (`mips_send`): the placed resource's creation leaves the submitting
-/// thread in streaming bursts. Off by default; read once.
+/// thread in streaming bursts. On by default since v16.7
+/// (`LARP_MIPS_PRECREATE=0` turns it off); read once.
 ///
 /// Ported from larp-more-better (https://github.com/larp-more-better/larp-more-better,
 /// 309fb14, `crates/larp-gpu/src/mips.rs`, `mips_precreate_enabled`),
@@ -2048,14 +2049,14 @@ fn precreate() -> bool {
     *ON.get_or_init(|| {
         let on = precreate_flag(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref());
         if on {
-            tracing::info!("mips: LARP_MIPS_PRECREATE=1: host textures of mip and loaded handles made on the detiling thread");
+            tracing::info!("mips: LARP_MIPS_PRECREATE on: host textures of mip and loaded handles made on the detiling thread (LARP_MIPS_PRECREATE=0 turns it off)");
         }
         on
     })
 }
 
 fn precreate_flag(value: Option<&str>) -> bool {
-    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "off" | "no"))
 }
 
 fn kept_check() -> bool {

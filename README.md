@@ -18,6 +18,18 @@ It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a se
 
 ## Changelog (v16.x)
 
+### v16.7 — Combined test build: LumeGX-RDNA1 and larp-more-better ports, GPU upload heaps on 23H2 (local, not released)
+Everything below is **on by default** for play testing; each line is the kill switch to put in `user.env`.
+- **BCPack AVX2 decoder** (larp-more-better `309fb14`): byte for byte the same output as the previous decoder (tests). `LARP_BCPACK_AVX2=0`. The decoded-result store under `cache\dstorage` is rebuilt once.
+- **Mip/loaded textures made on the detiling thread** (larp-more-better `309fb14`): `LARP_MIPS_PRECREATE=0`.
+- **Depth twins kept** (LumeGX-RDNA1 `d9b9e5e`): copies between a depth texture and its twins left out where both already match. `LARP_TWIN_KEEP=0` (`census` only counts).
+- **8 LumeGX-RDNA1 shader replacements** (`d9b9e5e`, SonicRaT's shaders, LumeGX-RDNA1 #45): composite, exposure histogram, deferred and cloth lighting, local-light shadow masks. `LARP_LUMEGX_REPLACE=0` (or a list of hashes).
+- **GPU upload heaps on Windows before 24H2** (`D3D12GPUUploadHeapsOnUnsupportedOS`, needs Developer Mode and Resizable BAR) and every path that uses them: `LARP_GPU_UPLOAD_HEAPS=0` (all paths), `LARP_UPLOAD_HEAPS_OPT_IN=0` (do not ask).
+- **Fed graphics heap in card memory the CPU maps** (LumeGX-RDNA1 `d9b9e5e`, from ka1qux/clancy-larp): `LARP_FED_MAPPED=0`.
+- **Hitch flight recorder** (larp-more-better `5c6340c`): every frame of 100 ms or more writes a headline and the last frames to `logs\play.log`, with a hitch histogram every minute and at exit. `LARP_FLIGHT_RECORDER=0`; `LARP_FLIGHT_RECORDER_MS` sets the threshold.
+- Off unless asked: `LARP_PHASE_LOG=<csv>`, `LARP_SAMPLE=<start s>,<seconds>` (in-process sampling profiler, LumeGX-RDNA1), `LARP_RECORD_TIMES=1` (LumeGX-RDNA1).
+- None of these switches invalidates the warm pipeline manifest except `LARP_LUMEGX_REPLACE`, which changes shader code. Details in [`docs/environment-variables.md`](docs/environment-variables.md).
+
 ### v16.4 — Hide the cursor while playing with a controller (`0ec16b3a`)
 - **`LARP_HIDE_CURSOR=auto|always|never`** (default `auto`): while the mouse is not captured (game start, the world map, and after closing the map), the Windows cursor is hidden over the game window whenever the last pointer input came from a controller. Moving the mouse at least 4 px or clicking shows it again, and the next controller input hides it. `always` hides it over the game at all times; `never` keeps the v16.3 behavior. The title bar and window borders keep the normal cursor.
 - **`LARP_KBM=0`** (also `off`, `false`, `no`, `desligado`): mouse and keyboard stop being game input (controller only). It forces pad mode (no Raw Input, mouse capture, map mouse, or mouse camera), no keyboard key reaches the title, and the cursor stays hidden over the game. The runtime F10 menu still reads the keyboard. Without the variable nothing changes.

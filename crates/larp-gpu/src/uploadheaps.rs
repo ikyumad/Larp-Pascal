@@ -157,26 +157,26 @@ pub(crate) fn switch_of(value: Option<&str>) -> Option<bool> {
 }
 
 /// Whether the layer's paths use GPU upload heaps the host has: the switch
-/// (`LARP_GPU_UPLOAD_HEAPS`, [`switch_of`]), else on unless the heaps came
-/// only from the experimental request (`by_opt_in`).
-pub(crate) fn paths_on(switch: Option<bool>, by_opt_in: bool) -> bool {
-    switch.unwrap_or(!by_opt_in)
+/// (`LARP_GPU_UPLOAD_HEAPS`, [`switch_of`]), else on (since v16.7, also where
+/// the heaps came only from the experimental request).
+pub(crate) fn paths_on(switch: Option<bool>) -> bool {
+    switch.unwrap_or(true)
 }
 
 /// [`paths_on`] for this process (`LARP_GPU_UPLOAD_HEAPS`, read once).
 pub(crate) fn paths_on_now() -> bool {
     static SWITCH: OnceLock<Option<bool>> = OnceLock::new();
     let switch = *SWITCH.get_or_init(|| switch_of(std::env::var("LARP_GPU_UPLOAD_HEAPS").ok().as_deref()));
-    paths_on(switch, opted_in())
+    paths_on(switch)
 }
 
-/// `LARP_FED_MAPPED` as read: on only for `1` / `on`.
+/// `LARP_FED_MAPPED` as read: on unless `0` / `off` (since v16.7).
 pub(crate) fn fed_mapped_of(value: Option<&str>) -> bool {
-    switch_of(value) == Some(true)
+    switch_of(value) != Some(false)
 }
 
 /// The title's graphics heap fed straight into card memory the CPU maps
-/// (`LARP_FED_MAPPED=1`; off unless asked). Ported from LumeGX-RDNA1
+/// (`LARP_FED_MAPPED`; on since v16.7, `0` turns it off). Ported from LumeGX-RDNA1
 /// (GPL-3, `perf_flags::fed_mapped`, d9b9e5e, there on by default), itself
 /// from ka1qux/clancy-larp 25f21397 (CLANCY_FED_MAPPED). Takes effect only
 /// where the host has GPU upload heaps and [`paths_on_now`].
@@ -367,26 +367,26 @@ mod tests {
     }
 
     #[test]
-    fn the_kill_switch_turns_every_path_off_and_auto_keeps_v16_4_behaviour() {
+    fn the_kill_switch_turns_every_path_off_and_auto_is_on() {
         // Kill switch: off whatever the host has and wherever it came from.
-        assert!(!paths_on(switch_of(Some("0")), false));
-        assert!(!paths_on(switch_of(Some(" off")), true));
-        // Asked on: on in both cases.
-        assert!(paths_on(switch_of(Some("1")), true));
-        assert!(paths_on(switch_of(Some("ON")), false));
-        // Auto: as v16.4 where Windows offers the heaps itself, off where
-        // only the experimental request made them available.
-        assert!(paths_on(switch_of(None), false));
-        assert!(paths_on(switch_of(Some("auto")), false));
-        assert!(!paths_on(switch_of(None), true));
-        assert!(!paths_on(switch_of(Some("auto")), true));
+        assert!(!paths_on(switch_of(Some("0"))));
+        assert!(!paths_on(switch_of(Some(" off"))));
+        // Asked on.
+        assert!(paths_on(switch_of(Some("1"))));
+        assert!(paths_on(switch_of(Some("ON"))));
+        // Auto (since v16.7): on where the host has the heaps, whether
+        // Windows offers them itself or the experimental request made them
+        // available.
+        assert!(paths_on(switch_of(None)));
+        assert!(paths_on(switch_of(Some("auto"))));
     }
 
     #[test]
-    fn fed_mapped_is_off_unless_asked() {
-        assert!(!fed_mapped_of(None));
+    fn fed_mapped_is_on_unless_turned_off() {
+        assert!(fed_mapped_of(None));
         assert!(!fed_mapped_of(Some("0")));
-        assert!(!fed_mapped_of(Some("auto")));
+        assert!(!fed_mapped_of(Some(" off ")));
+        assert!(fed_mapped_of(Some("auto")));
         assert!(fed_mapped_of(Some("1")));
         assert!(fed_mapped_of(Some(" on ")));
     }

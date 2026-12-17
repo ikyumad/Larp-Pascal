@@ -422,7 +422,7 @@ pub(crate) enum TwinKeep {
     Keep,
 }
 
-/// `LARP_TWIN_KEEP` (off by default), read once.
+/// `LARP_TWIN_KEEP` (on by default since v16.7; `0` turns it off), read once.
 ///
 /// Ported from LumeGX-RDNA1 (https://github.com/gabztoo/LumeGX-RDNA1, d9b9e5e,
 /// `crates/larp-gpu/src/resource.rs` `twin_keep`, `crates/larp-gpu/src/host.rs`
@@ -440,19 +440,20 @@ pub(crate) fn twin_keep() -> TwinKeep {
 }
 
 fn twin_keep_mode(value: Option<&str>) -> TwinKeep {
-    match value.map(|v| v.trim().to_ascii_lowercase()) {
-        Some(v) if v == "1" || v == "on" || v == "true" => TwinKeep::Keep,
-        Some(v) if v == "census" || v == "count" => TwinKeep::Census,
-        _ => TwinKeep::Off,
+    match value.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("0" | "off" | "false" | "no") => TwinKeep::Off,
+        Some("census" | "count") => TwinKeep::Census,
+        _ => TwinKeep::Keep,
     }
 }
 
 #[cfg(test)]
 #[test]
-fn twin_keep_is_off_unless_asked_for() {
-    assert_eq!(twin_keep_mode(None), TwinKeep::Off);
+fn twin_keep_is_on_unless_turned_off() {
+    assert_eq!(twin_keep_mode(None), TwinKeep::Keep);
     assert_eq!(twin_keep_mode(Some("0")), TwinKeep::Off);
-    assert_eq!(twin_keep_mode(Some("")), TwinKeep::Off);
+    assert_eq!(twin_keep_mode(Some(" off ")), TwinKeep::Off);
+    assert_eq!(twin_keep_mode(Some("")), TwinKeep::Keep);
     assert_eq!(twin_keep_mode(Some("1")), TwinKeep::Keep);
     assert_eq!(twin_keep_mode(Some(" census ")), TwinKeep::Census);
 }

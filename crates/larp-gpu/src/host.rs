@@ -19230,7 +19230,7 @@ impl Host {
                     supported = true,
                     by_opt_in,
                     used = false,
-                    "card memory the CPU maps: GPU upload heaps offered, not used (LARP_GPU_UPLOAD_HEAPS=1 uses them)"
+                    "card memory the CPU maps: GPU upload heaps offered, not used (LARP_GPU_UPLOAD_HEAPS=0)"
                 );
             }
             if self.is_discrete_nvidia()

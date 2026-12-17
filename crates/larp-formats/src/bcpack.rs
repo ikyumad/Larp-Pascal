@@ -17,7 +17,7 @@
 //! 16 lanes' steps of a round at once (`bcpack/avx2.rs`; with it the
 //! title's streams decode 2.5 to 3.8 times as fast as before).
 //! `bcpack/reference.rs` keeps our decoder from before the port: it runs
-//! while `LARP_BCPACK_AVX2` is off (the default), and the tests hold this one
+//! while `LARP_BCPACK_AVX2=0` (on by default since v16.7), and the tests hold this one
 //! to it byte for byte.
 //!
 //! Ported from larp-more-better (https://github.com/larp-more-better/larp-more-better,
@@ -118,12 +118,26 @@ pub fn old_bc7_reading() -> bool {
     std::env::var_os("LARP_BCPACK_OLD_BC7").is_some_and(|v| v == "1")
 }
 
-/// `LARP_BCPACK_AVX2=1`: decode with the ported lanes (16 at a time with
-/// AVX2 where the processor has it, one at a time otherwise). Off by default:
-/// the pre-port decoder (`bcpack/reference.rs`) runs. Read once.
+/// `LARP_BCPACK_AVX2`: decode with the ported lanes (16 at a time with
+/// AVX2 where the processor has it, one at a time otherwise). On by default
+/// since v16.7; `LARP_BCPACK_AVX2=0` runs the pre-port decoder
+/// (`bcpack/reference.rs`). Read once.
 pub fn fast_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_BCPACK_AVX2").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| fast_flag(std::env::var("LARP_BCPACK_AVX2").ok().as_deref()))
+}
+
+fn fast_flag(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[test]
+fn fast_is_on_unless_turned_off() {
+    assert!(fast_flag(None));
+    assert!(fast_flag(Some("")));
+    assert!(fast_flag(Some("1")));
+    assert!(!fast_flag(Some("0")));
+    assert!(!fast_flag(Some(" OFF ")));
 }
 
 /// The format's constant tables.

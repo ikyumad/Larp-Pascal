@@ -57,7 +57,7 @@ pub enum Mode {
 /// switch word nor looks like a path is off, with a warning.
 pub fn parse_mode(raw: Option<&str>) -> Mode {
     let Some(v) = raw.map(str::trim) else {
-        return Mode::Off;
+        return Mode::Log;
     };
     let lower = v.to_ascii_lowercase();
     match lower.as_str() {
@@ -398,7 +398,7 @@ mod tests {
 
     #[test]
     fn mode_and_threshold_parse() {
-        assert_eq!(parse_mode(None), Mode::Off);
+        assert_eq!(parse_mode(None), Mode::Log);
         assert_eq!(parse_mode(Some("")), Mode::Off);
         assert_eq!(parse_mode(Some(" 0 ")), Mode::Off);
         assert_eq!(parse_mode(Some("OFF")), Mode::Off);

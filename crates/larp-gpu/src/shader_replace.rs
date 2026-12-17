@@ -293,9 +293,9 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 /// Replacements ported from LumeGX-RDNA1 (https://github.com/gabztoo/LumeGX-RDNA1, d9b9e5e,
 /// shaders/replace: CHANGELOG.md "Composite replaced", "Deferred lighting replaced", "Cloth lighting and
 /// shadow masks replaced", "Exposure histogram replaced"), GPL-3.0-or-later. Each is used only when
-/// `LARP_LUMEGX_REPLACE` names it ([`lumegx_from`]): with the variable unset the folder's files for
-/// these programs are left out as if absent, so a package that carries them runs every one of them as
-/// translated, as before they were added.
+/// `LARP_LUMEGX_REPLACE` names it ([`lumegx_from`]): every one with the variable unset (since v16.7);
+/// with `0` the folder's files for these programs are left out as if absent, so every one of them runs
+/// as translated, as before they were added.
 const LUMEGX: [(&str, &str); 8] = [
     // PS_CompositeNMB, the full-screen composite (tone curve, LUTs, bloom, vignette).
     ("6318f669e4f17d65", "pixel"),
@@ -326,12 +326,12 @@ struct LumeGx {
     unknown: Vec<String>,
 }
 
-/// Reads a `LARP_LUMEGX_REPLACE` value: unset, empty, `0`, `off` or `none` turns none of
-/// [`LUMEGX`] on; `1`, `on` or `all` every one; otherwise the program hashes it lists (16 hex
+/// Reads a `LARP_LUMEGX_REPLACE` value: unset turns every one of [`LUMEGX`] on (since v16.7);
+/// empty, `0`, `off` or `none` none; `1`, `on` or `all` every one; otherwise the program hashes it lists (16 hex
 /// digits, separated by commas, semicolons or spaces) those, for an A/B of one program at a time.
 fn lumegx_from(value: Option<&str>) -> LumeGx {
     let Some(value) = value else {
-        return LumeGx::default();
+        return LumeGx { set: false, on: LUMEGX.to_vec(), unknown: Vec::new() };
     };
     let mut out = LumeGx { set: true, ..LumeGx::default() };
     let words: Vec<String> = value
@@ -637,7 +637,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         refused,
         "shader replacements: folder read"
     );
-    if lumegx.set {
+    {
         let list = |entries: &mut dyn Iterator<Item = &(&str, &str)>| {
             let names: Vec<String> = entries.map(|(hash, stage)| format!("{hash}.{stage}")).collect();
             if names.is_empty() { "none".to_owned() } else { names.join(",") }
@@ -648,7 +648,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             missing = %missing,
             off = %list(&mut LUMEGX.iter().filter(|entry| !lumegx.on.contains(entry))),
             unknown = %if lumegx.unknown.is_empty() { "none".to_owned() } else { lumegx.unknown.join(",") },
-            "shader replacements: LumeGX-RDNA1 opt-in (LARP_LUMEGX_REPLACE): active are used, missing have no usable file in the folder"
+            set = lumegx.set,
+            "shader replacements: LumeGX-RDNA1 (LARP_LUMEGX_REPLACE, every one when unset, 0 turns them off): active are used, missing have no usable file in the folder"
         );
     }
     if let Some(why) = nothing_usable(files.len(), &names) {
@@ -1690,11 +1691,11 @@ mod env_tests {
     }
 
     #[test]
-    fn lumegx_replacements_are_off_unless_named() {
+    fn lumegx_replacements_are_on_unless_turned_off() {
         use super::{LUMEGX, lumegx_from};
         let hashes = |value: Option<&str>| -> Vec<&str> { lumegx_from(value).on.iter().map(|(h, _)| *h).collect() };
-        // Unset, empty and the off words: none, and only unset counts as not set.
-        assert_eq!(lumegx_from(None), Default::default());
+        // Unset: every one, and only unset counts as not set. Empty and the off words: none.
+        assert_eq!(lumegx_from(None).on, LUMEGX);
         assert!(!lumegx_from(None).set);
         for off in ["", " ", "0", "off", "OFF", "none", "\"0\""] {
             let read = lumegx_from(Some(off));
@@ -1720,7 +1721,7 @@ mod env_tests {
     #[test]
     fn a_lumegx_file_is_left_out_unless_its_program_is_on() {
         use super::{LUMEGX, lumegx_from, lumegx_left_out};
-        let none = lumegx_from(None).on;
+        let none = lumegx_from(Some("0")).on;
         let some = lumegx_from(Some("21e71a8255a23fba")).on;
         let all = lumegx_from(Some("1")).on;
         for (hash, stage) in LUMEGX {
