@@ -4,3 +4,5 @@ crates/larp-shader/src/**/*.rs text eol=lf
 crates/larp-gpu/src/shader_cache.rs text eol=lf
 # FidelityFX sources are patched as CRLF (crates/larp-gpu/build.rs): byte for byte.
 patches/*.patch -text
+# Launcher build script keeps CRLF for cmd.exe
+launcher/*.cmd text eol=crlf

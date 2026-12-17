@@ -1,3 +1,6 @@
 /target
 **/*.rs.bk
 
+# Steam launchers built by launcher/build.cmd (written one folder above it)
+/Larp-Navi.exe
+/Larp-Navi Seletor.exe

@@ -6,9 +6,76 @@
 
 **Larp-Navi** is a community fork of [**LarpCity (`larpcity/larp`)**](https://github.com/larpcity/larp) focused on **AMD RDNA 1 (Navi 10 / Navi 14 — RX 5500 XT, RX 5600 XT, RX 5700, RX 5700 XT)** and GPUs without hardware Mesh Shaders or hardware Ray Tracing.
 
-It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a series of RDNA 1-specific compiler, GPU runtime, VRAM compaction, Async Compute, and upscaling optimizations (`rdna1/v2-fast` up through `v14.3-xess-sanitize`).
+It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a series of RDNA 1-specific compiler, GPU runtime, VRAM compaction, Async Compute, and upscaling optimizations (`rdna1/v2-fast` up through `v16.4`).
 
 > **Disclaimer:** **This repository contains no game files, code, or assets.** You need your own copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
+
+---
+
+## Latest Release: v16.4
+
+[**Larp-Navi v16.4**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.4) ships a prebuilt `larp.exe` (drop-in replacement for `bin\larp.exe` in an existing Larp package), the optional [Steam launchers](#steam-launchers-optional), and `SHA256SUMS.txt`. Release assets never include game files, saves, caches, or third-party runtime DLLs.
+
+## Changelog (v16.x)
+
+### v16.4 — Hide the cursor while playing with a controller (`0ec16b3a`)
+- **`LARP_HIDE_CURSOR=auto|always|never`** (default `auto`): while the mouse is not captured (game start, the world map, and after closing the map), the Windows cursor is hidden over the game window whenever the last pointer input came from a controller. Moving the mouse at least 4 px or clicking shows it again, and the next controller input hides it. `always` hides it over the game at all times; `never` keeps the v16.3 behavior. The title bar and window borders keep the normal cursor.
+- **`LARP_KBM=0`** (also `off`, `false`, `no`, `desligado`): mouse and keyboard stop being game input (controller only). It forces pad mode (no Raw Input, mouse capture, map mouse, or mouse camera), no keyboard key reaches the title, and the cursor stays hidden over the game. The runtime F10 menu still reads the keyboard. Without the variable nothing changes.
+- Input code only (`crates/larp-hle/src/modules/gameinput/`) plus [`docs/environment-variables.md`](docs/environment-variables.md); no rendering changes. Tests: `larp-hle` 435 passed (including 4 new cursor/KBM tests), `larp-gpu` 663 passed.
+- In-game verification with a controller is still pending.
+
+### v16.3 — PREP_FAST_BATCH shader fix for the AMD per-lane root-constant bug (`42d0fca2`)
+- **Root cause:** on the AMD driver 32.0.21045 (RX 5500 XT), a dynamic index into root constants that differs per lane (`items[i >> 1]`) is treated as uniform, so each `PREP_FAST_BATCH` dispatch only wrote its first 2 items; items 3+ kept indirect args from an earlier draw. FXC emits correct DXBC (`dynamicIndexed`), so the defect is in the driver.
+- **Fix (shader only, no host changes):** each lane selects its own `uint4` with an `[unroll]` loop over constant indices, so the DXBC becomes `immediateIndexed` and no per-lane dynamic indexing is left for the driver.
+- The v16 PREP grouping is back as an opt-in only, `LARP_MESH_PREP_GROUP=1` (clean with the fixed shader, but no fps gain measured). The default keeps the v16.2 order.
+- New GPU test `prep_fast_batch_writes_every_item_of_a_full_dispatch` (`#[ignore]`, needs a D3D12 GPU): fails with the v16.2 shader (52 wrong slots), passes with v16.3.
+- In-game (FG off): 14.0 fps, clean over a 685 s stability run, no `0x887A0006`.
+
+### v16.2 — Revert the v16 PREP_GROUP (graphical glitches and GPU hangs) (`abc6dd9f`)
+- The v16 `PREP_FAST_BATCH` grouping (shadow base + 32-bit offset, sorted by `args_base`) packed up to 26 items per dispatch and triggered the driver bug above: stretched geometry, car bodies disappearing, flickering sky, and GPU hangs (`DXGI_ERROR_DEVICE_HUNG 0x887A0006`) in 3 of 7 test runs with it versus 0 of 11 without.
+- Reverted to the v15 addressing (16-byte-aligned root SRV address, title order) through `mesh_emu::indirect_args_root`. Everything else from v16 is kept.
+- If you added `LARP_MESH_EMU_BATCH_LIMIT=1` to `user.env` as a workaround for the v16 glitches, remove it: v16.2 runs at 7.7 fps with it and 14 fps without.
+- In-game: 14.1 fps FG off (724 s in the world, no device removal); XeSS-FG 2x 13.4 real / ~26.9 presented fps.
+
+Earlier: **v16** (`3c17f8c3`) VRAM reclaim (alias-pool/copyheaps/ownedslab) and MeshEmu Turbo; **v15** (`26cb0882`) native SM 6.2 half/i16 DXIL (`LARP_NATIVE_F16=1`).
+
+---
+
+## Performance (measured)
+
+Test system: Ryzen 5 5500, 16 GB RAM, Radeon RX 5500 XT 8 GB (Navi 14), AMD driver 32.0.21045.29003. Preset: **Xbox Series S native** (stock in-game settings, no cuts), **1920×1080**, **AMD FSR 3.1 Native AA (100%)** unless noted. Scene: fixed save, parked car at a gas station at dusk, idle camera (no driving), warm pipeline cache. "Real" is rendered frames per second; "presented" includes generated frames.
+
+| Build | Upscaler / frame generation | Real fps | Presented fps |
+|---|---|---|---|
+| v16 (`3c17f8c3`) | FSR 3.1 Native AA, FG off | 13.2 (with the v16 glitches) | = real |
+| v16.2 (`abc6dd9f`) | FSR 3.1 Native AA, FG off | 14.1 (median 14.0, min 13.3 over 724 s) | = real |
+| v16.2 (`abc6dd9f`) | FSR 3.1 Native AA + XeSS-FG 2x + XeLL | 13.4 | ~26.9 |
+| v16.2 (`abc6dd9f`) | XeSS Quality (67%), FG off — data point, lower internal resolution | 16.4 | = real |
+| v16.3 (`42d0fca2`) | FSR 3.1 Native AA, FG off | 13.7–14.0 (3 runs) | = real |
+
+v16.4 only changes input/cursor code and was not benchmarked separately.
+
+**Where the time goes** (v16.3, FG off, GPU timestamps): the frame is **GPU-bound at ~72 ms** with the graphics queue ~97% busy, while the CPU prepares a frame in ~5 ms. About 60 ms is the game's own 1080p rendering (game compute 25–27 ms, emulated mesh-shader geometry 18–21 ms for ~20 M primitives per frame, regular draws 7–9 ms, RTGI probes ~5 ms, FSR ~2.5 ms); the runtime's own overhead is ~8–10 ms.
+
+### Known Limitations
+- **~14 real fps at native 1080p on the RX 5500 XT, GPU-bound.** Even removing all runtime overhead would leave ~62 ms per frame (~16 fps); our estimate for the remaining image-identical optimizations is ~15–16 real fps. 30 real fps is not reachable on this GPU without lowering image quality.
+- XeSS-FG 2x roughly doubles presented frames (~25–27 fps), but the real frame rate stays ~13–14 fps.
+- **Stutters under investigation:** multi-second hitches were seen late in long sessions while the GPU was mostly idle; suspected streaming of new map areas and RAM pressure (16 GB system). Not confirmed yet.
+- Only tested on an RX 5500 XT; other RDNA 1 cards are untested.
+- The first launch after replacing `larp.exe` can be slower while the pipeline cache is reloaded for the new build.
+
+---
+
+## Steam Launchers (optional)
+
+Two small Windows launchers sit in the package root (next to `series-s.cmd`) and can be added to Steam as non-Steam games. Source in [`launcher/`](launcher/) (C#, built with the .NET Framework 4 `csc.exe` that ships with Windows).
+
+- **`Larp-Navi.exe`** — one click, no console window. Applies the same preset as the interactive selector choices `2 / 8 / 1`: Xbox Series S native + AMD FSR 3.1 Native AA + Intel XeSS-FG 2x + XeLL. It rewrites `user.env`, switches `data\7952987A\settings.ini` to the stock preset (keeping the RDNA 1 ini in `settings.rdna1.ini`), runs `bin\launch.ps1 -SeriesS`, waits for the game to close, and returns its exit code. Log: `logs\larp-navi-launcher.log`.
+- **`Larp-Navi Seletor.exe`** — a window with the same steps as the `.cmd` selector (preset, upscaler, frame generation) plus **step 4/4, mouse and keyboard on/off**. Navigable with keyboard, mouse, or an XInput controller (A/Start = play, B = back). Remembers the last choice in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
+- **`--sem-mouse`** (either launcher, e.g. in Steam launch options): turns mouse and keyboard off in the game by appending `LARP_KBM=0` to `user.env`. The Seletor opens with "Desligado" preselected.
+- Both launchers rewrite `user.env` and `settings.ini` on every launch, so custom lines and F10 changes saved there are lost; use `series-s.cmd` for custom/A-B setups.
+- Steam: *Add a Game → Add a Non-Steam Game → Browse…*, pick the exe, and make sure *Start In* is the package folder. To navigate the Seletor with a DualSense, keep Steam Input on (it is presented as XInput); if the game then shows doubled buttons, disable Steam Input for that shortcut. The Steam overlay may not appear because the game runs as a child process.
+- Generated `user.env`/`settings.ini` output was checked against the original `.cmd` selector (189 of 189 combinations identical). Controller navigation and Steam overlay/Steam Input behavior were not verified by us.
 
 ---
 
@@ -46,7 +113,7 @@ It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a se
 
 ## Quick Start (RDNA 1)
 
-1. Build `larp.exe` from source (see [Building from Source](#building-from-source)) and place it inside your `Larp\bin\` folder alongside the required redistributable runtimes (`D3D12\`, `fsr\`, `xess\`, `shader-replace\`).
+1. Download `larp.exe` from the [latest release](https://github.com/kazin1898/Larp-Navi/releases/latest) or build it from source (see [Building from Source](#building-from-source)), and place it inside your `Larp\bin\` folder alongside the required redistributable runtimes (`D3D12\`, `fsr\`, `xess\`, `shader-replace\`).
 2. Copy [`tools/rdna1/user.rdna1.example.env`](tools/rdna1/user.rdna1.example.env) to `Larp\user.env` (or use the interactive launcher [`tools/rdna1/Larp-Navi-Launcher.cmd`](tools/rdna1/Larp-Navi-Launcher.cmd)).
 3. Run `configure.cmd` once to point to your own unpacked game directory, then launch using the selector or `series-s.cmd`.
 
@@ -108,6 +175,7 @@ cargo build --release -p larp
 
 Notes:
 - On first build, `crates/larp-gpu/build.rs` fetches and verifies the MIT-licensed FidelityFX SDK v2.4.0 shader files used by `patches/` (or run `tools\fetch-ffx.ps1` / set `LARP_FFX_DIR` for offline builds — see [`patches/README.md`](patches/README.md)).
+- The Steam launchers are built with [`launcher/build.cmd`](launcher/build.cmd), which writes `Larp-Navi.exe` and `Larp-Navi Seletor.exe` one folder above it (in the package, the folder is `launcher-src\`).
 - Redistributable runtime DLLs (`D3D12Core.dll`, `libxess.dll`, `libxess_fg.dll`, `libxell.dll`, `amd_fidelityfx_*.dll`, `nvngx_dlss.dll`) are **not** stored in this repository; place them beside `larp.exe` in `D3D12\`, `xess\`, `fsr\`, or `dlss\`.
 
 ---
