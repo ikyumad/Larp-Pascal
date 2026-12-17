@@ -1,10 +1,10 @@
 @echo off
 setlocal EnableExtensions EnableDelayedExpansion
-title GTA VI - Larp RDNA1 v14.4 (Async Compute + Ring32 + XeSS Sanitizer + Clean GI)
+title GTA VI - Larp RDNA1 v16 (VRAM Recovery + MeshEmu Turbo + Native FP16)
 
 cls
 echo =======================================================================
-echo   GTA VI - Larp RDNA1 v14.4 (Async Compute + Ring32 + Zero-Glitch GI)
+echo   GTA VI - Larp RDNA1 v16 (VRAM Recovery + MeshEmu Turbo + Native FP16)
 echo =======================================================================
 echo.
 echo   PASSO 1/3 - Escolha o PRESET GRAFICO / CONSOLE (tecle 1 a 3):
@@ -193,7 +193,7 @@ if /i "!PREV_MODE!"=="stock" (
 
 :WRITE_ENV
 set "OUT=%~dp0user.env"
-> "%OUT%" echo # Gerado automaticamente pelo seletor RDNA1 v14.4
+> "%OUT%" echo # Gerado automaticamente pelo seletor RDNA1 v16
 >> "%OUT%" echo # Preset: !PRESET_LABEL! ^| Upscaler: !XESS_LABEL! ^| FG: !FG_LABEL!
 >> "%OUT%" echo LARP_PIPELINE_NO_HOLD=1
 >> "%OUT%" echo LARP_PIPELINE_WAIT_MS=4
@@ -204,7 +204,7 @@ set "OUT=%~dp0user.env"
 >> "%OUT%" echo LARP_MESH_FAST_AMD=1
 >> "%OUT%" echo LARP_MESH_EMU_SYNC=precise
 >> "%OUT%" echo LARP_MESH_EMU_MB=4
->> "%OUT%" echo LARP_MESH_EMU_RING=32
+>> "%OUT%" echo LARP_MESH_EMU_RING=40
 >> "%OUT%" echo LARP_MESH_ROOT_DELTA=1
 >> "%OUT%" echo LARP_OPT_SKIP_UNTOUCHED_LISTS=0
 >> "%OUT%" echo LARP_EMPTY_WALKS=1
@@ -223,6 +223,7 @@ set "OUT=%~dp0user.env"
 >> "%OUT%" echo LARP_STREAM_NATIVE_POOL=1
 >> "%OUT%" echo LARP_RDNA_FLOAT=1
 >> "%OUT%" echo LARP_F16_HW_CVT=1
+>> "%OUT%" echo LARP_NATIVE_F16=1
 >> "%OUT%" echo LARP_COHERENT_VIEWS=smart
 >> "%OUT%" echo LARP_XESS_SANITIZE=1
 >> "%OUT%" echo LARP_CARD_TIMES=0

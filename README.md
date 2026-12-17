@@ -14,12 +14,12 @@ It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a se
 
 ## Latest Release: v16.7
 
-[**Larp-Navi v16.7**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) ships **`Larp-Navi-v16.7-RDNA1.zip`**, a complete ready-to-play package: `bin\larp.exe` v16.7 with its runtime files (`D3D12\` Agility SDK, `fsr\`, `xess\`, `dxil.dll`, `shader-replace\` with the 14 new LumeGX-RDNA1 `.dxil` files), the [launchers](#steam-launchers-optional), the `.cmd` launchers and profiles, `LEIA-ME.txt` (pt-BR), `README.txt`, `CREDITS.txt` and `THIRD-PARTY-NOTICES.txt` with every bundled license. No existing Larp package is needed. The release also has a standalone update (`larp.exe`, `larp.pdb`) for existing packages, and `SHA256SUMS.txt`. Release assets never include game files, saves, settings, or caches. The previous release, [v16.4](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.4), stays available for rollback.
+[**Larp-Navi v16.7**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) ships **`Larp-Navi-v16.7-RDNA1.zip`**, a complete ready-to-play package: `bin\larp.exe` v16.7 with its runtime files (`D3D12\` Agility SDK, `fsr\`, `xess\`, `dxil.dll`, `shader-replace\` with the 14 new LumeGX-RDNA1 `.dxil` files), the [launchers](#launchers) (`Larp-Navi Seletor.exe`, the entry point, and `Larp-Navi.exe`), `series-s.cmd` / `series-x.cmd` / `configure.cmd` for manual setups, `LEIA-ME.txt` (pt-BR), `README.txt`, `CREDITS.txt` and `THIRD-PARTY-NOTICES.txt` with every bundled license. No existing Larp package is needed. The zip is the release's only download, next to `SHA256SUMS.txt`; to update an older package, see [Quick Start](#quick-start-rdna-1). The old `Jogar - *.cmd` / `Medir GPU - *.cmd` launchers and their `perfis\` folder are no longer in the package. Release assets never include game files, saves, settings, or caches. The previous release, [v16.4](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.4), stays available for rollback.
 
 ## Changelog (v16.x)
 
 ### v16.7 — LumeGX-RDNA1 and larp-more-better ports, GPU upload heaps on Windows 11 23H2 (`ac7dc0b4`)
-Everything below is **on by default**; each line names its kill switch. The launchers (`Larp-Navi.exe`, `Larp-Navi Seletor.exe`, the `.cmd` selector) rewrite `user.env` on every launch, so put kill switches in **`user.ps1`** next to `user.env` (create it; `bin\launch.ps1` runs it after reading `user.env`, and no launcher touches it), one line each, e.g. `$env:LARP_FED_MAPPED = '0'`. Only when you start `series-s.cmd` with your own `user.env` can the `NAME=0` line go in `user.env`.
+Everything below is **on by default**; each line names its kill switch. The launchers (`Larp-Navi Seletor.exe`, `Larp-Navi.exe`) rewrite `user.env` on every launch, so put kill switches in **`user.ps1`** next to `user.env` (create it; `bin\launch.ps1` runs it after reading `user.env`, and no launcher touches it), one line each, e.g. `$env:LARP_FED_MAPPED = '0'`. Only when you start `series-s.cmd` with your own `user.env` can the `NAME=0` line go in `user.env`.
 - **BCPack AVX2 decoder** (larp-more-better `309fb14`): byte for byte the same output as the previous decoder (tests). `LARP_BCPACK_AVX2=0`. The decoded-result store under `cache\dstorage` is rebuilt once.
 - **Mip/loaded textures made on the detiling thread** (larp-more-better `309fb14`): `LARP_MIPS_PRECREATE=0`.
 - **Depth twins kept** (LumeGX-RDNA1 `d9b9e5e`): copies between a depth texture and its twins left out where both already match. `LARP_TWIN_KEEP=0` (`census` only counts).
@@ -94,17 +94,17 @@ Different preset (XeSS 67% instead of FSR Native AA), free roam instead of the f
 
 ---
 
-## Steam Launchers (optional)
+## Launchers
 
-Two small Windows launchers sit in the package root (next to `series-s.cmd`) and can be added to Steam as non-Steam games. Source in [`launcher/`](launcher/) (C#, built with the .NET Framework 4 `csc.exe` that ships with Windows).
+Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` is the entry point**; both can be added to Steam as non-Steam games. `series-s.cmd` (with your own `user.env`) is the advanced/manual path. The old `Jogar - *.cmd` launchers, `Medir GPU - *.cmd` and their `perfis\` folder were removed from the package. Source in [`launcher/`](launcher/) (C#, built with the .NET Framework 4 `csc.exe` that ships with Windows).
 
-- **`Larp-Navi.exe`** — one click, no console window. Applies the same preset as the interactive selector choices `2 / 8 / 1`: Xbox Series S native + AMD FSR 3.1 Native AA + Intel XeSS-FG 2x + XeLL. It rewrites `user.env`, switches `data\7952987A\settings.ini` to the stock preset (keeping the RDNA 1 ini in `settings.rdna1.ini`), runs `bin\launch.ps1 -SeriesS`, waits for the game to close, and returns its exit code. Log: `logs\larp-navi-launcher.log`.
-- **`Larp-Navi Seletor.exe`** — a window with the same steps as the `.cmd` selector (preset, upscaler, frame generation) plus **step 4/4, mouse and keyboard on/off**. Navigable with keyboard, mouse, or an XInput controller (A/Start = play, B = back). Remembers the last choice in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
+- **`Larp-Navi Seletor.exe`** — a window with the steps preset, upscaler and frame generation, plus **step 4/4, mouse and keyboard on/off**. Navigable with keyboard, mouse, or an XInput controller (A/Start = play, B = back). Remembers the last choice in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
+- **`Larp-Navi.exe`** — one click, no console window. Applies the Seletor's choices `2 / 8 / 1`: Xbox Series S native + AMD FSR 3.1 Native AA + Intel XeSS-FG 2x + XeLL. It rewrites `user.env`, switches `data\7952987A\settings.ini` to the stock preset (keeping the RDNA 1 ini in `settings.rdna1.ini`), runs `bin\launch.ps1 -SeriesS`, waits for the game to close, and returns its exit code. Log: `logs\larp-navi-launcher.log`.
 - **First run:** if `game-dir.txt` is missing or does not point to a folder with `game_scarlett_master.exe`, both launchers open the Windows folder picker and save the chosen folder to `game-dir.txt` the same way `configure.cmd` does, then continue. With a valid `game-dir.txt` nothing changes.
 - **`--sem-mouse`** (either launcher, e.g. in Steam launch options): turns mouse and keyboard off in the game by appending `LARP_KBM=0` to `user.env`. The Seletor opens with "Desligado" preselected.
 - Both launchers rewrite `user.env` and `settings.ini` on every launch, so custom lines and F10 changes saved there are lost; use `series-s.cmd` for custom/A-B setups.
 - Steam: *Add a Game → Add a Non-Steam Game → Browse…*, pick the exe, and make sure *Start In* is the package folder. To navigate the Seletor with a DualSense, keep Steam Input on (it is presented as XInput); if the game then shows doubled buttons, disable Steam Input for that shortcut. The Steam overlay may not appear because the game runs as a child process.
-- Generated `user.env`/`settings.ini` output was checked against the original `.cmd` selector (189 of 189 combinations identical). Controller navigation and Steam overlay/Steam Input behavior were not verified by us.
+- Generated `user.env`/`settings.ini` output was checked against the original text-mode selector `.cmd` (189 of 189 combinations identical). That `.cmd` is kept only as a test oracle in [`launcher/test-oracle/`](launcher/test-oracle/) (not shipped in the zip). Controller navigation and Steam overlay/Steam Input behavior were not verified by us.
 
 ---
 
@@ -150,7 +150,7 @@ Two small Windows launchers sit in the package root (next to `series-s.cmd`) and
 
 Requirements: Windows 10/11 x64, an AMD RDNA 1 GPU (tested only on an RX 5500 XT 8 GB), the Microsoft Visual C++ Redistributable 2015-2022 x64, and your own legal copy of the game. `LEIA-ME.txt` in the zip has the full guide in Portuguese (Steam, controls, logs).
 
-**Updating an existing v16.4 package instead:** download the standalone `larp.exe` from the v16.7 release and replace `bin\larp.exe`, then copy the 14 new `.dxil` files of `bin\shader-replace\` (8 in the folder, 6 in `heap-2097152\`) from the full zip; without them v16.7 runs with the LumeGX-RDNA1 replacements inactive. The launchers did not change since the v16.4 zip (`Larp-Navi-launchers-v16.4.zip`). Saves, cache and `user.env` are kept. For a manual setup, copy [`tools/rdna1/user.rdna1.example.env`](tools/rdna1/user.rdna1.example.env) to `user.env` and start `series-s.cmd`.
+**Updating an existing package (v16.4 or older):** download the new zip, extract it to a new folder, and copy over from the old package your `data\` folder (saves and settings), `user.env`, `user.ps1` (if you made one), `game-dir.txt` and `Larp-Navi Seletor.ini`. Keep the old folder until the new one runs. Copying `cache\` is optional (it only saves the one-time shader rebuild). There is no separate `larp.exe` download any more. **Advanced/manual:** copy [`tools/rdna1/user.rdna1.example.env`](tools/rdna1/user.rdna1.example.env) to `user.env` (or edit your own) and start `series-s.cmd`, which runs the game with `user.env` as it is (the launchers rewrite it).
 
 ### Recommended `user.env` Baseline (8 GB RDNA 1 — RX 5500 XT / 5600 XT / 5700 XT)
 

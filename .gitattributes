@@ -6,3 +6,4 @@ crates/larp-gpu/src/shader_cache.rs text eol=lf
 patches/*.patch -text
 # Launcher build script keeps CRLF for cmd.exe
 launcher/*.cmd text eol=crlf
+launcher/test-oracle/*.cmd text eol=crlf
