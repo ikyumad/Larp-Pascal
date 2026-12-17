@@ -16287,6 +16287,13 @@ impl Meter {
                 making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
+            if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
+                let line = card_memory_line(groups);
+                // Kept for the summary a crashed run ends with.
+                larp_core::runinfo::set("card memory", line.trim_start());
+                tracing::info!("{line}");
+            }
+            crate::reflex::line();
             match crate::resource::twin_keep() {
                 crate::resource::TwinKeep::Off => {}
                 mode => tracing::info!(
@@ -16297,13 +16304,6 @@ impl Meter {
                     if mode == crate::resource::TwinKeep::Keep { "left out:" } else { "would be left out:" },
                 ),
             }
-            if let Some(groups) = host_if_initialized().and_then(|h| h.video_memory_groups()) {
-                let line = card_memory_line(groups);
-                // Kept for the summary a crashed run ends with.
-                larp_core::runinfo::set("card memory", line.trim_start());
-                tracing::info!("{line}");
-            }
-            crate::reflex::line();
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
