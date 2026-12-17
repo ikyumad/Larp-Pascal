@@ -1274,9 +1274,11 @@ extern "system" fn present(
             // SAFETY: each plane lists `count` resources.
             .filter_map(|(_, plane)| crate::resource::host_copy(unsafe { *plane.resources }))
             .collect();
+        larp_core::phase::present_begin();
         let reflex = crate::reflex::present_begin();
         let shown = host.present(&texture, &over, frame);
         crate::reflex::present_end(reflex);
+        crate::phaseprobe::present_end();
         #[cfg(feature = "diagnostics")]
         blinks(frame, resource, shown);
         #[cfg(not(feature = "diagnostics"))]

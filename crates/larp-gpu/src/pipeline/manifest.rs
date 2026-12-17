@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 32] = [
+const RUNTIME_ONLY: [&str; 35] = [
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -84,6 +84,9 @@ const RUNTIME_ONLY: [&str; 32] = [
     "LARP_BCPACK_AVX2",
     "LARP_MIPS_PRECREATE",
     "LARP_TWIN_KEEP",
+    "LARP_PHASE_LOG",
+    "LARP_FLIGHT_RECORDER",
+    "LARP_FLIGHT_RECORDER_MS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -753,7 +756,7 @@ mod tests {
     fn changing_tracy_settings_reuses_the_warm_manifest() {
         let base = parts();
         let bytes = encode(&base.identity(), vec![(name(1), name(2))]);
-        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1")] {
+        for (key, value) in [("LARP_TRACY_FINE", "1"), ("LARP_TRACY_WAIT", "10"), ("LARP_BENCH_CSV", "run-2.csv"), ("LARP_SESSION_WATCH", "0"), ("LARP_STALL_S", "5"), ("LARP_STACKS", "1"), ("LARP_STACKS_AT_KILL", "1"), ("LARP_TITLE_WATCHDOG", "0"), ("LARP_FOCUS_MASK_CLEAR", "1"), ("LARP_MESH_ROOT_DELTA", "1"), ("LARP_PHASE_LOG", "phase.csv"), ("LARP_FLIGHT_RECORDER", "1"), ("LARP_FLIGHT_RECORDER_MS", "150")] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
             let entries = decode(&bytes, &recording.identity())
@@ -785,6 +788,10 @@ mod tests {
             ("LARP_MIPS_PRECREATE", "1"),
             ("LARP_TWIN_KEEP", "1"),
             ("LARP_TWIN_KEEP", "census"),
+            ("LARP_PHASE_LOG", "C:\\logs\\phase.csv"),
+            ("LARP_FLIGHT_RECORDER", "1"),
+            ("LARP_FLIGHT_RECORDER", "C:\\logs\\flight.csv"),
+            ("LARP_FLIGHT_RECORDER_MS", "100"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }

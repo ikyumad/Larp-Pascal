@@ -1893,9 +1893,103 @@ extern "system" fn phase_invoke(phase: usize) -> u64 {
     let names = PHASE_NAMES.get().and_then(|names| names.get(id as usize)).copied();
     let _zone = larp_tracy::Zone::named(names.map_or("title records a phase", |n| n.1));
     let before = larp_hle::cardzones::title_records(names.map(|n| n.0));
+    let started = larp_core::phase::task_begin();
     let result = original(phase);
+    larp_core::phase::task_end(started, id);
     larp_hle::cardzones::title_records(before);
     result
+}
+
+/// In place of the title's call of a render phase where the profiler's
+/// hook ([`phase_invoke`]) is not placed: the same call, timed for the
+/// phase timeline (`larp_core::phase`) on the thread that records it.
+/// Ported from larp-more-better
+/// (https://github.com/larp-more-better/larp-more-better, 5c6340c,
+/// `phase_subrender_task` in apps/larp/src/hooks.rs), GPL-3.0-or-later;
+/// here on the phase call our table already has.
+extern "system" fn timed_phase_invoke(phase: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize) -> u64 = unsafe { std::mem::transmute(PHASE_INVOKE.load(Ordering::Acquire)) };
+    let started = larp_core::phase::task_begin();
+    if started == 0 {
+        return original(phase);
+    }
+    // SAFETY: the title's record of the phase, which it is about to read.
+    let id = unsafe { ((phase + PHASE_ID.load(Ordering::Relaxed)) as *const u32).read_unaligned() };
+    let result = original(phase);
+    larp_core::phase::task_end(started, id);
+    result
+}
+
+/// `frame_run_render_phases` as it was, where the phase timeline placed
+/// its own detour.
+static TIMED_RUN_PHASES: AtomicUsize = AtomicUsize::new(0);
+
+/// In place of `frame_run_render_phases(list)` where the recording threads'
+/// hook is not placed: the render thread's run of the render phases,
+/// timed for the phase timeline.
+extern "system" fn timed_run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 {
+    // SAFETY: the address the detour stored, of the function's moved start.
+    let original: extern "system" fn(usize, usize, usize, usize) -> u64 =
+        unsafe { std::mem::transmute(TIMED_RUN_PHASES.load(Ordering::Acquire)) };
+    larp_core::phase::render_begin();
+    let result = original(list, b, c, d);
+    larp_core::phase::render_end();
+    result
+}
+
+/// With the phase timeline on (`LARP_PHASE_LOG`, `LARP_FLIGHT_RECORDER`):
+/// detours the title's call of a render phase (unless the profiler's hook
+/// is there, which times it too) and its render thread's run of the
+/// render phases (unless the recording threads' hook is there,
+/// `crate::subrender`), in the image at `base`, if it is a build we have
+/// them for. Off, nothing. Call after [`render_phases`] and the recording
+/// threads, before the title runs.
+pub fn phase_timeline(blake3_hex: &str, base: usize) {
+    if !larp_core::phase::on() {
+        return;
+    }
+    let hooks = larp_game::hooks::hooks(blake3_hex);
+    const WITHOUT_PHASES: &str = "the phase timeline has no recording threads' columns";
+    if !larp_tracy::ON {
+        match hooks.and_then(|h| h.render_phases) {
+            None => tracing::warn!("hook: none for this build (render phases): {WITHOUT_PHASES}"),
+            Some(phases) => {
+                PHASE_ID.store(phases.id, Ordering::Relaxed);
+                let f = phases.invoke;
+                // SAFETY: the table is for this exact image (its hash), mapped at
+                // `base`, and no title code runs yet.
+                match unsafe { larp_loader::detour(base + f.rva, f.entry, f.rip_relative, timed_phase_invoke as *const () as usize, &PHASE_INVOKE) } {
+                    Ok(()) => tracing::debug!("hook: frame_render_phase_invoke at title+{:#x} (phase timeline)", f.rva),
+                    Err(e) => tracing::warn!("hook: frame_render_phase_invoke at title+{:#x} not placed: {e}; {WITHOUT_PHASES}", f.rva),
+                }
+            }
+        }
+    }
+    if crate::subrender::run_phases_hooked() {
+        return;
+    }
+    const WITHOUT_RUN: &str = "the phase timeline has no render thread's columns";
+    let Some(rva) = hooks.and_then(|h| h.subrender).map(|s| s.run_phases) else {
+        tracing::warn!("hook: none for this build (frame_run_render_phases): {WITHOUT_RUN}");
+        return;
+    };
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`; the detour decodes the function it is placed in, and no
+    // title code runs yet.
+    let placed = unsafe { larp_loader::function_ends(base, &[rva as u32]) }
+        .first()
+        .copied()
+        .flatten()
+        .ok_or_else(|| format!("title+{rva:#x} is no function of the image"))
+        .and_then(|end| {
+            unsafe { larp_loader::detour_found(base + rva, base + end as usize, timed_run_phases as *const () as usize, &TIMED_RUN_PHASES) }
+                .map_err(|e| e.to_string())
+        });
+    match placed {
+        Ok(()) => tracing::debug!("hook: frame_run_render_phases at title+{rva:#x} (phase timeline)"),
+        Err(e) => tracing::warn!("hook: frame_run_render_phases at title+{rva:#x} not placed: {e}; {WITHOUT_RUN}"),
+    }
 }
 
 /// In a build that is a profiler's client: detours the title's call of a
@@ -1987,7 +2081,9 @@ extern "system" fn ingame_ticking(state: usize) -> usize {
     #[cfg(windows)]
     larp_hle::antilag::tick_start();
     larp_hle::reflex::tick_begin();
+    larp_core::phase::tick_begin();
     let result = original(state);
+    larp_core::phase::tick_end();
     larp_hle::reflex::tick_end();
     result
 }
@@ -2003,6 +2099,7 @@ static POST_FRAME_TOKEN: AtomicUsize = AtomicUsize::new(0);
 extern "system" fn frame_token_posting(token: u64) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(u64) -> u64 = unsafe { std::mem::transmute(POST_FRAME_TOKEN.load(Ordering::Acquire)) };
+    larp_core::phase::frame_posted();
     larp_hle::reflex::frame_posted(token);
     larp_hle::dlss::render_frame_begins();
     crate::hud_virtual::frame_begins();

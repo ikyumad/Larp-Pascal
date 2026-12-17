@@ -5,11 +5,16 @@
 //!   game-derived data into the source tree.
 //! * [`logging`]: one tracing setup for all binaries.
 //! * [`runinfo`]: facts about the run that the log's summaries repeat.
+//! * [`phase`] and [`flight`]: the per-frame phase timeline
+//!   (`LARP_PHASE_LOG`) and the hitch flight recorder
+//!   (`LARP_FLIGHT_RECORDER`), both off by default.
 
 pub mod config;
+pub mod flight;
 pub mod i18n;
 pub mod logging;
 pub mod pad;
+pub mod phase;
 pub mod policy;
 pub mod runinfo;
 pub mod switch;

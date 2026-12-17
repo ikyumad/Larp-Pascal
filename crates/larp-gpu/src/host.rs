@@ -11887,7 +11887,9 @@ impl Host {
                     writes.push((at, what, bytes, mark));
                 }
             }
-            SUBMISSION_US[0].fetch_add((prepared - started).saturating_sub(settled).as_micros() as u64, Ordering::Relaxed);
+            let preparing_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
+            SUBMISSION_US[0].fetch_add(preparing_us, Ordering::Relaxed);
+            larp_core::phase::submission(preparing_us, 0);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -12019,8 +12021,10 @@ impl Host {
         crate::cardzones::layers_unread();
         FINISHED.store(this_submission, Ordering::SeqCst);
         let gpu = prepared.elapsed();
-        SUBMISSION_US[0].fetch_add((prepared - started).as_micros() as u64, Ordering::Relaxed);
+        let preparing_us = (prepared - started).as_micros() as u64;
+        SUBMISSION_US[0].fetch_add(preparing_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
+        larp_core::phase::submission(preparing_us, gpu.as_micros() as u64);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -18566,6 +18570,7 @@ impl Host {
                     crate::slfg::before_present(crate::reflex::presenting(), [width, height]);
                 }
                 crate::xefg::before_present();
+                larp_core::phase::present_call();
                 presented(p.swap_chain.Present(0, present_flags()));
                 crate::xefg::after_present();
                 if streamline {

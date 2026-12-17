@@ -436,7 +436,18 @@ extern "system" fn run_phases(list: usize, b: usize, c: usize, d: usize) -> u64 
     });
     // SAFETY: the address the detour stored, of the function's moved start.
     let original: extern "system" fn(usize, usize, usize, usize) -> u64 = unsafe { std::mem::transmute(RUN_PHASES.load(Ordering::Acquire)) };
-    original(list, b, c, d)
+    larp_core::phase::render_begin();
+    let result = original(list, b, c, d);
+    larp_core::phase::render_end();
+    result
+}
+
+/// Whether the recording threads' hook is in `frame_run_render_phases`
+/// (it marks the render thread's runs for the phase timeline,
+/// `larp_core::phase`; without it the timeline places its own,
+/// `crate::hooks::phase_timeline`).
+pub fn run_phases_hooked() -> bool {
+    RUN_PHASES.load(Ordering::Relaxed) != 0
 }
 
 /// The function of `reset` as it was.

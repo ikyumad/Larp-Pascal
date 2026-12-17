@@ -218,7 +218,11 @@ pub(crate) extern "system" fn wait(
         tick -= 1;
         wait = Duration::ZERO;
     }
-    crate::framewaits::slept(wait.min(limit).as_micros() as u64);
+    let slept_us = wait.min(limit).as_micros() as u64;
+    crate::framewaits::slept(slept_us);
+    if origin {
+        larp_core::phase::origin_waited(slept_us);
+    }
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -250,6 +254,7 @@ pub(crate) extern "system" fn wait(
         crate::host::tick();
         crate::cardmem::pressure_tick(frame);
         crate::stall::start();
+        larp_core::phase::origin();
         crate::reflex::submit_begin();
         crate::xefg::on_frame_begin();
         if !token.is_null() {

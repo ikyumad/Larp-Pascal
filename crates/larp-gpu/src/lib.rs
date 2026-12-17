@@ -104,6 +104,7 @@ mod loopreport;
 pub mod object;
 pub mod overlay;
 mod output_mode;
+pub mod phaseprobe;
 pub mod pipeline;
 mod primitive;
 pub mod query;
