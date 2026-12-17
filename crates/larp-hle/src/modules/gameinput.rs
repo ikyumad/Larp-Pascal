@@ -287,6 +287,9 @@ impl LastInput {
 
 fn note_input(input: LastInput) {
     LAST_INPUT.store(input.code(), Ordering::Relaxed);
+    if input != LastInput::KeyboardMouse {
+        mouse::note_pad_pointer();
+    }
 }
 
 /// The kind of device the player used last; `None` until any is used.
@@ -333,7 +336,8 @@ impl PadActivity {
 static ACTIVITY: PadActivity = PadActivity::new();
 
 fn maps_keys() -> bool {
-    ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
+    !mouse::kbm_off()
+        && ACTIVITY.maps_keys(mouse::controls_mode(), HOST_PAD_USED.load(Ordering::Relaxed), now())
 }
 
 #[cfg(test)]
@@ -1122,6 +1126,9 @@ impl State {
         let mut events = std::mem::take(&mut self.pending);
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
+            keys.clear();
+        }
+        if mouse::kbm_off() {
             keys.clear();
         }
         if !keys.is_empty() {

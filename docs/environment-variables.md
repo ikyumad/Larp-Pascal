@@ -38,6 +38,8 @@ Folder and file variables (`LARP_DATA_DIR`, `LARP_CACHE_DIR`, `LARP_GAME_DIR`, `
 | Variable | Values | Default | Description |
 |---|---|---|---|
 | `LARP_CONTROLS` | `auto`, `mnk`, `pad` | `auto` | `mnk` forces PC Mouse & Keyboard mode; `pad` disables Raw Input mouse capture; `auto` uses KB+M until a gamepad is used. |
+| `LARP_KBM` | `0` (`off`, `false`, `no`, `desligado`) | unset (on) | `0` turns mouse and keyboard off as game input: `LARP_CONTROLS=pad` without the keyboard stand-in, no keys passed to the title, no mouse on the map, and the OS cursor always hidden over the game. The F10 menu still takes keys. |
+| `LARP_HIDE_CURSOR` | `auto`, `always`, `never` | `auto` | The OS cursor over the foreground game window while the mouse is not captured (at start, on the world map, after it). `auto` hides it until the mouse is really moved (4 px) or clicked and hides it again on the next pad input; `always` keeps it hidden; `never` keeps the old behaviour (hidden only while captured). |
 | `LARP_SDL_PATH` | Folder containing `SDL3.dll` | Folder containing `larp.exe` | Sets where the optional SDL controller backend looks for its DLL. See the [controller guide](controls-and-input.md) for SDL and native DualSense support. |
 | `LARP_CONTROLS_INI` | `<path>` | unset (searched) | Explicit `controls.ini` to load (surrounding spaces and quotes are dropped). Unset, it is searched at the Larp root and in `data\7952987A\`, beside `larp.exe`, in the working directory, then in the folder of the title's `settings.ini`. |
 | `LARP_MOUSE_SENS` | float (e.g. `1.0`, `1.5`) | `1.0` | Mouse look sensitivity multiplier (can also be set in `controls.ini`). |

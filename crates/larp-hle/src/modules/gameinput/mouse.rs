@@ -15,6 +15,13 @@
 //!   click = waypoint, drag = pan, wheel = zoom); it is taken back when the map closes.
 //!   With `LARP_MAP_MOUSE=wheel` it stays captured there (no cursor): the wheel
 //!   zooms and the buttons press what they press in play
+//! - `LARP_HIDE_CURSOR=auto|always|never` (`auto` by default): while the mouse
+//!   is not captured, the OS cursor over the foreground client area is hidden
+//!   until the mouse is really moved or clicked, and hidden again by the next
+//!   pad input (at start too, and on the world map); `always` keeps it hidden,
+//!   `never` is the v16.3 behaviour (hidden only while captured)
+//! - `LARP_KBM=0` turns mouse and keyboard off as game input: pad mode without
+//!   the keyboard stand-in, no keys to the title, the cursor always hidden
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -39,6 +46,9 @@ pub enum ControlsMode {
 pub fn controls_mode() -> ControlsMode {
     static MODE: OnceLock<ControlsMode> = OnceLock::new();
     *MODE.get_or_init(|| {
+        if kbm_off() {
+            return ControlsMode::Pad;
+        }
         let v = std::env::var("LARP_CONTROLS")
             .or_else(|_| std::env::var("DARNER_CONTROLS"))
             .unwrap_or_default()
@@ -60,6 +70,149 @@ pub fn mnk_enabled() -> bool {
         let _ = store();
     }
     MNK_LIVE_ENABLED.load(Ordering::Relaxed)
+}
+
+/// `LARP_KBM=0` (or `off`, `false`, `no`, `desligado`): mouse and keyboard
+/// are no game input at all: [`ControlsMode::Pad`] without its keyboard
+/// stand-in, no keys to the title, and the cursor hidden over the game. On
+/// (unset) by default.
+pub fn kbm_off() -> bool {
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| parse_kbm_off(std::env::var("LARP_KBM").ok().as_deref()))
+}
+
+fn parse_kbm_off(v: Option<&str>) -> bool {
+    v.is_some_and(|v| {
+        matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no" | "desligado")
+    })
+}
+
+/// `LARP_HIDE_CURSOR`: the OS cursor over the game's client area while the
+/// mouse is not captured.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HideCursor {
+    /// Hidden until the mouse is really moved or clicked, and again from the
+    /// next pad input on (the default).
+    Auto,
+    /// Always hidden over the foreground client area.
+    Always,
+    /// As v16.3: hidden only while captured (or in pad mode).
+    Never,
+}
+
+fn parse_hide_cursor(v: Option<&str>) -> HideCursor {
+    match v.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("always" | "1" | "on" | "true" | "yes") => HideCursor::Always,
+        Some("never" | "0" | "off" | "false" | "no") => HideCursor::Never,
+        _ => HideCursor::Auto,
+    }
+}
+
+/// `asked`, except that with mouse and keyboard off nothing ever shows the cursor.
+fn effective_hide_cursor(asked: HideCursor, kbm_off: bool) -> HideCursor {
+    if kbm_off && asked == HideCursor::Auto { HideCursor::Always } else { asked }
+}
+
+pub fn hide_cursor_policy() -> HideCursor {
+    static POLICY: OnceLock<HideCursor> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        effective_hide_cursor(
+            parse_hide_cursor(std::env::var("LARP_HIDE_CURSOR").ok().as_deref()),
+            kbm_off(),
+        )
+    })
+}
+
+const POINTER_NONE: u8 = 0;
+const POINTER_MOUSE: u8 = 1;
+const POINTER_PAD: u8 = 2;
+/// What the player last pointed with: nothing yet, the mouse, or a pad.
+static POINTER: AtomicU8 = AtomicU8::new(POINTER_NONE);
+const POINTER_UNSET: u64 = u64::MAX;
+/// Where the cursor was (screen, packed) at the last pad input; the mouse
+/// counts as used once it is [`POINTER_MOTION_PX`] away from it.
+static POINTER_BASE: AtomicU64 = AtomicU64::new(POINTER_UNSET);
+static POINTER_BASE_AT_US: AtomicU64 = AtomicU64::new(0);
+/// How often a held pad re-reads [`POINTER_BASE`].
+const POINTER_REBASE_US: u64 = 250_000;
+const POINTER_MOTION_PX: i32 = 4;
+/// The window whose client area last had the cursor, to hide it at once
+/// when a pad takes over.
+static CURSOR_HWND: AtomicUsize = AtomicUsize::new(0);
+
+fn hides_cursor(policy: HideCursor, pointer: u8) -> bool {
+    match policy {
+        HideCursor::Never => false,
+        HideCursor::Always => true,
+        HideCursor::Auto => pointer != POINTER_MOUSE,
+    }
+}
+
+fn pack_point((x, y): (i32, i32)) -> u64 {
+    (u64::from(x as u32) << 32) | u64::from(y as u32)
+}
+
+fn unpack_point(v: u64) -> Option<(i32, i32)> {
+    (v != POINTER_UNSET).then_some(((v >> 32) as u32 as i32, v as u32 as i32))
+}
+
+fn pointer_motion(base: (i32, i32), at: (i32, i32)) -> bool {
+    at.0.saturating_sub(base.0)
+        .saturating_abs()
+        .saturating_add(at.1.saturating_sub(base.1).saturating_abs())
+        >= POINTER_MOTION_PX
+}
+
+/// The pointer state and its base after the cursor is seen at `at`: the
+/// first sighting only sets the base; a move away from it makes the mouse
+/// the pointer.
+fn pointer_seen_at(pointer: u8, base: Option<(i32, i32)>, at: (i32, i32)) -> (u8, Option<(i32, i32)>) {
+    match base {
+        _ if pointer == POINTER_MOUSE => (pointer, base),
+        Some(b) if pointer_motion(b, at) => (POINTER_MOUSE, Some(at)),
+        Some(_) => (pointer, base),
+        None => (pointer, Some(at)),
+    }
+}
+
+#[cfg(windows)]
+fn pointer_at(at: Option<(i32, i32)>) {
+    let Some(at) = at else { return };
+    let pointer = POINTER.load(Ordering::Relaxed);
+    let base = unpack_point(POINTER_BASE.load(Ordering::Relaxed));
+    let (next, next_base) = pointer_seen_at(pointer, base, at);
+    if next_base != base {
+        POINTER_BASE.store(next_base.map_or(POINTER_UNSET, pack_point), Ordering::Relaxed);
+    }
+    if next != pointer {
+        POINTER.store(next, Ordering::Relaxed);
+    }
+}
+
+fn note_mouse_pointer() {
+    POINTER.store(POINTER_MOUSE, Ordering::Relaxed);
+}
+
+/// A host pad pressed something (`super::note_input`): under
+/// [`HideCursor::Auto`] the cursor goes away again, at once if it is over
+/// the game.
+pub(super) fn note_pad_pointer() {
+    if hide_cursor_policy() == HideCursor::Never {
+        return;
+    }
+    let now = super::now();
+    let prev = POINTER.swap(POINTER_PAD, Ordering::Relaxed);
+    if prev != POINTER_PAD
+        || now.saturating_sub(POINTER_BASE_AT_US.load(Ordering::Relaxed)) >= POINTER_REBASE_US
+    {
+        POINTER_BASE_AT_US.store(now, Ordering::Relaxed);
+        #[cfg(windows)]
+        POINTER_BASE.store(os_cursor_pos().map_or(POINTER_UNSET, pack_point), Ordering::Relaxed);
+    }
+    #[cfg(windows)]
+    if prev != POINTER_PAD {
+        post_null(CURSOR_HWND.load(Ordering::Acquire));
+    }
 }
 
 /// The fewest counts one raw mouse packet moves for the mouse to count as
@@ -2375,6 +2528,128 @@ fn os_post_cursor_sync(hwnd: usize) {
 }
 
 #[cfg(windows)]
+fn post_null(hwnd: usize) {
+    if hwnd == 0 {
+        return;
+    }
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_NULL};
+    unsafe {
+        let _ = PostMessageW(hwnd as windows_sys::Win32::Foundation::HWND, WM_NULL, 0, 0);
+    }
+}
+
+#[cfg(windows)]
+fn os_cursor_pos() -> Option<(i32, i32)> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let mut pt = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut pt) } != 0).then_some((pt.x, pt.y))
+}
+
+/// Whether the cursor is over `hwnd`'s client area (and no other window).
+#[cfg(windows)]
+fn cursor_in_client(hwnd: windows_sys::Win32::Foundation::HWND) -> bool {
+    use windows_sys::Win32::Foundation::{POINT, RECT};
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, WindowFromPoint};
+    let Some((x, y)) = os_cursor_pos() else { return false };
+    let mut pt = POINT { x, y };
+    let mut rc = RECT::default();
+    unsafe {
+        if WindowFromPoint(pt) != hwnd
+            || GetClientRect(hwnd, &mut rc) == 0
+            || ScreenToClient(hwnd, &mut pt) == 0
+        {
+            return false;
+        }
+    }
+    pt.x >= rc.left && pt.x < rc.right && pt.y >= rc.top && pt.y < rc.bottom
+}
+
+/// Takes the arrow off `hwnd`'s client area now if the cursor should be
+/// hidden there (a `WM_SETCURSOR` only comes with the next mouse message).
+#[cfg(windows)]
+fn hide_cursor_now(hwnd: windows_sys::Win32::Foundation::HWND) {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    if hwnd.is_null() || !hides_cursor(hide_cursor_policy(), POINTER.load(Ordering::Relaxed)) {
+        return;
+    }
+    unsafe {
+        if wm::GetForegroundWindow() == hwnd && cursor_in_client(hwnd) {
+            wm::SetCursor(std::ptr::null_mut());
+        }
+    }
+}
+
+#[cfg(windows)]
+fn click_message(message: u32) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    matches!(
+        message,
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+    )
+}
+
+/// The cursor's share of a window message under [`hide_cursor_policy`]:
+/// follows what the player last pointed with (the mouse only when
+/// `track_mouse`) and keeps the arrow off the foreground client area while
+/// it should be hidden. True if the message is consumed (`WM_SETCURSOR`).
+#[cfg(windows)]
+fn pointer_cursor(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    message: u32,
+    wparam: usize,
+    lparam: isize,
+    track_mouse: bool,
+) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    let policy = hide_cursor_policy();
+    if policy == HideCursor::Never || hwnd.is_null() {
+        return false;
+    }
+    match message {
+        wm::WM_SETCURSOR => {
+            if (lparam as u16) != wm::HTCLIENT as u16 {
+                return false;
+            }
+            CURSOR_HWND.store(hwnd as usize, Ordering::Release);
+            if track_mouse {
+                let trigger = u32::from(((lparam as usize) >> 16) as u16);
+                if trigger == wm::WM_MOUSEMOVE {
+                    pointer_at(os_cursor_pos());
+                } else if click_message(trigger) {
+                    note_mouse_pointer();
+                }
+            }
+            if hides_cursor(policy, POINTER.load(Ordering::Relaxed))
+                && unsafe { wm::GetForegroundWindow() == hwnd }
+            {
+                unsafe { wm::SetCursor(std::ptr::null_mut()) };
+                return true;
+            }
+            false
+        }
+        wm::WM_MOUSEMOVE => {
+            if track_mouse {
+                pointer_at(os_cursor_pos());
+            }
+            false
+        }
+        wm::WM_NULL | wm::WM_SETFOCUS | wm::WM_ACTIVATE => {
+            if message == wm::WM_ACTIVATE && (wparam & 0xFFFF) == 0 {
+                return false;
+            }
+            if message != wm::WM_NULL {
+                CURSOR_HWND.store(hwnd as usize, Ordering::Release);
+            }
+            hide_cursor_now(hwnd);
+            false
+        }
+        _ => false,
+    }
+}
+
+#[cfg(windows)]
 fn os_raw_mouse_delta(lparam: isize) -> Option<(i32, i32)> {
     #[cfg(test)]
     if let Some(delta) = with_mock_os(|mock| mock.raw_mouse_delta) {
@@ -2505,6 +2780,7 @@ fn clip_cursor_to_client_center(hwnd: windows_sys::Win32::Foundation::HWND) {
         };
         ClientToScreen(hwnd, &mut center);
         let _ = SetCursorPos(center.x, center.y);
+        POINTER_BASE.store(pack_point((center.x, center.y)), Ordering::Relaxed);
         let clip = RECT {
             left: center.x,
             top: center.y,
@@ -2661,12 +2937,18 @@ pub fn handle_window_message(
             MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
             set_capture(hwnd, false);
         }
+        if pointer_cursor(hwnd, message, wparam, lparam, false) {
+            return true;
+        }
         let foreground = !hwnd.is_null() && unsafe { wm::GetForegroundWindow() == hwnd };
         if should_hide_pad_cursor(message, lparam, foreground) {
             unsafe { wm::SetCursor(std::ptr::null_mut()) };
             return true;
         }
         return false;
+    }
+    if pointer_cursor(hwnd, message, wparam, lparam, true) {
+        return true;
     }
     if target != 0
         && !matches!(message, wm::WM_INPUT | wm::WM_DESTROY | wm::WM_NCDESTROY)
@@ -2707,6 +2989,7 @@ pub fn handle_window_message(
         if route.let_go && owns_capture(target) {
             set_capture(hwnd, false);
             MAP_RELEASED.store(true, Ordering::Relaxed);
+            hide_cursor_now(hwnd);
         }
         if route.to_map && owns_window_focus(capture_hwnd(), raw_input_hwnd(), target) {
             crate::mapmouse::on_message(hwnd, message, wparam, lparam);
@@ -2734,6 +3017,9 @@ pub fn handle_window_message(
         )
     {
         super::note_input(super::LastInput::KeyboardMouse);
+        if message != wm::WM_MOUSEWHEEL {
+            note_mouse_pointer();
+        }
     }
 
     match message {
@@ -2956,6 +3242,7 @@ pub fn handle_window_message(
                 }
                 if deliberate_motion(dx, dy) {
                     super::note_input(super::LastInput::KeyboardMouse);
+                    note_mouse_pointer();
                 }
                 // The direct camera's share (LARP_MOUSE_CAMERA=direct; nothing otherwise).
                 if !RIGHT_STICK_MOUSE_ACTIVE.load(Ordering::Relaxed) {
@@ -3722,6 +4009,65 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    fn kbm_switch_reads_off_only_from_its_off_words() {
+        for off in ["0", "off", " OFF ", "false", "no", "Desligado"] {
+            assert!(parse_kbm_off(Some(off)), "{off}");
+        }
+        for on in ["1", "on", "", "yes", "auto"] {
+            assert!(!parse_kbm_off(Some(on)), "{on}");
+        }
+        assert!(!parse_kbm_off(None));
+    }
+
+    #[test]
+    fn hide_cursor_is_auto_unless_asked_and_always_with_kbm_off() {
+        assert_eq!(parse_hide_cursor(None), HideCursor::Auto);
+        assert_eq!(parse_hide_cursor(Some("auto")), HideCursor::Auto);
+        assert_eq!(parse_hide_cursor(Some("bogus")), HideCursor::Auto);
+        assert_eq!(parse_hide_cursor(Some(" Always ")), HideCursor::Always);
+        assert_eq!(parse_hide_cursor(Some("1")), HideCursor::Always);
+        assert_eq!(parse_hide_cursor(Some("never")), HideCursor::Never);
+        assert_eq!(parse_hide_cursor(Some("0")), HideCursor::Never);
+        assert_eq!(effective_hide_cursor(HideCursor::Auto, false), HideCursor::Auto);
+        assert_eq!(effective_hide_cursor(HideCursor::Auto, true), HideCursor::Always);
+        assert_eq!(effective_hide_cursor(HideCursor::Never, true), HideCursor::Never);
+        assert_eq!(effective_hide_cursor(HideCursor::Always, false), HideCursor::Always);
+    }
+
+    #[test]
+    fn auto_cursor_shows_only_after_the_mouse_was_the_last_pointer() {
+        for pointer in [POINTER_NONE, POINTER_PAD] {
+            assert!(hides_cursor(HideCursor::Auto, pointer));
+            assert!(hides_cursor(HideCursor::Always, pointer));
+            assert!(!hides_cursor(HideCursor::Never, pointer));
+        }
+        assert!(!hides_cursor(HideCursor::Auto, POINTER_MOUSE));
+        assert!(hides_cursor(HideCursor::Always, POINTER_MOUSE));
+        assert!(!hides_cursor(HideCursor::Never, POINTER_MOUSE));
+    }
+
+    #[test]
+    fn only_real_cursor_motion_makes_the_mouse_the_pointer() {
+        for p in [(0, 0), (-1, -2), (1920, 1080), (i32::MIN, i32::MAX)] {
+            assert_eq!(unpack_point(pack_point(p)), Some(p));
+        }
+        assert_eq!(unpack_point(POINTER_UNSET), None);
+        // The first sighting (start, or after a pad input) only sets the base.
+        let (p, base) = pointer_seen_at(POINTER_NONE, None, (500, 300));
+        assert_eq!((p, base), (POINTER_NONE, Some((500, 300))));
+        // Repeated or jittering moves (window moved, synthetic WM_MOUSEMOVE) do not count.
+        assert_eq!(pointer_seen_at(POINTER_PAD, base, (500, 300)), (POINTER_PAD, base));
+        assert_eq!(pointer_seen_at(POINTER_PAD, base, (502, 299)), (POINTER_PAD, base));
+        // A real move does, and the cursor shows.
+        assert_eq!(pointer_seen_at(POINTER_PAD, base, (503, 302)), (POINTER_MOUSE, Some((503, 302))));
+        assert_eq!(pointer_seen_at(POINTER_NONE, base, (500, 296)), (POINTER_MOUSE, Some((500, 296))));
+        // Once the mouse is the pointer nothing changes until a pad input.
+        assert_eq!(pointer_seen_at(POINTER_MOUSE, base, (0, 0)), (POINTER_MOUSE, base));
+        assert!(!pointer_motion((i32::MIN, 0), (i32::MIN + 3, 0)));
+        assert!(pointer_motion((i32::MAX, 0), (i32::MIN, 0)));
     }
 
     fn ks(vk: u8) -> KeyState {
