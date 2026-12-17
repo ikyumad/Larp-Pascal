@@ -173,6 +173,22 @@ const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 fn with_state_raw(
     this: This,
     mark_used: bool,
+    site: usize,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
+    match crate::recordtimes::now() {
+        None => with_state_untimed(this, mark_used, f),
+        Some(started) => {
+            with_state_untimed(this, mark_used, f);
+            crate::recordtimes::add(site, started);
+        }
+    }
+}
+
+#[inline]
+fn with_state_untimed(
+    this: This,
+    mark_used: bool,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     let Some(list) = host_list(this) else { return };
@@ -192,13 +208,34 @@ fn with_state_raw(
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, f);
+    with_state_raw(this, true, crate::recordtimes::OTHER, f);
+}
+
+/// [`with_state`] of a command of kind `site` (`crate::recordtimes`).
+fn with_state_at(this: This, site: usize, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, site, f);
 }
 
 /// As [`with_state`], without flushing a pending emulated mesh batch (used by
 /// mesh dispatches, `ExecuteIndirect`, and lazy state setters that only flush
 /// when their value actually changes).
 fn with_state_mesh_emu(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_mesh_emu_at(this, crate::recordtimes::SETTER, f);
+}
+
+/// [`with_state_mesh_emu`] of a command of kind `site` (`crate::recordtimes`).
+fn with_state_mesh_emu_at(this: This, site: usize, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    match crate::recordtimes::now() {
+        None => with_state_mesh_emu_untimed(this, f),
+        Some(started) => {
+            with_state_mesh_emu_untimed(this, f);
+            crate::recordtimes::add(site, started);
+        }
+    }
+}
+
+#[inline]
+fn with_state_mesh_emu_untimed(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     let Some(list) = host_list_raw(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
@@ -1066,7 +1103,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state_raw(this, false, |host, state| {
+    with_state_raw(this, false, crate::recordtimes::OTHER, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -1117,6 +1154,9 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             None
         }
         1 => {
+            // An aliasing barrier: no depth texture's twins are known to
+            // hold what it does any more (`LARP_TWIN_KEEP`).
+            list.twin_forget(None);
             let first = if b.first.is_null() {
                 b.first
             } else {
@@ -2204,7 +2244,8 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_state, with_state_mesh_emu};
+    use super::{This, with_state_at, with_state_mesh_emu, with_state_mesh_emu_at};
+    use crate::recordtimes::{DISPATCH, DRAW, INDEXED, MESH, STATE};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2219,7 +2260,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        super::with_state_mesh_emu(this, |list, s| s.set_topology(list, topology));
+        with_state_mesh_emu_at(this, STATE, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2228,22 +2269,22 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        super::with_state_mesh_emu(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state_mesh_emu_at(this, STATE, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        super::with_state_mesh_emu(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state_mesh_emu_at(this, STATE, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        super::with_state_mesh_emu(this, |list, s| {
+        with_state_mesh_emu_at(this, STATE, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        super::with_state_mesh_emu(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state_mesh_emu_at(this, STATE, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_state_mesh_emu(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state_mesh_emu_at(this, STATE, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
         with_state_mesh_emu(this, |_, s| s.set_quad_mask(mask));
@@ -2409,7 +2450,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_state_mesh_emu(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state_mesh_emu_at(this, STATE, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -2420,19 +2461,19 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state_mesh_emu(this, |list, s| {
+        with_state_mesh_emu_at(this, DRAW, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
     pub(super) extern "system" fn dispatch(this: This, x: u32, y: u32, z: u32) {
         let _zone = larp_tracy::zone_fine!("list: dispatch");
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, false));
+        with_state_at(this, DISPATCH, |list, s| s.dispatch(list, x, y, z, false));
     }
     /// `DispatchX`; `threads`: x, y and z count threads.
     pub(super) fn dispatch_x(this: This, x: u32, y: u32, z: u32, threads: bool) {
         super::count_dispatch();
-        with_state(this, |list, s| s.dispatch(list, x, y, z, threads));
+        with_state_at(this, DISPATCH, |list, s| s.dispatch(list, x, y, z, threads));
     }
     /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
     /// programs take `x` groups only.
@@ -2443,7 +2484,7 @@ mod state {
             static ONCE: std::sync::Once = std::sync::Once::new();
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
-        super::with_state_mesh_emu(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_mesh_emu_at(this, MESH, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -2462,7 +2503,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("mesh dispatches: an indirect one dropped (said once)"));
             return;
         }
-        super::with_state_mesh_emu(this, |list, s| s.dispatch_mesh(list, x));
+        with_state_mesh_emu_at(this, MESH, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -2474,7 +2515,7 @@ mod state {
     ) {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
-        with_state_mesh_emu(this, |list, s| {
+        with_state_mesh_emu_at(this, INDEXED, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -2523,7 +2564,7 @@ extern "system" fn execute_indirect(
         const DISPATCH: u32 = 2;
         const DISPATCH_SINGLE: u32 = 105;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
-        with_state_mesh_emu(this, |list, s| {
+        with_state_mesh_emu_at(this, crate::recordtimes::INDIRECT, |list, s| {
             ran = s.execute_indirect(list, (kind, stride, max), address, counter);
             if !ran {
                 recording = Some((list.id(), s.indirect_binding()));

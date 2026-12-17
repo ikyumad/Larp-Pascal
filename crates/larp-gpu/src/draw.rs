@@ -3796,6 +3796,33 @@ impl State {
         compute_title: bool,
         compute_host: bool,
     ) -> bool {
+        match crate::recordtimes::now() {
+            None => self.bind_timed(list, p, pso, root_sig, stages, compute_title, compute_host, false),
+            Some(started) => {
+                let bound = self.bind_timed(list, p, pso, root_sig, stages, compute_title, compute_host, true);
+                crate::recordtimes::add(crate::recordtimes::BIND, started);
+                bound
+            }
+        }
+    }
+
+    /// [`Self::bind_inner`]; with `timing` (`LARP_RECORD_TIMES`), its
+    /// parts timed apart (`crate::recordtimes`).
+    #[allow(clippy::too_many_arguments)]
+    fn bind_timed(
+        &mut self,
+        list: &HostList,
+        p: &HostPipeline,
+        pso: &ID3D12PipelineState,
+        root_sig: &ID3D12RootSignature,
+        stages: &[crate::pipeline::host::Stage],
+        compute_title: bool,
+        compute_host: bool,
+        timing: bool,
+    ) -> bool {
+        use crate::recordtimes as times;
+        let at = || timing.then(std::time::Instant::now);
+        let head_at = at();
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
         // Scope thread-local weak shadow lookups (`descriptor::host::find_in_list`)
         // to this list while binding this draw/dispatch (zero TLS traffic when off).
@@ -3859,6 +3886,7 @@ impl State {
             list.keep(pso);
             list.keep(root_sig);
         }
+        times::took(times::BIND_HEAD, head_at);
         for stage in stages {
             let t = stage.translated();
             let plan = &stage.plan;
@@ -3888,6 +3916,7 @@ impl State {
             crate::nullviews::begin();
             // A stage that reads a view descriptor through a table reads
             // its view tables through lists (`t<SLOT_TABLES>`).
+            let tables_at = at();
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
@@ -3910,6 +3939,7 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::nullviews::end(stage.shader.stage, &stage.shader.hash);
             STORES.set(true);
+            times::took(times::BIND_TABLES, tables_at);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!(
                     "draw: dropped, its tables' lists could not be made (a table nothing described, no scratch memory or \
@@ -3920,6 +3950,7 @@ impl State {
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
             let writes = t.stores;
+            let memory_at = at();
             // Title memory by address: what the shader finds it by.
             let memory = if plan.memory {
                 // A shader that stores only through its views declares no copy of title memory
@@ -3934,6 +3965,8 @@ impl State {
             } else {
                 None
             };
+            times::took(times::BIND_MEMORY, memory_at);
+            let user_at = at();
             if let Some((param, dwords)) = stage.user_data {
                 let mut values = std::mem::take(&mut self.scratch.values);
                 values.clear();
@@ -3963,6 +3996,8 @@ impl State {
                 unsafe { self.sent.constants(list, compute_host, param, &values) };
                 self.scratch.values = values;
             }
+            times::took(times::BIND_USER, user_at);
+            let roots_at = at();
             self.scratch.made = made;
             // The instance arrays of the top levels bound to the structure views (`crate::rt`).
             let mut arrays = [None; larp_shader::emit::sites::RTAS_VIEWS as usize];
@@ -3983,7 +4018,10 @@ impl State {
                         let k = u32::from(slot - larp_shader::emit::sites::SLOT_RTAS);
                         let title = plan.structure_user[k as usize]
                             .and_then(|(slot, dword)| self.structure_view_address(compute_title, slot, dword));
-                        let Some((gpu, array)) = crate::rt::structure(list, title, &stage.shader.hash, k) else {
+                        let structure_at = at();
+                        let structure = crate::rt::structure(list, title, &stage.shader.hash, k);
+                        times::took(times::ROOT_STRUCTURES, structure_at);
+                        let Some((gpu, array)) = structure else {
                             return false;
                         };
                         // (its instance array, from the same look-up, for `u<SLOT_INSTANCES + k>`)
@@ -4005,7 +4043,10 @@ impl State {
                     if srv && slot == larp_shader::emit::SLOT_STRIDES {
                         // Ours, not the title's: the shader picks buffers
                         // from the view heap by an index it computes.
-                        match self.heap_buffers(list) {
+                        let buffers_at = at();
+                        let buffers = self.heap_buffers(list);
+                        times::took(times::ROOT_HEAP_BUFFERS, buffers_at);
+                        match buffers {
                             // SAFETY: an open list; the table lives as long
                             // as the heap the list holds.
                             Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
@@ -4018,7 +4059,10 @@ impl State {
                         // Ours, not the title's: the bytes each raw buffer
                         // view of the bound view heap begins before the
                         // title's view, which the shader adds to its offsets.
-                        match self.view_shifts(list) {
+                        let shifts_at = at();
+                        let shifts = self.view_shifts(list);
+                        times::took(times::ROOT_SHIFTS, shifts_at);
+                        match shifts {
                             // SAFETY: an open list; the list holds the table.
                             Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
                             None if p.mesh_emu.is_some() => return false,
@@ -4117,6 +4161,7 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+            times::took(times::BIND_ROOTS, roots_at);
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -4366,8 +4411,10 @@ impl State {
         }
         // Serialize admitted passes through refresh so a later frame cannot
         // overtake an earlier frame's copies.
+        let pass_at = crate::recordtimes::now();
         let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
         if !admit_heap_pass_frame(&FRAME, frame) {
+            crate::recordtimes::took(crate::recordtimes::HEAP_PASS_LOST, pass_at);
             return Some(gpu);
         }
         let started = std::time::Instant::now();
@@ -4569,13 +4616,16 @@ impl State {
         // last-refreshed frame stamp (`Shadow::whole_due`) so an unwatched
         // copy is refreshed at most once per strictly newer frame without
         // keeping a map of past copy IDs.
+        let refresh_at = pass_at.map(|_| std::time::Instant::now());
         for (shadow, from, to) in spans.iter() {
             if shadow.unwatched() && !shadow.whole_due(frame) {
                 continue;
             }
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
+        crate::recordtimes::took(crate::recordtimes::HEAP_PASS_REFRESH, refresh_at);
         drop(_pass);
+        crate::recordtimes::took(crate::recordtimes::HEAP_PASS, pass_at);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -9717,7 +9767,7 @@ fn readable(
                 }
             }
         }
-        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+        (View::Unordered(resource, _, uav), ResourceType::Uav) => {
             #[cfg(feature = "diagnostics")]
             if found == drawstat::OTHER {
                 found = drawstat::TEXTURE_UNORDERED;
@@ -9743,7 +9793,10 @@ fn readable(
                     // twin's, which holds what the texture does from the
                     // title's barrier into that layout on
                     // (`HostList::twin_in`).
-                    Some(twin) => list.holds_twin(twin),
+                    Some(twin) => {
+                        list.holds_twin(twin);
+                        list.twin_wrote(copy, crate::resource::twin_view_planes(twin, uav.as_ref()));
+                    }
                     None => CAST_USE.with_borrow_mut(|c| c.wrote(*resource)),
                 }
             }

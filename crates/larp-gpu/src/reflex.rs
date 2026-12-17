@@ -399,7 +399,9 @@ pub fn tick_begin() {
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
-        slept(before.elapsed().as_micros() as u64);
+        let us = before.elapsed().as_micros() as u64;
+        slept(us);
+        larp_core::phase::reflex_slept(us);
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);

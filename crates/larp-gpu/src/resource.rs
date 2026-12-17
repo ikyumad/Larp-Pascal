@@ -408,6 +408,100 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// What `LARP_TWIN_KEEP` asks of the copies between a depth texture and its
+/// twins (`crate::host` `TwinKept`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum TwinKeep {
+    /// Unset or `0`: every copy is made, nothing is tracked.
+    Off,
+    /// `census`: every copy is made, and those the two already hold the
+    /// same for are counted (what `1` would leave out).
+    Census,
+    /// `1`: the copies between the two where they already hold the same
+    /// are left out.
+    Keep,
+}
+
+/// `LARP_TWIN_KEEP` (off by default), read once.
+///
+/// Ported from LumeGX-RDNA1 (https://github.com/gabztoo/LumeGX-RDNA1, d9b9e5e,
+/// `crates/larp-gpu/src/resource.rs` `twin_keep`, `crates/larp-gpu/src/host.rs`
+/// `TwinKept`), GPL-3.0-or-later; there it is on by default. The census mode
+/// is ours, to count what it would leave out before turning it on.
+pub(crate) fn twin_keep() -> TwinKeep {
+    static MODE: std::sync::OnceLock<TwinKeep> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = twin_keep_mode(std::env::var("LARP_TWIN_KEEP").ok().as_deref());
+        if mode != TwinKeep::Off {
+            tracing::info!("depth twins: LARP_TWIN_KEEP {mode:?}");
+        }
+        mode
+    })
+}
+
+fn twin_keep_mode(value: Option<&str>) -> TwinKeep {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        Some(v) if v == "1" || v == "on" || v == "true" => TwinKeep::Keep,
+        Some(v) if v == "census" || v == "count" => TwinKeep::Census,
+        _ => TwinKeep::Off,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn twin_keep_is_off_unless_asked_for() {
+    assert_eq!(twin_keep_mode(None), TwinKeep::Off);
+    assert_eq!(twin_keep_mode(Some("0")), TwinKeep::Off);
+    assert_eq!(twin_keep_mode(Some("")), TwinKeep::Off);
+    assert_eq!(twin_keep_mode(Some("1")), TwinKeep::Keep);
+    assert_eq!(twin_keep_mode(Some(" census ")), TwinKeep::Census);
+}
+
+/// Copies between depth textures and their colour twins, and depth plane
+/// passes, that `LARP_TWIN_KEEP` left out (or, in its census, would have)
+/// since the last frame-rate line.
+pub(crate) static TWINS_KEPT: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Which of the twins of a depth texture an unordered view of it with the
+/// title's description `desc` names, as the host view is made
+/// (`crate::descriptor::host` `twin_uav`): 1, the colour twin (of the one
+/// plane, or of the stencil plane if the view names plane 1 or a stencil
+/// format); 2, the depth plane's twin. (LumeGX-RDNA1, as above.)
+pub(crate) fn twin_view_planes(twin: &Twin, desc: Option<&[u32; 10]>) -> u8 {
+    if twin.through.is_none() || twin.plane.is_none() {
+        return 1;
+    }
+    stencil_view_planes(desc)
+}
+
+/// [`twin_view_planes`] for a texture with a stencil plane.
+fn stencil_view_planes(desc: Option<&[u32; 10]>) -> u8 {
+    const TEXTURE2D: u32 = 4;
+    const TEXTURE2DARRAY: u32 = 5;
+    let Some(w) = desc else { return 2 };
+    let plane = match w[1] {
+        TEXTURE2D => w[3],
+        TEXTURE2DARRAY => w[5],
+        _ => 0,
+    };
+    if plane == 1 || matches!(pc_format(w[0]), 22 | 47) { 1 } else { 2 }
+}
+
+#[cfg(test)]
+#[test]
+fn stencil_views_name_their_twins() {
+    // No description, or the depth plane: the depth plane's twin.
+    assert_eq!(stencil_view_planes(None), 2);
+    assert_eq!(stencil_view_planes(Some(&[0, 4, 0, 0, 0, 0, 0, 0, 0, 0])), 2);
+    // Plane 1 of a 2D view and of an array view: the stencil plane's.
+    assert_eq!(stencil_view_planes(Some(&[0, 4, 0, 1, 0, 0, 0, 0, 0, 0])), 1);
+    assert_eq!(stencil_view_planes(Some(&[0, 5, 0, 0, 1, 0, 0, 0, 0, 0])), 2);
+    assert_eq!(stencil_view_planes(Some(&[0, 5, 0, 0, 1, 1, 0, 0, 0, 0])), 1);
+    // A stencil format names the stencil plane's.
+    assert_eq!(stencil_view_planes(Some(&[47, 4, 0, 0, 0, 0, 0, 0, 0, 0])), 1);
+}
+
 /// The twin's texture, for the unordered access views of `this`.
 pub(crate) fn twin_resource<'a>(
     this: This,

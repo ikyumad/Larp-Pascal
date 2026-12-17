@@ -251,8 +251,13 @@ pub fn run(
     larp_hle::runtime::use_console_timers();
     // Every thread's stack when the title stops for good (the stall observer).
     larp_hle::modules::d3d12x::stacks_at_stall(larp_loader::dump_stacks);
+    // The phase timeline and the hitch flight recorder (`LARP_PHASE_LOG`,
+    // `LARP_FLIGHT_RECORDER`), before the hooks that mark them.
+    larp_hle::phaseprobe::init();
     #[cfg(feature = "diagnostics")]
     diagnostics();
+    // `LARP_SAMPLE`: where the processor's time goes, sampled (any build).
+    larp_loader::sample_on_schedule();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
     bvh_builder(&image, &hash)?;
@@ -272,6 +277,7 @@ pub fn run(
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    crate::hooks::phase_timeline(&hash, image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());
@@ -338,6 +344,7 @@ pub fn run(
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     drop(_title_watchdog);
+    larp_core::phase::finish();
     println!("title exited with {code}");
     Ok(())
 }

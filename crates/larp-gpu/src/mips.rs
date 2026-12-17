@@ -1082,6 +1082,9 @@ pub fn landed(into: Destination, ok: bool) {
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
+            if d.upload.is_some() && precreate() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             (id, d, shape, new, origin)
         }
     };
@@ -1974,6 +1977,17 @@ fn trim_store_for_submission(
 }
 
 #[test]
+fn precreate_is_off_unless_asked_for() {
+    assert!(!precreate_flag(None));
+    assert!(!precreate_flag(Some("")));
+    assert!(!precreate_flag(Some("0")));
+    assert!(!precreate_flag(Some("off")));
+    assert!(precreate_flag(Some("1")));
+    assert!(precreate_flag(Some(" ON ")));
+    assert!(precreate_flag(Some("true")));
+}
+
+#[test]
 fn mip_submissions_in_the_same_title_frame_skip_rechecking_the_store() {
     let mips = Mutex::new(None);
     let trimmed = AtomicU64::new(0);
@@ -2020,6 +2034,30 @@ fn concurrent_mip_submissions_recheck_under_the_store_lock() {
 /// the found texture there ([`Stored::hashes`], made at its fill and
 /// carried through the card copies of the levels a change keeps). The
 /// found texture is the one shown all the same.
+/// `LARP_MIPS_PRECREATE=1`: make a mip handle's or loaded handle's host
+/// texture on the thread that detiled its levels (no lock held), as soon as
+/// they have an upload, instead of at the drain on `Host::submit`
+/// (`mips_send`): the placed resource's creation leaves the submitting
+/// thread in streaming bursts. Off by default; read once.
+///
+/// Ported from larp-more-better (https://github.com/larp-more-better/larp-more-better,
+/// 309fb14, `crates/larp-gpu/src/mips.rs`, `mips_precreate_enabled`),
+/// GPL-3.0-or-later; there it is on by default.
+fn precreate() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = precreate_flag(std::env::var("LARP_MIPS_PRECREATE").ok().as_deref());
+        if on {
+            tracing::info!("mips: LARP_MIPS_PRECREATE=1: host textures of mip and loaded handles made on the detiling thread");
+        }
+        on
+    })
+}
+
+fn precreate_flag(value: Option<&str>) -> bool {
+    value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
+
 fn kept_check() -> bool {
     #[cfg(feature = "diagnostics")]
     {
@@ -2189,6 +2227,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
+            if d.upload.is_some() && precreate() {
+                let _ = hosted.texture(crate::texevents::Maker::Thread);
+            }
             let layout = shape.layout();
             let slices = if layout.desc.dimension == larp_formats::texture::Dimension::Tex3d { 1 } else { layout.slices };
             let missing = (mips * slices) as usize - d.done.len().min((mips * slices) as usize);
