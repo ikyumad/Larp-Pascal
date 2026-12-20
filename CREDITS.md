@@ -1,5 +1,10 @@
 # Credits & Upstream Attribution
 
+## Créditos da v16.9
+
+- A correção para 24 variantes de terreno reutiliza o tratamento AMD de desvios condicionais de **iceboerg00** (`larp-amd`, `5414ec2`) e **LeagueRaINi** (`larp-amd` #1026), via **VGLALALA** (`vodka-rdna`, `6b35050` e `1d86ea3`). A seleção das variantes e o perfil de memória dos launchers são ajustes do Larp-Navi.
+- A limpeza de texturas descartadas da v16.8 vem de **gabztoo e colaboradores** ([LumeGX-RDNA1](https://github.com/gabztoo/LumeGX-RDNA1), `d9b9e5e`), a partir de **Imontlaji/larp** (#4307, `69f09456` e `cff10e37`). Detalhes e licenças abaixo.
+
 **Larp-Navi** is a derivative work built on top of multiple open-source projects and community forks under **GPL-3.0-or-later**. This document records every base project, upstream contributor, and community fork whose code, patches, or technical designs are included or adapted in this repository.
 
 If any attribution is missing or inaccurate, please open an issue or PR and it will be updated immediately.

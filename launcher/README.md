@@ -13,6 +13,8 @@ C# sources of the two launchers in the package root. `Larp-Navi Seletor.exe` is 
 
 ## Test oracle
 
+Na v16.9, tanto o perfil comum dos dois executáveis quanto os valores esperados no oráculo usam 6 MiB de saída, 4 MiB de compactação e 32 posições (`LARP_MESH_EMU_MB`, `LARP_MESH_COMPACT_MB`, `LARP_MESH_EMU_RING`). O oráculo acompanha essa mudança de perfil; a comparação de linhas e dos arquivos de configuração continua estrita.
+
 The launchers reproduce the old text-mode selector, `Jogar - RDNA1 v8 XeSS (Escolher Qualidade).cmd`. The `.cmd` launchers were removed from the package in v16.7, but a copy of that selector is kept in [`test-oracle/`](test-oracle/) so launcher changes can still be checked against it. It is not part of the release zip and is not meant for playing.
 
 [`test-oracle/matrix.ps1`](test-oracle/matrix.ps1) runs the oracle and `Larp-Navi Seletor.exe --dry-run` side by side in scratch folders, for all 171 combinations the `.cmd` accepts in 6 starting states of `data\7952987A` (plus 18 with `-ExtraStates`), with and without `--sem-mouse`. It never starts the game:

@@ -1,9 +1,18 @@
-//! Driver workarounds for two specific Radeon programs. Adapted from
+//! Driver workarounds for specific Radeon programs. Adapted from
 //! iceboerg00/larp-amd 5414ec2 and LeagueRaINi's larp-amd #1026, via
 //! VGLALALA/vodka-rdna 6b35050 and 1d86ea3. Keep other programs and WARP
 //! on their usual control flow, including divergent-loop handle lifetimes.
 
 use super::{Module, Op, Term, V, pred};
+
+const TERRAIN_ITEM_PRODUCERS: &[u64] = &[
+    0x0cab2df5263700b8, 0x1bc30d0ea2567f45, 0x291093bafc8737b0, 0x45b30d127989d5b6,
+    0x492949150c83ef8c, 0x49fb37801c727142, 0x4a61ecb2d9d2b19e, 0x4f84126402d1c93f,
+    0x56c0a38401e1508f, 0x5f2c4cfa8e5d40d3, 0x773afa981cc52a18, 0x81fafbc3c8d7bb76,
+    0x91816a7291f9f729, 0xa6779788758245e1, 0xaad8a4609fc0a232, 0xab7df883c07b9149,
+    0xb36bceb42bc18359, 0xbb592ebab15e2c4b, 0xc7e8d2105d2a5e58, 0xc95105cdc67c2fb3,
+    0xd4138679ab986ea5, 0xdcb7b1801047743b, 0xe73f844e996fe0ac, 0xf93266e61e93cce5,
+];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum AmdBranches {
@@ -17,6 +26,7 @@ impl AmdBranches {
         match (amd, hash) {
             (true, 0x9991e29feaa26e3e) => Self::Classifier,
             (true, 0xdd24ff46af3ae6ee) => Self::Skinning,
+            (true, hash) if TERRAIN_ITEM_PRODUCERS.contains(&hash) => Self::Classifier,
             _ => Self::Off,
         }
     }
@@ -262,6 +272,43 @@ mod tests {
             assert_eq!(AmdBranches::for_shader(true, hash), expected);
             assert_eq!(AmdBranches::for_shader(false, hash), Off);
         }
+    }
+
+    #[test]
+    fn terrain_variants_use_plain_branches_only_for_amd_item_producers() {
+        for hash in [0x4a61ecb2d9d2b19e, 0xa6779788758245e1, 0xc95105cdc67c2fb3, 0xaad8a4609fc0a232] {
+            assert_eq!(AmdBranches::for_shader(true, hash), AmdBranches::Classifier);
+        }
+        for &hash in super::TERRAIN_ITEM_PRODUCERS {
+            assert_eq!(AmdBranches::for_shader(false, hash), AmdBranches::Off);
+        }
+        for hash in [0x4447be69134e2c8f, 0x228150849658be29, 0x08455ef9437297af, 0x1fa95eef5c15717d] {
+            assert_eq!(AmdBranches::for_shader(true, hash), AmdBranches::Off);
+        }
+    }
+
+    #[test]
+    fn terrain_item_reservations_branch_on_the_count_without_negation_on_amd() {
+        for hash in [0x81fafbc3c8d7bb76, 0xc7e8d2105d2a5e58] {
+            assert_eq!(AmdBranches::for_shader(false, hash), AmdBranches::Off);
+            let mut m = Module::default();
+            let [entry, emit, skip] = [(); 3].map(|_| m.new_block());
+            let i32t = m.int(32);
+            let zero = m.i32(0);
+            let count = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+            let has_items = m.cmp(entry, pred::NE, zero, count);
+            let yes = m.bool(true);
+            let empty = m.bin(entry, Bin::Xor, has_items, yes);
+            m.terminate(entry, Term::CondBr(empty, skip, emit));
+            let void = m.void();
+            let one = m.i32(1);
+            m.emit_dx_op(emit, "barrier", Attr::NoUnwind, void, 80, &[one]);
+            m.terminate(emit, Term::Br(skip));
+            m.terminate(skip, Term::Ret);
+            m.optimise_with_branches(FOLD, AmdBranches::for_shader(true, hash));
+            assert!(matches!(m.term(entry), Some(Term::CondBr(c, t, f)) if (c, t, f) == (has_items, emit, skip)));
+        }
+        assert_eq!(AmdBranches::for_shader(true, 0x795eb95b2e490311), AmdBranches::Off);
     }
 
     #[test]

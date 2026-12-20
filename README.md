@@ -4,19 +4,25 @@
 [![Base: LarpCity v1.3.1-amd-rc.4](https://img.shields.io/badge/base-LarpCity%20v1.3.1--amd--rc.4-informational)](https://github.com/larpcity/larp)
 [![Target: AMD RDNA 1 (Navi 10 / 14)](https://img.shields.io/badge/target-AMD%20RDNA%201%20(RX%205000)-red)](CREDITS.md)
 
-**Larp-Navi** is a community fork of [**LarpCity (`larpcity/larp`)**](https://github.com/larpcity/larp) focused on **AMD RDNA 1 (Navi 10 / Navi 14 — RX 5500 XT, RX 5600 XT, RX 5700, RX 5700 XT)** and GPUs without hardware Mesh Shaders or hardware Ray Tracing.
+**Larp-Navi** é um fork comunitário do [LarpCity](https://github.com/larpcity/larp) voltado para AMD RDNA 1 (RX 5500 XT, 5600 XT, 5700 e 5700 XT), sem Mesh Shaders nem ray tracing em hardware. A base é o **LarpCity v1.3.1-amd-rc.4** com o **larp-nomesh-patch**.
 
-It combines **LarpCity `v1.3.1-amd-rc.4`** with **`larp-nomesh-patch`** and a series of RDNA 1-specific compiler, GPU runtime, VRAM compaction, Async Compute, and upscaling optimizations (`rdna1/v2-fast` up through `v16.7`).
-
-> **Disclaimer:** **This repository contains no game files, code, or assets.** You need your own copy of the game. This project is not affiliated with or endorsed by the game's developer or publisher.
+O pacote não contém o jogo. Você precisa da sua própria cópia legal. O projeto não tem vínculo com a desenvolvedora nem com a distribuidora do jogo.
 
 ---
 
-## Latest Release: v16.7
+## Versão atual: v16.9
 
-[**Larp-Navi v16.7**](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) ships **`Larp-Navi-v16.7-RDNA1.zip`**, a complete ready-to-play package: `bin\larp.exe` v16.7 with its runtime files (`D3D12\` Agility SDK, `fsr\`, `xess\`, `dxil.dll`, `shader-replace\` with the 14 new LumeGX-RDNA1 `.dxil` files), the [launchers](#launchers) (`Larp-Navi Seletor.exe`, the entry point, and `Larp-Navi.exe`), `series-s.cmd` / `series-x.cmd` / `configure.cmd` for manual setups, `LEIA-ME.txt` (pt-BR), `README.txt`, `CREDITS.txt` and `THIRD-PARTY-NOTICES.txt` with every bundled license. No existing Larp package is needed. The zip is the release's only download, next to `SHA256SUMS.txt`; to update an older package, see [Quick Start](#quick-start-rdna-1). The old `Jogar - *.cmd` / `Medir GPU - *.cmd` launchers and their `perfis\` folder are no longer in the package. Release assets never include game files, saves, settings, or caches. The previous release, [v16.4](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.4), stays available for rollback.
+[**Baixar Larp-Navi-v16.9-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v16.9/Larp-Navi-v16.9-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
 
-## Changelog (v16.x)
+### v16.9 — terreno em placas AMD
+
+- O compilador usa diretamente a condição de reserva de itens em 24 variantes de shader do terreno na AMD. Os destinos do desvio são trocados para manter a lógica e a proteção contra laços longos.
+- Os dois launchers reservam 6 MiB para saída e 4 MiB para compactação em 32 posições. Para grupos de 25.088 bytes, cabem 250 em vez de 167. O limite varia conforme o shader e a memória disponível. FastMesh, resolução, qualidade, geração de quadros e controles não mudaram.
+- Inclui a mudança da v16.8 (`992974ad`): limpeza de texturas de cor descartadas no pool compartilhado nas RX 5000 elegíveis (`LARP_ALIAS_CLEAR_UAV=color`).
+
+**Limitação:** ainda podem ocorrer piscadas rápidas no terreno, até repetidamente no mesmo trajeto. O ajuste evita cortes observados no processamento da geometria; não elimina todo o flicker nem comprova ganho de FPS. Os testes visuais foram em uma RX 5500 XT de 8 GB.
+
+## Histórico (v16.x)
 
 ### v16.7 — LumeGX-RDNA1 and larp-more-better ports, GPU upload heaps on Windows 11 23H2 (`ac7dc0b4`)
 Everything below is **on by default**; each line names its kill switch. The launchers (`Larp-Navi Seletor.exe`, `Larp-Navi.exe`) rewrite `user.env` on every launch, so put kill switches in **`user.ps1`** next to `user.env` (create it; `bin\launch.ps1` runs it after reading `user.env`, and no launcher touches it), one line each, e.g. `$env:LARP_FED_MAPPED = '0'`. Only when you start `series-s.cmd` with your own `user.env` can the `NAME=0` line go in `user.env`.
@@ -140,19 +146,17 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 ---
 
-## Quick Start (RDNA 1)
+## Instalação (RDNA 1)
 
-**Download the zip → extract → open `Larp-Navi Seletor.exe` → choose the game folder → Play.**
+Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
 
-1. Download **`Larp-Navi-v16.7-RDNA1.zip`** from the [latest release](https://github.com/kazin1898/Larp-Navi/releases/latest). Right-click it → *Properties* → *Unblock*, then extract it to a folder you own (not *Program Files*: the package keeps its cache, logs and saves inside itself).
-2. Open **`Larp-Navi Seletor.exe`**. On first run it asks for your own unpacked game folder (the one with `game_scarlett_master.exe`) and saves it in `game-dir.txt`, exactly as `configure.cmd` does.
-3. Pick the preset, upscaler, frame generation and mouse/keyboard options and press **Jogar** (default `2 / 8 / 1`: Series S native + FSR 3.1 Native AA + XeSS-FG 2x). The first run is slow while shaders compile.
+1. Baixe o ZIP da [v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9). Compare `Get-FileHash .\Larp-Navi-v16.9-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
+2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil e pressione **Jogar**. **Larp-Navi.exe** usa diretamente 2 / 8 / 1 (Series S nativo, FSR 3.1 Native AA, XeSS-FG 2× com XeLL).
+3. Aguarde a recompilação inicial dos shaders. Para Steam, controles e atualização, consulte **LEIA-ME.txt**.
 
-Requirements: Windows 10/11 x64, an AMD RDNA 1 GPU (tested only on an RX 5500 XT 8 GB), the Microsoft Visual C++ Redistributable 2015-2022 x64, and your own legal copy of the game. `LEIA-ME.txt` in the zip has the full guide in Portuguese (Steam, controls, logs).
+**Atualização:** mantenha a pasta antiga e um backup separado de `data\`. Não sobreponha instalações nem reutilize caches antigos. Os launchers reescrevem `user.env`; um `user.ps1` local é lido depois e pode anular o novo perfil. Para uso manual com `series-s.cmd`, adapte o [exemplo de configuração](tools/rdna1/user.rdna1.example.env). A [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) continua disponível.
 
-**Updating an existing package (v16.4 or older):** download the new zip, extract it to a new folder, and copy over from the old package your `data\` folder (saves and settings), `user.env`, `user.ps1` (if you made one), `game-dir.txt` and `Larp-Navi Seletor.ini`. Keep the old folder until the new one runs. Copying `cache\` is optional (it only saves the one-time shader rebuild). There is no separate `larp.exe` download any more. **Advanced/manual:** copy [`tools/rdna1/user.rdna1.example.env`](tools/rdna1/user.rdna1.example.env) to `user.env` (or edit your own) and start `series-s.cmd`, which runs the game with `user.env` as it is (the launchers rewrite it).
-
-### Recommended `user.env` Baseline (8 GB RDNA 1 — RX 5500 XT / 5600 XT / 5700 XT)
+### Exemplo manual de `user.env` (8 GB RDNA 1)
 
 ```ini
 LARP_PIPELINE_NO_HOLD=1
@@ -163,7 +167,8 @@ LARP_CULL_FIRST=1
 LARP_MESH_FAST=1
 LARP_MESH_FAST_AMD=1
 LARP_MESH_EMU_SYNC=precise
-LARP_MESH_EMU_MB=4
+LARP_MESH_EMU_MB=6
+LARP_MESH_COMPACT_MB=4
 LARP_MESH_EMU_RING=32
 LARP_MESH_ROOT_DELTA=1
 LARP_OPT_SKIP_UNTOUCHED_LISTS=0
@@ -198,20 +203,9 @@ Full documentation on setup, troubleshooting, controls, and environment variable
 
 ---
 
-## Building from Source
+## Compilação
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`, `dxil.dll`).
-
-```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
-$env:RUSTFLAGS = '-C target-cpu=x86-64-v3'
-cargo build --release -p larp
-```
-
-Notes:
-- On first build, `crates/larp-gpu/build.rs` fetches and verifies the MIT-licensed FidelityFX SDK v2.4.0 shader files used by `patches/` (or run `tools\fetch-ffx.ps1` / set `LARP_FFX_DIR` for offline builds — see [`patches/README.md`](patches/README.md)).
-- The Steam launchers are built with [`launcher/build.cmd`](launcher/build.cmd), which writes `Larp-Navi.exe` and `Larp-Navi Seletor.exe` one folder above it (in the package, the folder is `launcher-src\`).
-- Redistributable runtime DLLs (`D3D12Core.dll`, `libxess.dll`, `libxess_fg.dll`, `libxell.dll`, `amd_fidelityfx_*.dll`, `nvngx_dlss.dll`) are **not** stored in this repository; place them beside `larp.exe` in `D3D12\`, `xess\`, `fsr\`, or `dlss\`.
+Veja [BUILD.md](BUILD.md) para os requisitos, o build do runtime e os testes offline dos launchers.
 
 ---
 
