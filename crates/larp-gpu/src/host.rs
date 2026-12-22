@@ -5308,6 +5308,7 @@ struct Deferred {
     mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
     mesh_emu_batch_mask: u64,
     mesh_emu_slot_cursor: Option<usize>,
+    mesh_emu_jumbo_cursor: Option<usize>,
     mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
@@ -5363,6 +5364,7 @@ impl Deferred {
             mesh_emu_batch,
             mesh_emu_batch_mask,
             mesh_emu_slot_cursor,
+            mesh_emu_jumbo_cursor,
             mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -5402,6 +5404,7 @@ impl Deferred {
         mesh_emu_batch.clear();
         *mesh_emu_batch_mask = 0;
         *mesh_emu_slot_cursor = None;
+        *mesh_emu_jumbo_cursor = None;
         mesh_emu_om_tail.clear();
     }
 }
@@ -12601,10 +12604,10 @@ impl HostList {
         true
     }
 
-    /// Allocates the next `mesh_emu` ring slot sequentially for this command list,
+    /// Allocates the next regular `mesh_emu` ring slot sequentially for this command list,
     /// eliminating cross-thread atomic contention and premature `mesh_emu_batch_mask` flushes.
     pub(crate) fn mesh_emu_next_slot<'a>(&self, bufs: &'a crate::mesh_emu::Buffers) -> &'a crate::mesh_emu::Slot {
-        let len = bufs.slot_count();
+        let len = bufs.regular_slot_count();
         let mut d = self.deferred();
         let cur = match d.mesh_emu_slot_cursor {
             Some(c) => c % len,
@@ -12612,6 +12615,23 @@ impl HostList {
         };
         d.mesh_emu_slot_cursor = Some((cur + 1) % len);
         bufs.slot(cur)
+    }
+
+    /// Allocates the next dedicated jumbo slow-path slot for heavy mesh shaders
+    /// (falling back to a regular slot if jumbo slots are disabled).
+    pub(crate) fn mesh_emu_next_jumbo_slot<'a>(&self, bufs: &'a crate::mesh_emu::Buffers) -> &'a crate::mesh_emu::Slot {
+        let n = bufs.jumbo_slot_count();
+        if n == 0 {
+            return self.mesh_emu_next_slot(bufs);
+        }
+        let base = bufs.regular_slot_count();
+        let mut d = self.deferred();
+        let cur = match d.mesh_emu_jumbo_cursor {
+            Some(c) => c % n,
+            None => bufs.reserve_jumbo_start(),
+        };
+        d.mesh_emu_jumbo_cursor = Some((cur + 1) % n);
+        bufs.slot(base + cur)
     }
 
     /// Stash an emulated mesh draw for batched 3-phase processing on
@@ -12994,6 +13014,7 @@ impl HostList {
             deferred.mesh_emu_batch.clear();
             deferred.mesh_emu_batch_mask = 0;
             deferred.mesh_emu_slot_cursor = None;
+            deferred.mesh_emu_jumbo_cursor = None;
             deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
             deferred.mesh_emu_ind_arg = 0;

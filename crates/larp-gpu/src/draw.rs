@@ -6388,6 +6388,12 @@ impl State {
                 return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
             }
         }
+        let use_jumbo = bufs.needs_jumbo_slot(emu.info.group_bytes());
+        let cap = if use_jumbo {
+            bufs.jumbo_group_cap(emu.info.group_bytes())
+        } else {
+            cap
+        };
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
             && Self::mesh_emu_batch_safe(&emu.cs_stage)
@@ -6416,7 +6422,11 @@ impl State {
                 list.keep(&p.root);
             }
             if total <= cap {
-                let slot = list.mesh_emu_next_slot(bufs);
+                let slot = if use_jumbo {
+                    list.mesh_emu_next_jumbo_slot(bufs)
+                } else {
+                    list.mesh_emu_next_slot(bufs)
+                };
                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                     slot_index: slot.index,
                     direct_groups: total,
@@ -6445,7 +6455,11 @@ impl State {
                 let mut base = 0u32;
                 while base < total {
                     let count = (total - base).min(cap);
-                    let slot = list.mesh_emu_next_slot(bufs);
+                    let slot = if use_jumbo {
+                        list.mesh_emu_next_jumbo_slot(bufs)
+                    } else {
+                        list.mesh_emu_next_slot(bufs)
+                    };
                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                         slot_index: slot.index,
                         direct_groups: count,
@@ -6496,7 +6510,11 @@ impl State {
         let mut base = 0u32;
         while base < total {
             let count = (total - base).min(cap);
-            let slot = list.mesh_emu_next_slot(bufs);
+            let slot = if use_jumbo {
+                list.mesh_emu_next_jumbo_slot(bufs)
+            } else {
+                list.mesh_emu_next_slot(bufs)
+            };
             if !self.bind_inner(
                 list,
                 p,
@@ -7008,6 +7026,12 @@ impl State {
         } else {
             crate::mesh_emu::STAT_FAST_IND_NO_PIPE.fetch_add(1, Ordering::Relaxed);
         }
+        let use_jumbo = bufs.needs_jumbo_slot(emu.info.group_bytes());
+        let cap = if use_jumbo {
+            bufs.jumbo_group_cap(emu.info.group_bytes())
+        } else {
+            cap
+        };
         let batching = crate::mesh_emu::batch_enabled();
         let can_batch = (single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some() && !crate::mesh_emu::compact_enabled()))
             && crate::mesh_emu::queue_enabled_for(batching, crate::mesh_emu::compact_enabled())
@@ -7036,7 +7060,11 @@ impl State {
                 list.keep(&p.pso);
                 list.keep(&p.root);
             }
-            let slot = list.mesh_emu_next_slot(bufs);
+            let slot = if use_jumbo {
+                list.mesh_emu_next_jumbo_slot(bufs)
+            } else {
+                list.mesh_emu_next_slot(bufs)
+            };
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                 slot_index: slot.index,
                 direct_groups: 0,
@@ -7076,7 +7104,11 @@ impl State {
         self.sync_mesh_emu_flush(list);
 
 
-        let slot = list.mesh_emu_next_slot(bufs);
+        let slot = if use_jumbo {
+            list.mesh_emu_next_jumbo_slot(bufs)
+        } else {
+            list.mesh_emu_next_slot(bufs)
+        };
         let l = &list.list;
         let ind_before = list.mesh_emu_take_indirect(slot.index);
         let out_before = list.mesh_emu_take_output(slot.index);

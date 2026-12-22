@@ -110,6 +110,33 @@ const COMPACT_FALLBACK_SIZES: &[u64] = &[2 << 20, 1 << 20, 512 << 10];
 /// meshlets so `indirect_fast_cap` does not reject indirect draws back to the slow path.
 const FAST_COMPACT_BYTES: u64 = 6 << 20;
 
+/// Number of dedicated large-output slots appended to the ring for heavy
+/// slow-path mesh shaders (e.g. terrain tessellation `795eb95b` at 25,088 B/group).
+const JUMBO_SLOTS: usize = 4;
+
+/// Default output buffer size for each jumbo slow-path slot (`16 MiB` holds
+/// 668 groups of `795eb95b`, eliminating terrain holes without raising the
+/// regular ring's `output_bytes` or kicking `mesh_fast` draws into `capskip`).
+const DEFAULT_JUMBO_OUTPUT_BYTES: u64 = 16 << 20;
+
+/// Minimum regular-slot group capacity before a slow-path mesh draw is routed
+/// to a dedicated jumbo slot.
+const JUMBO_MIN_GROUPS: u32 = 512;
+
+fn mesh_jumbo_size_for(value: Option<&str>) -> Option<u64> {
+    match value.map(|v| v.trim().to_ascii_lowercase()) {
+        None => Some(DEFAULT_JUMBO_OUTPUT_BYTES),
+        Some(v) if v.is_empty() => Some(DEFAULT_JUMBO_OUTPUT_BYTES),
+        Some(v) if v == "0" || v == "off" || v == "false" => None,
+        Some(v) => v
+            .parse::<u64>()
+            .ok()
+            .filter(|&mb| (8..=64).contains(&mb))
+            .map(|mb| mb << 20)
+            .or(Some(DEFAULT_JUMBO_OUTPUT_BYTES)),
+    }
+}
+
 fn mesh_compact_size_for(value: Option<&str>) -> Option<u64> {
     value
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -163,8 +190,11 @@ pub(crate) struct Slot {
 /// Shared host-side resources for emulated mesh shader execution.
 pub(crate) struct Buffers {
     pub(crate) slots: Vec<Slot>,
+    pub(crate) regular_slots: usize,
     pub(crate) next: AtomicUsize,
+    pub(crate) next_jumbo: AtomicUsize,
     pub(crate) output_bytes: u64,
+    pub(crate) jumbo_output_bytes: u64,
     pub(crate) compact_bytes: u64,
     pub(crate) prep_root: ID3D12RootSignature,
     pub(crate) prep_pso: ID3D12PipelineState,
@@ -202,40 +232,75 @@ unsafe impl Send for Buffers {}
 unsafe impl Sync for Buffers {}
 
 impl Buffers {
-    /// Selects the next ring slot globally (fallback when no per-list cursor is available).
+    /// Selects the next regular ring slot globally (fallback when no per-list cursor is available).
     #[allow(dead_code)]
     pub(crate) fn next_slot(&self) -> &Slot {
-        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let i = self.next.fetch_add(1, Ordering::Relaxed) % self.regular_slots;
         &self.slots[i]
     }
 
     /// Reserves a starting ring offset for a `HostList` so concurrent recording threads
-    /// walk sequential slots without self-colliding on `mesh_emu_batch_mask` after ~14 draws.
+    /// walk sequential regular slots without self-colliding on `mesh_emu_batch_mask` after ~14 draws.
     pub(crate) fn reserve_list_start(&self) -> usize {
-        let len = self.slots.len();
+        let len = self.regular_slots;
         let stride = (len / 3).max(1);
         self.next.fetch_add(stride, Ordering::Relaxed) % len
+    }
+
+    /// Reserves a starting offset within the dedicated jumbo slot pool.
+    pub(crate) fn reserve_jumbo_start(&self) -> usize {
+        let n = self.jumbo_slot_count();
+        if n == 0 {
+            return 0;
+        }
+        self.next_jumbo.fetch_add(1, Ordering::Relaxed) % n
     }
 
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
 
+    pub(crate) fn regular_slot_count(&self) -> usize {
+        self.regular_slots
+    }
+
+    pub(crate) fn jumbo_slot_count(&self) -> usize {
+        self.slots.len().saturating_sub(self.regular_slots)
+    }
+
     pub(crate) fn slot(&self, i: usize) -> &Slot {
         &self.slots[i]
     }
 
-    /// Maximum number of mesh threadgroups that fit into `slot.output` for a
-    /// shader whose per-group slice is `group_bytes` bytes.
-    pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
-        let limit = *GROUP_CAP.get_or_init(|| {
+    fn group_cap_limit() -> u32 {
+        *GROUP_CAP.get_or_init(|| {
             std::env::var("LARP_MESH_EMU_GROUP_CAP").ok()
                 .and_then(|v| v.parse::<u32>().ok())
                 .filter(|&v| v > 0)
                 .unwrap_or(MAX_GROUP_CAP)
                 .min(MAX_GROUP_CAP)
-        });
-        bounded_group_cap(self.output_bytes, group_bytes, limit)
+        })
+    }
+
+    /// Maximum number of mesh threadgroups that fit into a regular `slot.output` for a
+    /// shader whose per-group slice is `group_bytes` bytes.
+    pub(crate) fn group_cap(&self, group_bytes: u32) -> u32 {
+        bounded_group_cap(self.output_bytes, group_bytes, Self::group_cap_limit())
+    }
+
+    /// Maximum number of mesh threadgroups that fit into a dedicated jumbo `slot.output`.
+    pub(crate) fn jumbo_group_cap(&self, group_bytes: u32) -> u32 {
+        bounded_group_cap(self.jumbo_output_bytes, group_bytes, Self::group_cap_limit())
+    }
+
+    /// Whether a slow-path mesh draw with per-group stride `group_bytes` should be
+    /// routed to a dedicated jumbo slot instead of a regular ring slot.
+    pub(crate) fn needs_jumbo_slot(&self, group_bytes: u32) -> bool {
+        if self.jumbo_slot_count() == 0 {
+            return false;
+        }
+        let regular_cap = self.group_cap(group_bytes);
+        regular_cap < JUMBO_MIN_GROUPS && self.jumbo_group_cap(group_bytes) > regular_cap
     }
 
     pub(crate) fn fast_group_cap(&self, info: &larp_shader::emit::MeshEmu) -> u32 {
@@ -1966,6 +2031,7 @@ fn mesh_pool_allowed(size: u64, compact_size: u64, slots: usize, memory: u64) ->
 fn create_buffers(h: &Host) -> Option<Buffers> {
     let custom_bytes = mesh_output_size_for(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
     let custom_compact = mesh_compact_size_for(std::env::var("LARP_MESH_COMPACT_MB").ok().as_deref());
+    let wanted_jumbo = mesh_jumbo_size_for(std::env::var("LARP_MESH_EMU_JUMBO_MB").ok().as_deref());
 
     let memory = mesh_memory_limit(h.adapter_memory(), h.video_memory_groups().map_or(0, |groups| groups[0][0]));
     let preferred_ring = mesh_ring_size(memory);
@@ -1988,9 +2054,18 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
             [preferred_compact, preferred_compact]
         };
         let compact_n = if compact_candidates[0] != compact_candidates[1] { 2 } else { 1 };
+        let regular_cap = if wanted_jumbo.is_some_and(|j| j > size) {
+            RING.saturating_sub(JUMBO_SLOTS)
+        } else {
+            RING
+        };
+        let capped_preferred = preferred_ring.min(regular_cap);
         for &csize in &compact_candidates[..compact_n] {
             compact_size = csize;
-            for count in [preferred_ring, 32].into_iter().take(if preferred_ring == 32 { 1 } else { 2 }) {
+            for count in [capped_preferred, 32.min(regular_cap)]
+                .into_iter()
+                .take(if capped_preferred == 32.min(regular_cap) { 1 } else { 2 })
+            {
                 if !mesh_pool_allowed(size, compact_size, count, memory) {
                     tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
                     continue;
@@ -2039,15 +2114,67 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     chosen = Some((size, made));
                     break 'sizes;
                 }
-                if preferred_ring == 32 {
+                if capped_preferred == 32.min(regular_cap) {
                     break;
                 }
             }
         }
     }
 
-    let (output_bytes, slots) = chosen?;
-    if output_bytes < custom_bytes.unwrap_or(8 << 20) {
+    let (output_bytes, mut slots) = chosen?;
+    let regular_slots = slots.len();
+    let mut jumbo_output_bytes = output_bytes;
+    let jumbo_compact_size = if compact_on { compact_size } else { 64 << 10 };
+    if let Some(jbytes) = wanted_jumbo
+        && jbytes > output_bytes
+        && regular_slots + JUMBO_SLOTS <= RING
+    {
+        let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
+        let total_with_jumbo = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+            .saturating_add(mesh_pool_bytes(jbytes, jumbo_compact_size, JUMBO_SLOTS));
+        if total_with_jumbo <= allowance {
+            let mut jumbo = Vec::with_capacity(JUMBO_SLOTS);
+            let mut ok = true;
+            for offset in 0..JUMBO_SLOTS {
+                let idx = regular_slots + offset;
+                let (Some(output), Some(indirect), Some(slot_map), Some(compact)) = (
+                    h.uav_buffer_now(jbytes),
+                    h.uav_buffer_now(64),
+                    h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4),
+                    h.uav_buffer_now(jumbo_compact_size),
+                ) else {
+                    ok = false;
+                    break;
+                };
+                // SAFETY: valid GPU buffers.
+                let (output_va, indirect_va, slot_map_va, compact_va) = unsafe {
+                    (
+                        output.GetGPUVirtualAddress(),
+                        indirect.GetGPUVirtualAddress(),
+                        slot_map.GetGPUVirtualAddress(),
+                        compact.GetGPUVirtualAddress(),
+                    )
+                };
+                jumbo.push(Slot {
+                    index: idx,
+                    output,
+                    output_va,
+                    indirect,
+                    indirect_va,
+                    slot_map,
+                    slot_map_va,
+                    compact,
+                    compact_va,
+                });
+            }
+            if ok && jumbo.len() == JUMBO_SLOTS {
+                slots.extend(jumbo);
+                jumbo_output_bytes = jbytes;
+            }
+        }
+    }
+    let jumbo_slots = slots.len() - regular_slots;
+    if output_bytes < custom_bytes.unwrap_or(8 << 20) && jumbo_slots == 0 {
         tracing::warn!(output_mb = output_bytes >> 20, "mesh emulation scratch capacity reduced; large draws may be clipped");
     }
 
@@ -2075,14 +2202,20 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let out_va_min = slots.iter().map(|s| s.output_va).min().unwrap_or(0);
     let out_va_max = slots
         .iter()
-        .map(|s| s.output_va.saturating_add(output_bytes))
+        .enumerate()
+        .map(|(i, s)| s.output_va.saturating_add(if i < regular_slots { output_bytes } else { jumbo_output_bytes }))
         .max()
         .unwrap_or(0);
+    let total_pool_bytes = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+        .saturating_add(mesh_pool_bytes(jumbo_output_bytes, jumbo_compact_size, jumbo_slots));
     tracing::info!(
         output_mb = output_bytes >> 20,
+        jumbo_mb = if jumbo_slots > 0 { jumbo_output_bytes >> 20 } else { 0 },
+        jumbo_slots,
         compact_kb = compact_size >> 10,
-        ring = slots.len(),
-        pool_mb = mesh_pool_bytes(output_bytes, compact_size, slots.len()) >> 20,
+        ring = regular_slots,
+        total_slots = slots.len(),
+        pool_mb = total_pool_bytes >> 20,
         max_group_cap = MAX_GROUP_CAP,
         batch = batch_enabled(),
         batch_limit = batch_limit(),
@@ -2095,8 +2228,11 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     Some(Buffers {
         slots,
+        regular_slots,
         next: AtomicUsize::new(0),
+        next_jumbo: AtomicUsize::new(0),
         output_bytes,
+        jumbo_output_bytes,
         compact_bytes: compact_size,
         prep_root,
         prep_pso,
@@ -3155,6 +3291,30 @@ mod tests {
         assert_eq!(bounded_group_cap(4096, 1024, 4096), 4);
         assert_eq!(bounded_group_cap(4096, 1, 2), 2);
         assert_eq!(bounded_group_cap(u64::MAX, 1, u32::MAX), MAX_GROUP_CAP);
+    }
+
+    #[test]
+    fn jumbo_slots_raise_heavy_terrain_cap_without_affecting_fast_cap() {
+        assert_eq!(mesh_jumbo_size_for(None), Some(16 << 20));
+        assert_eq!(mesh_jumbo_size_for(Some("")), Some(16 << 20));
+        assert_eq!(mesh_jumbo_size_for(Some("0")), None);
+        assert_eq!(mesh_jumbo_size_for(Some("off")), None);
+        assert_eq!(mesh_jumbo_size_for(Some("24")), Some(24 << 20));
+        assert_eq!(mesh_jumbo_size_for(Some("4")), Some(16 << 20));
+
+        // 795eb95b2e490311 (MST_DS_TerrainTransform_81e6aabb) = 25,088 B/group:
+        // 4 MiB regular slot clips at 167 groups, 16 MiB jumbo slot holds 668 groups.
+        let regular_cap = bounded_group_cap(4 << 20, 25_088, MAX_GROUP_CAP);
+        let jumbo_cap = bounded_group_cap(16 << 20, 25_088, MAX_GROUP_CAP);
+        assert_eq!(regular_cap, 167);
+        assert_eq!(jumbo_cap, 668);
+        assert!(regular_cap < JUMBO_MIN_GROUPS && jumbo_cap > regular_cap);
+
+        // Fast-path indirect cap stays compared against regular 4 MiB output, not jumbo 16 MiB,
+        // so 4 MiB compact IB (2,730 groups @ 128 prims) keeps `capskip == 0`.
+        let small_stride_regular = bounded_group_cap(4 << 20, 4096, MAX_GROUP_CAP);
+        let fast_cap = fast_index_capacity(4 << 20, 128, bounded_group_cap(4 << 20, 512, MAX_GROUP_CAP));
+        assert_eq!(indirect_fast_cap(small_stride_regular, fast_cap), Some(2730));
     }
 
     /// End-to-end V100 GPU test with `LARP_D3D12_DEBUG=1`:
