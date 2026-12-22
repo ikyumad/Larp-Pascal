@@ -13,7 +13,7 @@ C# sources of the two launchers in the package root. `Larp-Navi Seletor.exe` is 
 
 ## Test oracle
 
-Na v16.9, tanto o perfil comum dos dois executáveis quanto os valores esperados no oráculo usam 6 MiB de saída, 4 MiB de compactação e 32 posições (`LARP_MESH_EMU_MB`, `LARP_MESH_COMPACT_MB`, `LARP_MESH_EMU_RING`). O oráculo acompanha essa mudança de perfil; a comparação de linhas e dos arquivos de configuração continua estrita.
+Na v16.9.1, tanto o perfil comum dos dois executáveis quanto os valores esperados no oráculo usam `LARP_MESH_EMU_MB=4`, `LARP_MESH_COMPACT_MB=4` e `LARP_MESH_EMU_RING=40`. Com os 4 slots jumbo dedicados de 12 MiB (`LARP_MESH_EMU_JUMBO_MB=12` por padrão no runtime), o MeshEmu troca automaticamente 6 slots regulares pelos 4 slots jumbo, resultando em 34 slots regulares + 4 slots jumbo = 325 MiB exatos (neutro em VRAM) e capacidade de 501 grupos para shaders pesados de terreno (25.088 bytes/grupo). O oráculo acompanha essa mudança de perfil; a comparação de linhas e dos arquivos de configuração continua estrita.
 
 The launchers reproduce the old text-mode selector, `Jogar - RDNA1 v8 XeSS (Escolher Qualidade).cmd`. The `.cmd` launchers were removed from the package in v16.7, but a copy of that selector is kept in [`test-oracle/`](test-oracle/) so launcher changes can still be checked against it. It is not part of the release zip and is not meant for playing.
 

@@ -694,13 +694,36 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
             }
             return;
         }
+        let user_addr = address as usize;
+        if user_addr < HEADER || !user_addr.is_multiple_of(HEADER) {
+            tracing::error!(
+                address = format_args!("{user_addr:#x}"),
+                "XMemFreeDefault: invalid block address"
+            );
+            return;
+        }
         let user = address.cast::<u8>();
-        let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        let header = user.sub(HEADER).cast::<[usize; 2]>();
+        let [size, align] = header.read();
+        let Some(layout) = Layout::from_size_align(size, align).ok().filter(|_| {
+            (HEADER..=(1usize << 31)).contains(&align)
+                && size >= align
+                && user_addr.is_multiple_of(align)
+                && user_addr.checked_sub(align).is_some()
+        }) else {
+            tracing::error!(
+                address = format_args!("{user_addr:#x}"),
+                size,
+                align,
+                "XMemFreeDefault: invalid block header"
+            );
+            return;
+        };
+        // Clear the header before freeing so an accidental double-free
+        // hits the guard above instead of passing corrupt values to `dealloc`.
+        header.write([0, 0]);
         HEAP_BYTES.fetch_sub(size, Ordering::Relaxed);
-        dealloc(
-            user.sub(align),
-            Layout::from_size_align_unchecked(size, align),
-        );
+        dealloc(user.sub(align), layout);
     }
 }
 
@@ -2112,6 +2135,35 @@ mod tests {
         assert!(!block.is_null());
         assert!(HEAP_BYTES.load(Ordering::Relaxed) >= before + 1000);
         XMemFreeDefault(block, 0);
+        assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
+    }
+
+    /// `XMemFreeDefault` ignores misaligned addresses and blocks with corrupt headers.
+    #[test]
+    fn xmem_free_default_rejects_invalid_address_and_header() {
+        let before = HEAP_BYTES.load(Ordering::Relaxed);
+        // Misaligned / tiny addresses never dereference a header.
+        XMemFreeDefault(std::ptr::without_provenance_mut(1), 0);
+        XMemFreeDefault(std::ptr::without_provenance_mut(HEADER - 1), 0);
+        XMemFreeDefault(std::ptr::without_provenance_mut(HEADER + 4), 0);
+
+        // Corrupt headers on an aligned buffer are rejected without calling `dealloc`.
+        #[repr(align(64))]
+        struct Aligned([usize; 8]);
+        let mut fake = Aligned([0; 8]);
+        let user = unsafe { fake.0.as_mut_ptr().add(2).cast::<c_void>() };
+        for bad in [
+            [0, 0],                   // zeroed / already freed
+            [128, 8],                 // align < HEADER
+            [128, 24],                // align not power of two
+            [8, HEADER],              // size < align
+            [128, 1usize << 32],      // align > 2^31
+            [128, 64],                // user not aligned to 64 (offset by 16)
+        ] {
+            fake.0[0] = bad[0];
+            fake.0[1] = bad[1];
+            XMemFreeDefault(user, 0);
+        }
         assert_eq!(HEAP_BYTES.load(Ordering::Relaxed), before);
     }
 

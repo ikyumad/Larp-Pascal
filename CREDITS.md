@@ -1,5 +1,10 @@
 # Credits & Upstream Attribution
 
+## Créditos da v16.9.1
+
+- **Correções de compilador, sombras, terreno e barreiras (v16.9.1):** ampliação do tratamento global de desvios negados AMD (`LARP_AMD_BRANCHES`), precisão de amostragem pontual de cascata solar (`LARP_CASCADE_POINT`, `CS_MinMaxGenerateMipMaps`), correção da máscara de redução em samplers de comparação, barreira de culling de janelas distantes (`CS_DistanceWindowEmissivesCulling`), blindagem de fechamento de command lists (`Close 0x80004005`) e slots jumbo neutros em VRAM no MeshEmu (`LARP_MESH_EMU_JUMBO_MB=12`) desenvolvidos e validados no Larp-Navi, com referências técnicas do upstream `larpcity/larp` e **PengVIn-for-RDNA1** ([bit-twins/PengVIn-for-RDNA1](https://github.com/bit-twins/PengVIn-for-RDNA1)).
+- **Guarda defensiva em `XMemFreeDefault`:** inspirada no commit `42967ae` de **PengVIn-for-RDNA1** (portado do upstream `9006c5bc`), adaptada ao alocador de heap Windows do Larp-Navi.
+
 ## Créditos da v16.9
 
 - A correção para 24 variantes de terreno reutiliza o tratamento AMD de desvios condicionais de **iceboerg00** (`larp-amd`, `5414ec2`) e **LeagueRaINi** (`larp-amd` #1026), via **VGLALALA** (`vodka-rdna`, `6b35050` e `1d86ea3`). A seleção das variantes e o perfil de memória dos launchers são ajustes do Larp-Navi.

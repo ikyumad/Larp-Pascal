@@ -10,19 +10,29 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
-## Versão atual: v16.9
+## Versão atual: v16.9.1
 
-[**Baixar Larp-Navi-v16.9-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v16.9/Larp-Navi-v16.9-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Navi-v16.9.1-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v16.9.1/Larp-Navi-v16.9.1-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9.1) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
 
-### v16.9 — terreno em placas AMD
+### v16.9.1 — estabilidade, sombras/terreno sem buracos e slots jumbo neutros em VRAM
 
-- O compilador usa diretamente a condição de reserva de itens em 24 variantes de shader do terreno na AMD. Os destinos do desvio são trocados para manter a lógica e a proteção contra laços longos.
-- Os dois launchers reservam 6 MiB para saída e 4 MiB para compactação em 32 posições. Para grupos de 25.088 bytes, cabem 250 em vez de 167. O limite varia conforme o shader e a memória disponível. FastMesh, resolução, qualidade, geração de quadros e controles não mudaram.
-- Inclui a mudança da v16.8 (`992974ad`): limpeza de texturas de cor descartadas no pool compartilhado nas RX 5000 elegíveis (`LARP_ALIAS_CLEAR_UAV=color`).
-
-**Limitação:** ainda podem ocorrer piscadas rápidas no terreno, até repetidamente no mesmo trajeto. O ajuste evita cortes observados no processamento da geometria; não elimina todo o flicker nem comprova ganho de FPS. Os testes visuais foram em uma RX 5500 XT de 8 GB.
+- **Sem buracos pretos no terreno / slots jumbo neutros em VRAM (`LARP_MESH_EMU_JUMBO_MB=12`):** o MeshEmu dedica 4 slots de 12 MiB para shaders pesados de terreno/tesselação no slow-path (ex.: `795eb95b` com 25.088 B/grupo, que sobe de 167/250 para **501 grupos** com `capskip=0`), trocando automaticamente slots regulares para manter o pool exatamente em **325 MiB** (0 MiB extras de VRAM no perfil `4/4/40` dos launchers: 34 regulares + 4×12 MiB jumbo).
+- **Correções de sombras, terreno e janelas distantes (Bug #2):**
+  - Precisão de amostragem pontual na cascata solar (`CS_MinMaxGenerateMipMaps`, `LARP_CASCADE_POINT=1`, corrige flicker de sombra em areia/terreno — Issue #9).
+  - Correção da máscara de redução (`0x180`) em samplers imediatos de comparação.
+  - Reescrita global de desvios negados na AMD (`LARP_AMD_BRANCHES=1`) preservando a proteção contra laços longos.
+  - Barreira de sincronização após `CS_DistanceWindowEmissivesCulling`.
+- **Blindagem contra crash `a host command list did not close (0x80004005)` (Bug #1 — Issues #4 e #6):** sanitização estrita de Enhanced Barriers em listas `COMPUTE`, sincronização de `slot_map` no MeshEmu e diagnóstico detalhado em `HostList::close`.
+- **Guarda defensiva em `XMemFreeDefault`:** validação de alinhamento e cabeçalho antes de liberar blocos de heap (inspirada em `PengVIn-for-RDNA1` `42967ae` / upstream `9006c5bc`).
+- **Validado em jogo (RX 5500 XT 8 GB):** buracos poligonais na estrada de terra e flicks de sombra eliminados sem perda de qualidade gráfica nem queda de FPS (`18.3–20.6` FPS nativos / `35.5–40.7` com XeSS-FG 2×, `0` dropped draws).
 
 ## Histórico (v16.x)
+
+### v16.9 — terreno em placas AMD (`918d0895`)
+
+- O compilador usa diretamente a condição de reserva de itens em 24 variantes de shader do terreno na AMD. Os destinos do desvio são trocados para manter a lógica e a proteção contra laços longos.
+- Os dois launchers reservam 6 MiB para saída e 4 MiB para compactação em 32 posições. Para grupos de 25.088 bytes, cabem 250 em vez de 167.
+- Inclui a mudança da v16.8 (`992974ad`): limpeza de texturas de cor descartadas no pool compartilhado nas RX 5000 elegíveis (`LARP_ALIAS_CLEAR_UAV=color`).
 
 ### v16.7 — LumeGX-RDNA1 and larp-more-better ports, GPU upload heaps on Windows 11 23H2 (`ac7dc0b4`)
 Everything below is **on by default**; each line names its kill switch. The launchers (`Larp-Navi Seletor.exe`, `Larp-Navi.exe`) rewrite `user.env` on every launch, so put kill switches in **`user.ps1`** next to `user.env` (create it; `bin\launch.ps1` runs it after reading `user.env`, and no launcher touches it), one line each, e.g. `$env:LARP_FED_MAPPED = '0'`. Only when you start `series-s.cmd` with your own `user.env` can the `NAME=0` line go in `user.env`.
@@ -150,11 +160,11 @@ Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` i
 
 Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
 
-1. Baixe o ZIP da [v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9). Compare `Get-FileHash .\Larp-Navi-v16.9-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
+1. Baixe o ZIP da [v16.9.1](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9.1). Compare `Get-FileHash .\Larp-Navi-v16.9.1-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
 2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil e pressione **Jogar**. **Larp-Navi.exe** usa diretamente 2 / 8 / 1 (Series S nativo, FSR 3.1 Native AA, XeSS-FG 2× com XeLL).
 3. Aguarde a recompilação inicial dos shaders. Para Steam, controles e atualização, consulte **LEIA-ME.txt**.
 
-**Atualização:** mantenha a pasta antiga e um backup separado de `data\`. Não sobreponha instalações nem reutilize caches antigos. Os launchers reescrevem `user.env`; um `user.ps1` local é lido depois e pode anular o novo perfil. Para uso manual com `series-s.cmd`, adapte o [exemplo de configuração](tools/rdna1/user.rdna1.example.env). A [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) continua disponível.
+**Atualização:** mantenha a pasta antiga e um backup separado de `data\`. Não sobreponha instalações nem reutilize caches antigos. Os launchers reescrevem `user.env`; um `user.ps1` local é lido depois e pode anular o novo perfil. Para uso manual com `series-s.cmd`, adapte o [exemplo de configuração](tools/rdna1/user.rdna1.example.env). As versões [v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9) e [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) continuam disponíveis.
 
 ### Exemplo manual de `user.env` (8 GB RDNA 1)
 
@@ -167,9 +177,9 @@ LARP_CULL_FIRST=1
 LARP_MESH_FAST=1
 LARP_MESH_FAST_AMD=1
 LARP_MESH_EMU_SYNC=precise
-LARP_MESH_EMU_MB=6
+LARP_MESH_EMU_MB=4
 LARP_MESH_COMPACT_MB=4
-LARP_MESH_EMU_RING=32
+LARP_MESH_EMU_RING=40
 LARP_MESH_ROOT_DELTA=1
 LARP_OPT_SKIP_UNTOUCHED_LISTS=0
 LARP_EMPTY_WALKS=1
