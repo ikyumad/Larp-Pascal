@@ -742,11 +742,14 @@ impl Read {
     fn widen(&mut self) {
         for g in &mut self.kept {
             let before = *g;
-            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 {
+            if g.sync[1] & SYNC_EXECUTE_INDIRECT != 0 && g.sync[1] & SYNC_ALL == 0 {
                 g.sync[1] |= SYNC_COMPUTE_SHADING;
             }
             if g.access[1] & ACCESS_INDIRECT_ARGUMENT != 0 {
                 g.access[1] |= ACCESS_SHADER_RESOURCE;
+                if g.sync[1] & SYNC_ALL == 0 && g.sync[1] != SYNC_NONE && g.sync[1] != SYNC_SPLIT {
+                    g.sync[1] |= SYNC_COMPUTE_SHADING;
+                }
             }
             self.widened += u32::from(*g != before);
         }
@@ -816,13 +819,16 @@ impl Read {
         if let Some(method) = plan_zero(r, &copy.texture, self.direct, self.compute) {
             self.zeroed.push(ZeroEntry { index: self.textures.len(), method });
         }
+        // D3D12 only permits D3D12_TEXTURE_BARRIER_FLAG_DISCARD (bit 0) when
+        // transitioning out of LAYOUT_UNDEFINED.
+        let flags = if before.0 == LAYOUT_UNDEFINED { r.flags & 1 } else { 0 };
         self.textures.push(Texture {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
             resource: copy.texture.as_raw(),
             sub: r.sub,
-            flags: r.flags,
+            flags,
         });
         self.says.push((at, written_layout(r.layout[1])));
     }
@@ -833,7 +839,7 @@ impl Read {
     }
 
     /// One entry of a group: kept, dropped, or made [`FULL`].
-    fn take(&mut self, g: Global) {
+    fn take(&mut self, mut g: Global) {
         if !g.known() {
             #[cfg(feature = "diagnostics")]
             stats::add(stats::UNKNOWN_VALUES, 1);
@@ -843,6 +849,12 @@ impl Read {
         } else if g.sync[1] == SYNC_NONE {
             self.dropped[1] += 1;
         } else {
+            // D3D12 forbids combining D3D12_BARRIER_SYNC_ALL with any other sync bit.
+            for s in &mut g.sync {
+                if *s & SYNC_ALL != 0 {
+                    *s = SYNC_ALL;
+                }
+            }
             self.keep(g);
         }
     }
@@ -1162,7 +1174,8 @@ fn compute_sync(sync: u32) -> u32 {
 }
 
 /// Ensures `sync` includes every `D3D12_BARRIER_SYNC` stage required by the
-/// bits present in `access` on a `COMPUTE` command list.
+/// bits present in `access` on a `COMPUTE` command list, and strips stages
+/// incompatible with `access` (e.g. `COMPUTE_SHADING` paired only with copy).
 fn compute_sync_for_access(mut sync: u32, access: u32) -> u32 {
     if sync == SYNC_ALL || sync == SYNC_NONE || sync == SYNC_SPLIT || access == ACCESS_COMMON || access == ACCESS_NO_ACCESS {
         return sync;
@@ -1174,6 +1187,27 @@ fn compute_sync_for_access(mut sync: u32, access: u32) -> u32 {
     const SYNC_CLEAR_UAV: u32 = 0x8000;
     const SYNC_BUILD_RTAS: u32 = 0x80_0000;
     const SYNC_COPY_RTAS: u32 = 0x100_0000;
+
+    let mut allowed = 0u32;
+    if access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 {
+        allowed |= SYNC_COPY;
+    }
+    if access & ACCESS_INDIRECT_ARGUMENT != 0 {
+        allowed |= SYNC_EXECUTE_INDIRECT;
+    }
+    if access & (ACCESS_CBV | ACCESS_SHADER_RESOURCE) != 0 {
+        allowed |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING;
+    }
+    if access & ACCESS_UNORDERED_ACCESS != 0 {
+        allowed |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_CLEAR_UAV;
+    }
+    if access & ACCESS_RTAS_READ != 0 {
+        allowed |= SYNC_COMPUTE_SHADING | SYNC_RAYTRACING | SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+    }
+    if access & ACCESS_RTAS_WRITE != 0 {
+        allowed |= SYNC_BUILD_RTAS | SYNC_COPY_RTAS;
+    }
+    sync &= allowed;
 
     if access & (ACCESS_COPY_DEST | ACCESS_COPY_SOURCE) != 0 {
         sync |= SYNC_COPY;
@@ -1280,7 +1314,14 @@ fn compute_texture_side(sync: u32, access: u32, layout: u32, allow_undefined: bo
 fn sanitize_compute_global(b: &Global) -> Global {
     let (sb, ab) = compute_global_side(b.sync[0], b.access[0]);
     let (sa, aa) = compute_global_side(b.sync[1], b.access[1]);
-    Global { sync: [sb, sa], access: [ab, aa] }
+    let mut g = Global { sync: [sb, sa], access: [ab, aa] };
+    // Enforce D3D12's global access-pair rule (e.g. ACCESS_COMMON before requires
+    // ACCESS_COMMON after) whenever neither side is SYNC_NONE/SYNC_SPLIT.
+    let no_side = |s: u32| s == SYNC_NONE || s == SYNC_SPLIT;
+    if !no_side(sb) && !no_side(sa) && !g.global_takes() {
+        g.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    g
 }
 
 fn sanitize_compute_texture(b: &Texture) -> Texture {
@@ -2936,11 +2977,22 @@ mod tests {
         );
         assert_eq!(
             compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 28, false),
-            (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_COPY_SOURCE, 28),
+            (SYNC_COPY, ACCESS_COPY_SOURCE, 28),
         );
         assert_eq!(
             compute_texture_side(SYNC_COMPUTE_SHADING, ACCESS_COMMON, 29, false),
-            (SYNC_COMPUTE_SHADING | SYNC_COPY, ACCESS_COPY_DEST, 29),
+            (SYNC_COPY, ACCESS_COPY_DEST, 29),
+        );
+        // Global barrier with ACCESS_COMMON before must normalize after to ACCESS_COMMON.
+        assert_eq!(
+            sanitize_compute_global(&Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COPY_DEST | ACCESS_COPY_SOURCE],
+            }),
+            Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_COPY],
+                access: [ACCESS_COMMON, ACCESS_COMMON],
+            },
         );
         // LayoutAfter may never stay UNDEFINED.
         let (_, _, la) = compute_texture_side(SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_UNDEFINED, false);
@@ -3051,6 +3103,25 @@ mod tests {
             list.Barrier(&groups);
             list.Close().expect("COMPUTE command list failed to close with sanitized barriers");
         }
+    }
+
+    #[test]
+    fn global_take_and_widen_preserve_d3d12_sync_rules() {
+        let mut r = Read::default();
+        // SYNC_ALL combined with other bits must collapse to SYNC_ALL alone.
+        r.take(Global { sync: [SYNC_ALL | SYNC_COMPUTE_SHADING, SYNC_ALL | SYNC_EXECUTE_INDIRECT], access: [ACCESS_COMMON, ACCESS_COMMON] });
+        assert_eq!(r.kept.len(), 1);
+        assert_eq!(r.kept[0].sync, [SYNC_ALL, SYNC_ALL]);
+        // Widening SYNC_ALL must never OR SYNC_COMPUTE_SHADING back onto SYNC_ALL.
+        r.widen();
+        assert_eq!(r.kept[0].sync, [SYNC_ALL, SYNC_ALL]);
+
+        // Widening ACCESS_INDIRECT_ARGUMENT when sync lacks COMPUTE_SHADING must add both.
+        let mut r2 = Read::default();
+        r2.take(Global { sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT] });
+        r2.widen();
+        assert_eq!(r2.kept[0].sync[1], SYNC_EXECUTE_INDIRECT | SYNC_COMPUTE_SHADING);
+        assert_eq!(r2.kept[0].access[1], ACCESS_INDIRECT_ARGUMENT | ACCESS_SHADER_RESOURCE);
     }
 }
 

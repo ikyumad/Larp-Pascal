@@ -5,7 +5,11 @@ pub(crate) const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
 pub(crate) const LAYOUT_UNDEFINED: u32 = u32::MAX;
 
 pub(crate) const fn texture_scope(layout: u32, access: u32, sync: u32) -> (u32, u32) {
-    if access == ACCESS_NO_ACCESS && layout != LAYOUT_UNDEFINED {
+    if layout == LAYOUT_UNDEFINED {
+        // D3D12 forbids pairing LAYOUT_UNDEFINED with any access other than NO_ACCESS.
+        let sync = if sync == SYNC_NONE || sync & SYNC_ALL != 0 { SYNC_ALL } else { sync };
+        (ACCESS_NO_ACCESS, sync)
+    } else if access == ACCESS_NO_ACCESS {
         (ACCESS_COMMON, SYNC_ALL)
     } else if sync == SYNC_NONE || sync & SYNC_ALL != 0 {
         (access, SYNC_ALL)
@@ -31,6 +35,9 @@ mod tests {
     fn undefined_keeps_no_access_and_orders_aliases() {
         assert_eq!(texture_scope(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), (ACCESS_NO_ACCESS, SYNC_ALL));
         assert_eq!(texture_scope(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, 0x200), (ACCESS_NO_ACCESS, 0x200));
+        assert_eq!(texture_scope(LAYOUT_UNDEFINED, ACCESS_COMMON, SYNC_NONE), (ACCESS_NO_ACCESS, SYNC_ALL));
+        assert_eq!(texture_scope(LAYOUT_UNDEFINED, 0x80, 0x200), (ACCESS_NO_ACCESS, 0x200));
+        assert_eq!(texture_scope(LAYOUT_UNDEFINED, 0x80, SYNC_ALL | 0x200), (ACCESS_NO_ACCESS, SYNC_ALL));
     }
 
     #[test]

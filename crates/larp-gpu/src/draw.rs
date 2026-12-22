@@ -3181,7 +3181,11 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
+        const MAX_RTVS: usize = 8;
         for record in &self.target_views {
+            if rtvs.len() >= MAX_RTVS {
+                break;
+            }
             let Some(texture) = crate::resource::host_resource(record.resource) else {
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
@@ -9231,6 +9235,17 @@ impl State {
         let recorded = self.record_before(list, kind == DISPATCH, || {
             format!("indirect kind {kind} max {max} stride {stride} at {arguments:#x}{}", if parts.is_some() { " in parts" } else { "" })
         });
+        if at % 4 != 0 || (parts.is_none() && args.left(arguments) < len) {
+            why("indirect arguments misaligned or exceed host buffer");
+            return false;
+        }
+        if let Some((s, count_at)) = &counter {
+            let off = s.offset(*count_at);
+            if off % 4 != 0 || s.left(*count_at) < 4 {
+                why("indirect count buffer misaligned or out of bounds");
+                return false;
+            }
+        }
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         unsafe {

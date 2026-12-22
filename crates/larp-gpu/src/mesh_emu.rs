@@ -946,7 +946,10 @@ pub(crate) fn flush_batch(
             }
         }
     }
-    sync_point(list, &pre_cs_buf[..n_pre_cs], Wait::None, !use_compact);
+    // `slot.slot_map` is read by Phase 2 mesh CS (compute shader) when `has_multi`,
+    // so never narrow `NON_PIXEL_SHADER_RESOURCE` to `VERTEX_SHADING` only when
+    // multi-indirect slot maps are present in `pre_cs_buf`.
+    sync_point(list, &pre_cs_buf[..n_pre_cs], Wait::None, !use_compact && !has_multi);
 
     // Phase 2: All emulated mesh compute dispatches back-to-back, grouped by
     // `(cs_root, cs_pso)` to slash Compute PSO switches and root rebinds (all
@@ -1570,12 +1573,26 @@ fn transitions_opt(
     let mut stack: [std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>; RING * 4] =
         [const { std::mem::MaybeUninit::uninit() }; RING * 4];
     let mut count = 0usize;
+    let flush = |stack: &[std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>], count: &mut usize| {
+        if *count == 0 {
+            return;
+        }
+        // SAFETY: `stack[..*count]` are initialized `D3D12_RESOURCE_BARRIER`s borrowing live resources.
+        unsafe {
+            let slice = std::slice::from_raw_parts(stack.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), *count);
+            list.ResourceBarrier(slice);
+        }
+        *count = 0;
+    };
     for entry in items {
         let Some((res, before, after)) = *entry else {
             continue;
         };
-        if before == after || count >= RING * 4 {
+        if before == after {
             continue;
+        }
+        if count == RING * 4 {
+            flush(&stack, &mut count);
         }
         stack[count].write(D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -1594,14 +1611,7 @@ fn transitions_opt(
         });
         count += 1;
     }
-    if count == 0 {
-        return;
-    }
-    // SAFETY: `stack[..count]` are initialized `D3D12_RESOURCE_BARRIER`s borrowing live resources.
-    unsafe {
-        let slice = std::slice::from_raw_parts(stack.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), count);
-        list.ResourceBarrier(slice);
-    }
+    flush(&stack, &mut count);
 }
 
 /// Emits a global UAV barrier (`pResource = null`) to flush all prior UAV

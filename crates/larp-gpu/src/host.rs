@@ -3705,6 +3705,10 @@ pub(crate) struct HostList {
     /// by `clear()`, so `reset()` skips a redundant second `clear()` on lists
     /// already cleared in `release()`.
     dirty: std::sync::atomic::AtomicBool,
+    /// True while the underlying D3D12 command list is closed (either created
+    /// via `CreateCommandList1` or after `HostList::close()`). Guards against
+    /// double-`Close()` and post-`Close()` recording, which return `E_FAIL (0x80004005)`.
+    closed: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -8421,6 +8425,7 @@ impl Host {
                 has_barrier: std::sync::atomic::AtomicBool::new(false),
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
+                closed: std::sync::atomic::AtomicBool::new(!open),
                 twins: Mutex::default(),
                 twin_kept: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
@@ -12513,7 +12518,22 @@ impl HostList {
         times
     }
 
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
     pub(crate) fn close(&self) {
+        if self.closed.swap(true, Ordering::AcqRel) {
+            static DOUBLE_CLOSE: std::sync::Once = std::sync::Once::new();
+            DOUBLE_CLOSE.call_once(|| {
+                tracing::warn!(
+                    list = self.id(),
+                    compute = self.compute,
+                    "command lists: ignored Close() on an already-closed host command list (would return E_FAIL 0x80004005)"
+                );
+            });
+            return;
+        }
         // Flush any deferred emulated mesh draws and return their ring
         // slots to `COMMON` in one batched barrier before the list's close.
         self.flush_mesh_emu();
@@ -12542,6 +12562,7 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            let (q_used, q_open, q_seg) = self.queries.close_diag();
             let last = if dred_on() {
                 let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
                 let from = notes.len().saturating_sub(48);
@@ -12555,9 +12576,11 @@ impl HostList {
                 "; LARP_D3D12_DRED=1 lists the commands noted into it".to_owned()
             };
             fail(format_args!(
-                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, compute={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={}){last}",
+                "a host command list did not close ({e}): a command recorded into it was invalid (list={}, compute={}, mesh_used={}, mesh_flushes={}, mesh_batch={}, mesh_compact={}, q_used={}, q_open={}, q_seg={}, pix_open={}, barrier={}, away={}){last}",
                 self.id(), self.compute, self.mesh_emu_used.load(Ordering::Relaxed), self.mesh_emu_flush_gen(),
-                crate::mesh_emu::batch_enabled(), crate::mesh_emu::compact_enabled()
+                crate::mesh_emu::batch_enabled(), crate::mesh_emu::compact_enabled(),
+                q_used, q_open, q_seg, open,
+                self.has_barrier.load(Ordering::Relaxed), self.has_away.load(Ordering::Relaxed)
             ));
         }
         self.closed_side(LEASE_LIST);
@@ -12944,6 +12967,7 @@ impl HostList {
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
+            self.closed.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -20871,6 +20895,7 @@ pub(crate) mod pix_test_support {
             has_barrier: std::sync::atomic::AtomicBool::new(false),
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
+            closed: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             twin_kept: Mutex::default(),
             has_twin_kept: std::sync::atomic::AtomicBool::new(false),
@@ -20933,6 +20958,11 @@ pub(crate) mod pix_test_support {
         // Closing the HostList emits 2 matching EndEvents right before Close
         // and resets pix_depth to 0.
         host_list.close();
+        assert!(host_list.is_closed());
+        // Calling close() a second time must be a no-op (avoiding D3D12 Close E_FAIL).
+        let ops_after_first = log.ops.lock().unwrap().len();
+        host_list.close();
+        assert_eq!(log.ops.lock().unwrap().len(), ops_after_first);
         assert_eq!(host_list.pix_depth(), 0);
         log.assert_no_failures();
         assert_eq!(

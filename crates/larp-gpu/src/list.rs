@@ -281,12 +281,18 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
 }
 
 /// The host list behind a title list without flushing `mesh_emu`.
+/// Returns `None` once the host list has been closed so nothing records into a
+/// closed D3D12 command list.
 fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
     // SAFETY: the title passes one of our lists.
-    unsafe { (*this.cast::<List>()).host.as_ref() }
+    let host = unsafe { (*this.cast::<List>()).host.as_ref() }?;
+    if host.is_closed() {
+        return None;
+    }
+    Some(host)
 }
 
 /// The host list behind a title list, if there is a host GPU. Flushes any
@@ -332,6 +338,9 @@ pub(crate) fn with_recording<R>(
     // SAFETY: one of our lists, by its table.
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
+    if host.is_closed() {
+        return None;
+    }
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
     Some(f(host, &mut state))
@@ -603,6 +612,9 @@ fn cut_with(
         list.gate.push(wait);
         return;
     };
+    // Flush any queued emulated mesh draws BEFORE handing over occlusion queries
+    // so they are counted inside the query segment on `current` rather than after `EndQuery`.
+    current.flush_mesh_emu();
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.close();
@@ -725,6 +737,9 @@ fn end_at_write_with(
         write(WRITE_NO_LIST);
         return;
     };
+    // Flush any queued emulated mesh draws BEFORE handing over occlusion queries
+    // so they are counted inside the query segment on `current` rather than after `EndQuery`.
+    current.flush_mesh_emu();
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.end_at_write();
@@ -1103,12 +1118,24 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state_raw(this, false, crate::recordtimes::OTHER, |host, state| {
+    // Reset accesses `list.host` directly because the host list is closed before `host.reset()` re-opens it.
+    let started = crate::recordtimes::now();
+    // SAFETY: the title passes one of our lists.
+    let list_ref = unsafe { &*this.cast::<List>() };
+    if let Some(host) = list_ref.host.as_ref() {
+        #[cfg(feature = "diagnostics")]
+        let copy_started = std::time::Instant::now();
+        let mut state = list_ref.state.lock().unwrap_or_else(|e| e.into_inner());
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
         state.reset(pipeline);
-    });
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::recorded(copy_started);
+    }
+    if let Some(started) = started {
+        crate::recordtimes::add(crate::recordtimes::OTHER, started);
+    }
     S_OK
 }
 
@@ -1988,11 +2015,15 @@ extern "system" fn clear_dsv(
     if crate::resource::depth_and_unordered(record.resource) {
         crate::resource::DEPTH_UNORDERED[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
+    let clear_flags = flags & 3;
+    if clear_flags == 0 {
+        return;
+    }
     let dsv = host.dsv(texture, record.depth_desc().as_ref());
     // SAFETY: an open list, a fresh view of a live texture.
     unsafe {
         list.list
-            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(flags as i32 & 3), depth, stencil, rects)
+            .ClearDepthStencilView(dsv, D3D12_CLEAR_FLAGS(clear_flags as i32), depth, stencil, rects)
     };
 }
 
@@ -2416,37 +2447,33 @@ mod state {
         depth: *const u64,
     ) {
         let _zone = larp_tracy::zone_fine!("list: targets");
+        const MAX_RTVS: u32 = 8;
+        if count > MAX_RTVS {
+            static OVER_RTVS: std::sync::Once = std::sync::Once::new();
+            OVER_RTVS.call_once(|| {
+                tracing::warn!(
+                    count,
+                    "render targets: title passed more than 8 RTVs to OMSetRenderTargets; clamping to 8 (would fail Close with E_FAIL 0x80004005)"
+                );
+            });
+        }
+        let clamped = count.min(MAX_RTVS);
         // A copy of the handles, on the stack up to the eight targets a
-        // list sets at most.
+        // list sets at most (`D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT`).
         let mut fixed = [0u64; 8];
-        let more: Vec<u64>;
         let handles: &[u64] = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            match fixed.get_mut(..count as usize) {
-                Some(fixed) => {
-                    for (i, h) in fixed.iter_mut().enumerate() {
-                        *h = first + 128 * i as u64;
-                    }
-                    fixed
-                }
-                None => {
-                    more = (0..u64::from(count)).map(|i| first + 128 * i).collect();
-                    &more
-                }
+            let slice = &mut fixed[..clamped as usize];
+            for (i, h) in slice.iter_mut().enumerate() {
+                *h = first + 128 * i as u64;
             }
+            slice
         } else {
-            let given = items(handles, count);
-            match fixed.get_mut(..given.len()) {
-                Some(fixed) => {
-                    fixed.copy_from_slice(given);
-                    fixed
-                }
-                None => {
-                    more = given.to_vec();
-                    &more
-                }
-            }
+            let given = items(handles, clamped);
+            let slice = &mut fixed[..given.len()];
+            slice.copy_from_slice(given);
+            slice
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
@@ -2926,6 +2953,9 @@ fn apply_pix_marker_if(this: This, marker: crate::pix::DecodedMarker, forward: b
     let Some(host) = list.host.as_ref() else {
         return;
     };
+    if host.is_closed() {
+        return;
+    }
     match marker.kind {
         crate::pix::EventKind::SetMarker => host.pix_set_marker(&marker.name),
         crate::pix::EventKind::BeginEvent => {

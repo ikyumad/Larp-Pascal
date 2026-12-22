@@ -214,6 +214,11 @@ impl OnList {
     pub(crate) fn hold(&self, answers: Arc<Answers>) {
         self.state().hold(&answers);
     }
+    /// Diagnostic snapshot `(used_slots, open_queries, segment_active)` for close failure logs.
+    pub(crate) fn close_diag(&self) -> (u32, usize, bool) {
+        let q = self.state();
+        (q.used, q.open.len(), q.segment.is_some())
+    }
     fn state(&self) -> std::sync::MutexGuard<'_, Queries> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -309,6 +314,11 @@ impl Queries {
     fn begin_segment(&mut self, list: &crate::host::HostList) {
         if self.open.is_empty() {
             return;
+        }
+        if self.segment.is_some() {
+            // Never emit a nested BeginQuery while an occlusion segment is still active
+            // (D3D12 fails Close() with E_FAIL 0x80004005).
+            self.end_segment(list);
         }
         let slot = self.used;
         if (slot / CHUNK) as usize >= self.chunks.len() {
@@ -420,7 +430,7 @@ fn chunk() -> Option<Chunk> {
 /// The title's `BeginQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_BEGINS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if kind != OCCLUSION || list.compute {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -462,7 +472,7 @@ pub(crate) fn begin(list: &crate::host::HostList, heap: This, kind: u32, index: 
 /// The title's `EndQuery(heap, kind, index)` on host list `list`.
 pub(crate) fn end(list: &crate::host::HostList, heap: This, kind: u32, index: u32) {
     count(C_ENDS + type_place(kind), 1);
-    if kind != OCCLUSION {
+    if kind != OCCLUSION || list.compute {
         return;
     }
     let Some(heap) = occlusion(heap, index) else { return };
@@ -549,7 +559,7 @@ pub(crate) fn hand_over(list: &crate::host::HostList) -> Vec<Open> {
 
 /// The queries `open` of the part before `list` go on in it.
 pub(crate) fn take_over(list: &crate::host::HostList, open: Vec<Open>) {
-    if open.is_empty() {
+    if open.is_empty() || list.compute {
         return;
     }
     let mut q = list.queries().state();
@@ -574,7 +584,7 @@ fn drain_open<T>(open: &mut Vec<T>, mut finish: impl FnMut(T)) {
 pub(crate) fn close(list: &crate::host::HostList) {
     use windows::Win32::Graphics::Direct3D12::D3D12_QUERY_TYPE_OCCLUSION;
     let mut q = list.queries().state();
-    if q.used == 0 && q.open.is_empty() {
+    if q.used == 0 && q.open.is_empty() && q.segment.is_none() {
         return;
     }
     q.end_segment(list);
