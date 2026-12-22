@@ -114,14 +114,40 @@ const FAST_COMPACT_BYTES: u64 = 6 << 20;
 /// slow-path mesh shaders (e.g. terrain tessellation `795eb95b` at 25,088 B/group).
 const JUMBO_SLOTS: usize = 4;
 
-/// Default output buffer size for each jumbo slow-path slot (`16 MiB` holds
-/// 668 groups of `795eb95b`, eliminating terrain holes without raising the
+/// Default output buffer size for each jumbo slow-path slot (`12 MiB` holds
+/// 501 groups of `795eb95b`, eliminating terrain holes without raising the
 /// regular ring's `output_bytes` or kicking `mesh_fast` draws into `capskip`).
-const DEFAULT_JUMBO_OUTPUT_BYTES: u64 = 16 << 20;
+const DEFAULT_JUMBO_OUTPUT_BYTES: u64 = 12 << 20;
 
 /// Minimum regular-slot group capacity before a slow-path mesh draw is routed
-/// to a dedicated jumbo slot.
-const JUMBO_MIN_GROUPS: u32 = 512;
+/// to a dedicated jumbo slot (`256` on a 4 MiB regular slot targets only ultra-wide
+/// `> 16 KiB/group` shaders like `795eb95b` at 25,088 B/group, keeping ordinary
+/// slow draws on the regular ring so `avg_batch` stays full).
+const JUMBO_MIN_GROUPS: u32 = 256;
+
+/// Minimum regular ring slots preserved when trading slots for VRAM-neutral jumbo slots
+/// (`28 + JUMBO_SLOTS == 32`, keeping `slot_count() >= 32`).
+const MIN_REGULAR_WITH_JUMBO: usize = 28;
+
+fn regular_slots_for_jumbo(
+    preferred_ring: usize,
+    output_bytes: u64,
+    compact_size: u64,
+    jumbo_bytes: u64,
+    jumbo_compact_size: u64,
+) -> usize {
+    if jumbo_bytes <= output_bytes {
+        return preferred_ring.min(RING);
+    }
+    let max_regular = RING.saturating_sub(JUMBO_SLOTS);
+    let per_regular = mesh_pool_bytes(output_bytes, compact_size, 1);
+    let jumbo_cost = mesh_pool_bytes(jumbo_bytes, jumbo_compact_size, JUMBO_SLOTS);
+    let trade = if per_regular == 0 { 0 } else { jumbo_cost.div_ceil(per_regular) as usize };
+    preferred_ring
+        .saturating_sub(trade)
+        .max(MIN_REGULAR_WITH_JUMBO.min(preferred_ring))
+        .min(max_regular)
+}
 
 fn mesh_jumbo_size_for(value: Option<&str>) -> Option<u64> {
     match value.map(|v| v.trim().to_ascii_lowercase()) {
@@ -2054,17 +2080,23 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
             [preferred_compact, preferred_compact]
         };
         let compact_n = if compact_candidates[0] != compact_candidates[1] { 2 } else { 1 };
-        let regular_cap = if wanted_jumbo.is_some_and(|j| j > size) {
-            RING.saturating_sub(JUMBO_SLOTS)
-        } else {
-            RING
-        };
-        let capped_preferred = preferred_ring.min(regular_cap);
+        let jumbo_compact_size = if compact_on { preferred_compact } else { 64 << 10 };
         for &csize in &compact_candidates[..compact_n] {
             compact_size = csize;
-            for count in [capped_preferred, 32.min(regular_cap)]
+            let regular_target = match wanted_jumbo {
+                Some(j) if j > size => regular_slots_for_jumbo(
+                    preferred_ring,
+                    size,
+                    compact_size,
+                    j,
+                    if compact_on { compact_size } else { jumbo_compact_size },
+                ),
+                _ => preferred_ring.min(RING),
+            };
+            let fallback_count = MIN_REGULAR_WITH_JUMBO.min(regular_target);
+            for count in [regular_target, fallback_count]
                 .into_iter()
-                .take(if capped_preferred == 32.min(regular_cap) { 1 } else { 2 })
+                .take(if regular_target == fallback_count { 1 } else { 2 })
             {
                 if !mesh_pool_allowed(size, compact_size, count, memory) {
                     tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
@@ -2114,7 +2146,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     chosen = Some((size, made));
                     break 'sizes;
                 }
-                if capped_preferred == 32.min(regular_cap) {
+                if regular_target == fallback_count {
                     break;
                 }
             }
@@ -3295,22 +3327,34 @@ mod tests {
 
     #[test]
     fn jumbo_slots_raise_heavy_terrain_cap_without_affecting_fast_cap() {
-        assert_eq!(mesh_jumbo_size_for(None), Some(16 << 20));
-        assert_eq!(mesh_jumbo_size_for(Some("")), Some(16 << 20));
+        assert_eq!(mesh_jumbo_size_for(None), Some(12 << 20));
+        assert_eq!(mesh_jumbo_size_for(Some("")), Some(12 << 20));
         assert_eq!(mesh_jumbo_size_for(Some("0")), None);
         assert_eq!(mesh_jumbo_size_for(Some("off")), None);
         assert_eq!(mesh_jumbo_size_for(Some("24")), Some(24 << 20));
-        assert_eq!(mesh_jumbo_size_for(Some("4")), Some(16 << 20));
+        assert_eq!(mesh_jumbo_size_for(Some("4")), Some(12 << 20));
 
         // 795eb95b2e490311 (MST_DS_TerrainTransform_81e6aabb) = 25,088 B/group:
-        // 4 MiB regular slot clips at 167 groups, 16 MiB jumbo slot holds 668 groups.
+        // 4 MiB regular slot clips at 167 groups, 12 MiB jumbo slot holds 501 groups.
         let regular_cap = bounded_group_cap(4 << 20, 25_088, MAX_GROUP_CAP);
-        let jumbo_cap = bounded_group_cap(16 << 20, 25_088, MAX_GROUP_CAP);
+        let jumbo_cap = bounded_group_cap(12 << 20, 25_088, MAX_GROUP_CAP);
         assert_eq!(regular_cap, 167);
-        assert_eq!(jumbo_cap, 668);
+        assert_eq!(jumbo_cap, 501);
         assert!(regular_cap < JUMBO_MIN_GROUPS && jumbo_cap > regular_cap);
 
-        // Fast-path indirect cap stays compared against regular 4 MiB output, not jumbo 16 MiB,
+        // Ordinary slow draws (<= 16 KiB/group, cap >= 256 on 4 MiB) stay on the regular ring.
+        let ordinary_slow_cap = bounded_group_cap(4 << 20, 12_288, MAX_GROUP_CAP);
+        assert!(ordinary_slow_cap >= JUMBO_MIN_GROUPS);
+
+        // VRAM-neutral slot trade on 4/4/40: 34 regular + 4x12 MiB jumbo = 325 MiB (0 MiB extra).
+        let reg = regular_slots_for_jumbo(40, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        assert_eq!(reg, 34);
+        assert_eq!(
+            mesh_pool_bytes(4 << 20, 4 << 20, reg) + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS),
+            mesh_pool_bytes(4 << 20, 4 << 20, 40)
+        );
+
+        // Fast-path indirect cap stays compared against regular 4 MiB output, not jumbo 12 MiB,
         // so 4 MiB compact IB (2,730 groups @ 128 prims) keeps `capskip == 0`.
         let small_stride_regular = bounded_group_cap(4 << 20, 4096, MAX_GROUP_CAP);
         let fast_cap = fast_index_capacity(4 << 20, 128, bounded_group_cap(4 << 20, 512, MAX_GROUP_CAP));
