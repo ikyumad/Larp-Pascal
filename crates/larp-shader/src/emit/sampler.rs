@@ -71,4 +71,44 @@ impl StaticSampler {
             max_lod,
         }
     }
+
+    /// Decodes the four sampler words for a sampling instruction that compares
+    /// or not. The reduction type is `D3D12_FILTER`'s bits 7-8 (0 standard, 1
+    /// comparison, 2 minimum, 3 maximum): a comparison replaces it, as setting
+    /// `0x80` alone would turn a minimum (`0x100`) into a maximum (`0x180`).
+    pub fn from_words_for(w: [u32; 4], compares: bool) -> Self {
+        let mut s = Self::from_words(w);
+        if compares {
+            s.filter = (s.filter & !0x180) | 0x80;
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn filters(mag: u32, min: u32, mip: u32) -> u32 {
+        mag << 20 | min << 22 | mip << 26
+    }
+
+    #[test]
+    fn a_comparison_replaces_the_reduction() {
+        let kinds = [(filters(1, 1, 1), 0x14), (filters(1, 1, 2), 0x15), (filters(2, 2, 2), 0x55)];
+        for (reduction, plain) in [(0u32, 0x000), (1, 0x100), (2, 0x180)] {
+            for (w2, low) in kinds {
+                let words = [reduction << 29, 0, w2, 0];
+                assert_eq!(StaticSampler::from_words(words).filter, low | plain);
+                assert_eq!(StaticSampler::from_words_for(words, false).filter, low | plain);
+                assert_eq!(
+                    StaticSampler::from_words_for(words, true).filter,
+                    low | 0x80,
+                    "reduction {reduction}"
+                );
+            }
+        }
+        assert_eq!(StaticSampler::from_words_for([1 << 29, 0, 0, 0], true).filter, 0x80);
+        assert_eq!(StaticSampler::from_words_for([1 << 29, 0, 0, 0], false).filter, 0x100);
+    }
 }

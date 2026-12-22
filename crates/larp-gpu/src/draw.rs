@@ -4925,6 +4925,7 @@ impl State {
             // SAFETY: an open list with everything set.
             _ => unsafe { list.list.Dispatch(x, y, z) },
         }
+        order_after_dispatch(list, p);
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -9269,6 +9270,9 @@ impl State {
                 )
             }
         };
+        if kind == DISPATCH {
+            order_after_dispatch(list, p);
+        }
         #[cfg(feature = "diagnostics")]
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
@@ -9290,6 +9294,20 @@ impl State {
         }
         true
     }
+}
+
+/// After a dispatch, direct or indirect, of `p`: the wait of ours its
+/// program's writes need before later work reads them, if it needs one
+/// (`crate::barriers::after_dispatch`).
+fn order_after_dispatch(list: &HostList, p: &HostPipeline) {
+    let Some(wait) = p.stages.first().and_then(|s| crate::barriers::after_dispatch(&s.shader.hash)) else {
+        return;
+    };
+    crate::barriers::wait(list, wait);
+    static SAID: std::sync::Once = std::sync::Once::new();
+    SAID.call_once(|| {
+        tracing::info!("distant windows: a global barrier after their culling dispatch, before the draws that read it");
+    });
 }
 
 /// The thread groups that hold `threads` threads in each dimension of a

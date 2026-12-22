@@ -949,11 +949,15 @@ pub(crate) fn describe(count: u32, groups: *const u8, read: &Read, recorded: &st
 }
 
 /// A wait of the layer's own: what follows it, and why.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Wait {
     /// After the clamp's dispatch, before the executions read its scratch
     /// (`crate::indirect`).
     ClampAfter,
+    /// After a dispatch, direct or indirect, of a compute program whose
+    /// writes later work reads with no barrier of the title's between
+    /// ([`after_dispatch`]).
+    AfterDispatch,
     /// Before a copy on the card (`crate::list` `copy_owned`, the texture
     /// and buffer copies of memory the GPU owns).
     CopyBefore,
@@ -986,6 +990,10 @@ impl Wait {
                 sync: [SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT],
                 access: [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT],
             },
+            Wait::AfterDispatch => Global {
+                sync: [SYNC_COMPUTE_SHADING, SYNC_ALL],
+                access: [ACCESS_UNORDERED_ACCESS, ACCESS_COMMON],
+            },
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
@@ -998,6 +1006,7 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::AfterDispatch => "after a dispatch whose writes later work reads",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1009,12 +1018,26 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
+            Wait::AfterDispatch => stats::SITE_AFTER_DISPATCH,
             Wait::CopyBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
             Wait::CopyAfter => stats::SITE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
         }
     }
+}
+
+/// `CS_DistanceWindowEmissivesCulling`: culls the distant windows' emissive
+/// cards, writing the visibility list and the indirect draw arguments the
+/// window draws after it read. The title puts no barrier between: without
+/// one the host could run those draws before the culling had written, and
+/// distant windows at night flickered or went missing.
+pub(crate) const WINDOW_CULLING: &str = "a1f6cdf8874960a9";
+
+/// The wait of ours that follows each dispatch, direct or indirect, of
+/// compute program `hash`, if it needs one.
+pub(crate) fn after_dispatch(hash: &str) -> Option<Wait> {
+    (hash == WINDOW_CULLING).then_some(Wait::AfterDispatch)
 }
 
 /// Records the wait `wait` of the layer's own into `list`: its global
@@ -2732,7 +2755,8 @@ pub(crate) mod stats {
     pub(crate) const TWINS_IN: usize = 31;
     pub(crate) const TWINS_OUT: usize = 32;
     pub(crate) const TWINS_NOT: usize = 33;
-    const COUNTERS: usize = 34;
+    pub(crate) const SITE_AFTER_DISPATCH: usize = 34;
+    const COUNTERS: usize = 35;
 
     static COUNT: [AtomicU64; COUNTERS] = [const { AtomicU64::new(0) }; COUNTERS];
     /// Entries by their four values (all read, kept or not).
@@ -2900,7 +2924,7 @@ pub(crate) mod stats {
         tracing::debug!(
             "  host barrier calls per frame by site: {:.1} for the title's groups, {:.1} before, {:.1} between and \
              {:.1} after copies on the card, {:.1} before the dump's copies, {:.1} for pipeline syncs, {:.1} after a \
-             clamp; {:.1} of these between \
+             clamp, {:.1} after a dispatch whose writes later work reads; {:.1} of these between \
              two draws of one target set in a host list (an upper bound on the render passes they end); pipeline \
              syncs seen: {:.1} 0x420, {:.1} 0x418",
             c[SITE_TITLE],
@@ -2910,6 +2934,7 @@ pub(crate) mod stats {
             c[SITE_DUMP],
             c[SITE_SYNC],
             c[SITE_CLAMP_AFTER],
+            c[SITE_AFTER_DISPATCH],
             c[BETWEEN_DRAWS],
             c[SYNC_420],
             c[SYNC_418],
@@ -2920,6 +2945,14 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn after_dispatch_orders_window_culling_and_is_compute_safe() {
+        assert_eq!(after_dispatch(WINDOW_CULLING), Some(Wait::AfterDispatch));
+        assert_eq!(after_dispatch("0000000000000000"), None);
+        let g = Wait::AfterDispatch.global();
+        assert_eq!(sanitize_compute_global(&g), g);
+    }
 
     #[test]
     fn texture_sides_do_not_depend_on_submission_boundaries() {

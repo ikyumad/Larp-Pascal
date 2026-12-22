@@ -102,7 +102,7 @@ mod bitcode;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{code_key, rules_for};
+pub use by_hash::{cascade_point, code_key, rules_for};
 pub mod sites;
 mod container;
 mod bary_gs;
@@ -168,6 +168,22 @@ pub fn mesh_emulation() -> bool {
 /// (the host GPU has no barycentrics support).
 pub fn set_no_barycentrics(on: bool) {
     NO_BARYCENTRICS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Branches on a negated condition (`select c, false, true` or `xor c, true`)
+/// branch on the condition itself with their two destinations exchanged on AMD
+/// hosts (`bitcode::opt::amd_branches`): AMD's Windows driver compiler
+/// (`amdxc64`) can take the wrong side of a branch on a negation. On by default
+/// on AMD; `LARP_AMD_BRANCHES=0` (or `off`/`false`) turns it off. The shader
+/// cache keys on it.
+pub fn amd_branches() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let off = *OFF.get_or_init(|| {
+        std::env::var("LARP_AMD_BRANCHES")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    });
+    lower::host_is_amd() && !off
 }
 
 /// See [`set_no_barycentrics`].
@@ -1623,13 +1639,7 @@ fn emit_program(
             .samplers
             .iter()
             .enumerate()
-            .map(|(n, &w)| {
-                let mut s = StaticSampler::from_words(w);
-                if l.cmp_samplers >> n & 1 != 0 {
-                    s.filter |= 0x80;
-                }
-                s
-            })
+            .map(|(n, &w)| StaticSampler::from_words_for(w, l.cmp_samplers >> n & 1 != 0))
             .collect(),
         samplers: l.samplers,
         root_cbvs: l.root_cbvs,

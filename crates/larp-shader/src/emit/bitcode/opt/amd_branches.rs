@@ -1,56 +1,75 @@
-//! Driver workarounds for specific Radeon programs. Adapted from
-//! iceboerg00/larp-amd 5414ec2 and LeagueRaINi's larp-amd #1026, via
-//! VGLALALA/vodka-rdna 6b35050 and 1d86ea3. Keep other programs and WARP
-//! on their usual control flow, including divergent-loop handle lifetimes.
+//! Driver workarounds for Radeon programs. Adapted from iceboerg00/larp-amd
+//! 5414ec2, LeagueRaINi's larp-amd #1026, VGLALALA/vodka-rdna 6b35050 and
+//! 1d86ea3, and LumeGX-RDNA1 021fb4c / 12c21de.
+//!
+//! - `branch_on_plain_conditions`: rewrites `br i1 (not c), t, f` (for both
+//!   `xor c, true` and `select c, false, true`, including nested negations) to
+//!   `br i1 c, f, t` on AMD hosts (`LARP_AMD_BRANCHES`, on by default on AMD).
+//!   The CFG edges and phi predecessors stay identical.
+//! - `fold_ped_search`: strictly scoped to skinning shader `dd24ff46af3ae6ee`
+//!   on AMD so other programs keep their usual control flow and handle lifetimes.
 
 use super::{Module, Op, Term, V, pred};
 
-const TERRAIN_ITEM_PRODUCERS: &[u64] = &[
-    0x0cab2df5263700b8, 0x1bc30d0ea2567f45, 0x291093bafc8737b0, 0x45b30d127989d5b6,
-    0x492949150c83ef8c, 0x49fb37801c727142, 0x4a61ecb2d9d2b19e, 0x4f84126402d1c93f,
-    0x56c0a38401e1508f, 0x5f2c4cfa8e5d40d3, 0x773afa981cc52a18, 0x81fafbc3c8d7bb76,
-    0x91816a7291f9f729, 0xa6779788758245e1, 0xaad8a4609fc0a232, 0xab7df883c07b9149,
-    0xb36bceb42bc18359, 0xbb592ebab15e2c4b, 0xc7e8d2105d2a5e58, 0xc95105cdc67c2fb3,
-    0xd4138679ab986ea5, 0xdcb7b1801047743b, 0xe73f844e996fe0ac, 0xf93266e61e93cce5,
-];
+pub(super) const PED_SKINNING_HASH: u64 = 0xdd24ff46af3ae6ee;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum AmdBranches {
-    Off,
-    Classifier,
-    Skinning,
+pub(super) struct AmdBranches {
+    pub plain_branches: bool,
+    pub ped_search: bool,
 }
 
 impl AmdBranches {
+    #[cfg(test)]
     pub(super) fn for_shader(amd: bool, hash: u64) -> Self {
-        match (amd, hash) {
-            (true, 0x9991e29feaa26e3e) => Self::Classifier,
-            (true, 0xdd24ff46af3ae6ee) => Self::Skinning,
-            (true, hash) if TERRAIN_ITEM_PRODUCERS.contains(&hash) => Self::Classifier,
-            _ => Self::Off,
+        Self::for_host(amd, amd, hash)
+    }
+
+    pub(super) fn for_host(plain_branches: bool, amd: bool, hash: u64) -> Self {
+        Self {
+            plain_branches,
+            ped_search: amd && hash == PED_SKINNING_HASH,
         }
     }
 }
 
 impl Module {
-    /// The shadow classifier loses direct light on an RX 7800 XT when a
-    /// branch consumes `xor i1 c, true`. Keep the edges and phi predecessors
-    /// identical by exchanging the destinations once per negation.
+    /// AMD's Windows driver compiler (`amdxc64`) can take the wrong side of a
+    /// branch that consumes a negation (`xor i1 c, true` or `select i1 c,
+    /// false, true`). Keep the edges and phi predecessors identical by
+    /// exchanging the destinations once per negation. Unreachable cyclic
+    /// negations are left untouched rather than looping forever.
     pub(super) fn branch_on_plain_conditions(&mut self) -> bool {
         let mut changed = false;
+        let mut seen = Vec::new();
         for b in 0..self.blocks.len() {
-            let Some(Term::CondBr(mut c, mut t, mut f)) = self.blocks[b].term else {
+            let Some(Term::CondBr(c0, t0, f0)) = self.blocks[b].term else {
                 continue;
             };
-            if t == f {
+            if t0 == f0 {
                 continue;
             }
+            let (mut c, mut t, mut f) = (c0, t0, f0);
+            let mut flipped = false;
+            seen.clear();
             while let Some(inner) = self.bool_not(c) {
+                if inner == c || seen.contains(&inner) {
+                    // Unreachable dead cycle (e.g. x = xor x, true): leave as-is.
+                    c = c0;
+                    t = t0;
+                    f = f0;
+                    flipped = false;
+                    break;
+                }
+                seen.push(c);
                 c = inner;
                 std::mem::swap(&mut t, &mut f);
+                flipped = true;
+            }
+            if flipped {
+                self.blocks[b].term = Some(Term::CondBr(c, t, f));
                 changed = true;
             }
-            self.blocks[b].term = Some(Term::CondBr(c, t, f));
         }
         changed
     }
@@ -262,35 +281,30 @@ mod tests {
 
     #[test]
     fn workarounds_are_scoped_to_the_vendor_and_program() {
-        use AmdBranches::{Classifier, Off, Skinning};
+        let off = AmdBranches { plain_branches: false, ped_search: false };
+        let plain = AmdBranches { plain_branches: true, ped_search: false };
+        let skin = AmdBranches { plain_branches: true, ped_search: true };
         for (hash, expected) in [
-            (0x9991e29feaa26e3e, Classifier),
-            (0xdd24ff46af3ae6ee, Skinning),
-            (0x67353810417f6c19, Off),
-            (0, Off),
+            (0x9991e29feaa26e3e, plain),
+            (0xdd24ff46af3ae6ee, skin),
+            (0x67353810417f6c19, plain),
+            (0x4447be69134e2c8f, plain),
+            (0, plain),
         ] {
             assert_eq!(AmdBranches::for_shader(true, hash), expected);
-            assert_eq!(AmdBranches::for_shader(false, hash), Off);
+            assert_eq!(AmdBranches::for_shader(false, hash), off);
         }
+        // `LARP_AMD_BRANCHES=0` disables plain_branches while keeping ped_search scoped to skinning.
+        assert_eq!(
+            AmdBranches::for_host(false, true, 0xdd24ff46af3ae6ee),
+            AmdBranches { plain_branches: false, ped_search: true }
+        );
+        assert_eq!(AmdBranches::for_host(false, true, 0x9991e29feaa26e3e), off);
     }
 
     #[test]
-    fn terrain_variants_use_plain_branches_only_for_amd_item_producers() {
-        for hash in [0x4a61ecb2d9d2b19e, 0xa6779788758245e1, 0xc95105cdc67c2fb3, 0xaad8a4609fc0a232] {
-            assert_eq!(AmdBranches::for_shader(true, hash), AmdBranches::Classifier);
-        }
-        for &hash in super::TERRAIN_ITEM_PRODUCERS {
-            assert_eq!(AmdBranches::for_shader(false, hash), AmdBranches::Off);
-        }
-        for hash in [0x4447be69134e2c8f, 0x228150849658be29, 0x08455ef9437297af, 0x1fa95eef5c15717d] {
-            assert_eq!(AmdBranches::for_shader(true, hash), AmdBranches::Off);
-        }
-    }
-
-    #[test]
-    fn terrain_item_reservations_branch_on_the_count_without_negation_on_amd() {
-        for hash in [0x81fafbc3c8d7bb76, 0xc7e8d2105d2a5e58] {
-            assert_eq!(AmdBranches::for_shader(false, hash), AmdBranches::Off);
+    fn plain_branches_rewrite_xor_and_inverted_select_on_amd() {
+        for use_select in [false, true] {
             let mut m = Module::default();
             let [entry, emit, skip] = [(); 3].map(|_| m.new_block());
             let i32t = m.int(32);
@@ -298,17 +312,59 @@ mod tests {
             let count = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
             let has_items = m.cmp(entry, pred::NE, zero, count);
             let yes = m.bool(true);
-            let empty = m.bin(entry, Bin::Xor, has_items, yes);
+            let no = m.bool(false);
+            let empty = if use_select {
+                m.select(entry, has_items, no, yes)
+            } else {
+                m.bin(entry, Bin::Xor, has_items, yes)
+            };
             m.terminate(entry, Term::CondBr(empty, skip, emit));
             let void = m.void();
             let one = m.i32(1);
             m.emit_dx_op(emit, "barrier", Attr::NoUnwind, void, 80, &[one]);
             m.terminate(emit, Term::Br(skip));
             m.terminate(skip, Term::Ret);
-            m.optimise_with_branches(FOLD, AmdBranches::for_shader(true, hash));
-            assert!(matches!(m.term(entry), Some(Term::CondBr(c, t, f)) if (c, t, f) == (has_items, emit, skip)));
+            m.optimise_with_branches(FOLD, AmdBranches::for_shader(true, 0x795eb95b2e490311));
+            assert!(
+                matches!(m.term(entry), Some(Term::CondBr(c, t, f)) if (c, t, f) == (has_items, emit, skip)),
+                "use_select={use_select}"
+            );
         }
-        assert_eq!(AmdBranches::for_shader(true, 0x795eb95b2e490311), AmdBranches::Off);
+    }
+
+    #[test]
+    fn cyclic_negation_in_unreachable_block_terminates() {
+        let mut m = Module::default();
+        let [entry, yes, no, lost, lost2] = [(); 5].map(|_| m.new_block());
+        let i32t = m.int(32);
+        let zero = m.i32(0);
+        let tid = m.emit_dx_op(entry, "threadId.i32", Attr::ReadNone, i32t, 93, &[zero]);
+        let cond = m.cmp(entry, pred::NE, tid, zero);
+        let yes_k = m.bool(true);
+        let no_k = m.bool(false);
+        let neg = m.select(entry, cond, no_k, yes_k);
+        m.terminate(entry, Term::CondBr(neg, yes, no));
+        m.terminate(yes, Term::Ret);
+        m.terminate(no, Term::Ret);
+
+        // Self-cycle in dead block: x = xor x, true.
+        let x = m.bin(lost, Bin::Xor, yes_k, yes_k);
+        let V::Inst(xi) = x else { unreachable!() };
+        m.insts[xi as usize].op = Op::Bin(Bin::Xor, x, yes_k);
+        m.terminate(lost, Term::CondBr(x, yes, no));
+
+        // 2-cycle in dead block: y = select z, false, true; z = xor y, true.
+        let y = m.select(lost2, yes_k, no_k, yes_k);
+        let z = m.bin(lost2, Bin::Xor, y, yes_k);
+        let V::Inst(yi) = y else { unreachable!() };
+        m.insts[yi as usize].op = Op::Select(z, no_k, yes_k);
+        m.terminate(lost2, Term::CondBr(y, yes, no));
+
+        assert!(m.branch_on_plain_conditions());
+        assert!(matches!(m.term(entry), Some(Term::CondBr(c, t, f)) if (c, t, f) == (cond, no, yes)));
+        assert!(matches!(m.term(lost), Some(Term::CondBr(c, t, f)) if (c, t, f) == (x, yes, no)));
+        assert!(matches!(m.term(lost2), Some(Term::CondBr(c, t, f)) if (c, t, f) == (y, yes, no)));
+        assert!(!m.branch_on_plain_conditions());
     }
 
     #[test]

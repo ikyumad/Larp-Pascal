@@ -94,6 +94,7 @@ fn build() -> &'static [u8; 32] {
         hash.update(&[
             u8::from(larp_shader::emit::f16_hw_cvt_enabled()),
             u8::from(larp_shader::emit::native_f16_enabled()),
+            u8::from(larp_shader::emit::amd_branches()),
         ]);
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).

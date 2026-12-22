@@ -701,7 +701,8 @@ pub(super) fn effect(f: &Func) -> Effect {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let branches = AmdBranches::for_shader(
+        let branches = AmdBranches::for_host(
+            crate::emit::amd_branches(),
             crate::emit::host_is_amd(),
             crate::emit::by_hash::current_hash(),
         );
@@ -709,7 +710,8 @@ impl Module {
     }
 
     fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
-        let mut ped_search = branches == AmdBranches::Skinning && passes & FACTS != 0;
+        let mut ped_search = branches.ped_search && passes & FACTS != 0;
+        let plain_branches = branches.plain_branches && passes & FOLD != 0;
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
@@ -724,7 +726,7 @@ impl Module {
                     changed |= self.simplify_select_trees();
                     changed |= self.narrow_guarded_selects();
                     changed |= self.prune();
-                    if branches == AmdBranches::Classifier {
+                    if plain_branches {
                         changed |= self.branch_on_plain_conditions();
                     }
                     let reached = if passes & DEAD != 0 {
@@ -755,6 +757,10 @@ impl Module {
             }
         } else if passes & WIDE != 0 {
             self.coalesce_raw_loads();
+        }
+        // A final merge/cleanup round can leave a negated branch condition.
+        if plain_branches && self.branch_on_plain_conditions() {
+            self.prune();
         }
         if passes & (GUARDS | DEAD) == (GUARDS | DEAD) && !self.blocks.is_empty() {
             self.drop_dead();
@@ -1074,15 +1080,12 @@ impl Module {
 
     fn bool_not(&self, v: V) -> Option<V> {
         let V::Inst(xi) = v else { return None };
-        let Op::Bin(Bin::Xor, x, y) = self.insts[xi as usize].op else {
-            return None;
-        };
-        if self.int_k(y) == Some((1, 1)) {
-            Some(x)
-        } else if self.int_k(x) == Some((1, 1)) {
-            Some(y)
-        } else {
-            None
+        let is = |x: V, bit: u64| self.int_k(x) == Some((1, bit));
+        match self.insts[xi as usize].op {
+            Op::Select(c, t, f) if is(t, 0) && is(f, 1) => Some(c),
+            Op::Bin(Bin::Xor, x, y) if is(y, 1) => Some(x),
+            Op::Bin(Bin::Xor, x, y) if is(x, 1) => Some(y),
+            _ => None,
         }
     }
 

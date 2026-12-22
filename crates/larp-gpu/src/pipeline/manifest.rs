@@ -560,6 +560,7 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&[
         u8::from(larp_shader::emit::f16_hw_cvt_enabled()),
         u8::from(larp_shader::emit::native_f16_enabled()),
+        u8::from(larp_shader::emit::amd_branches()),
     ]);
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
     hash.update(&[u8::from(larp_shader::emit::ps_keep_waterfall_enabled())]);
