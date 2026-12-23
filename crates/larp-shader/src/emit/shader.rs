@@ -376,6 +376,12 @@ pub(crate) struct Shader {
     pub refused: Option<&'static str>,
 }
 
+/// Whether an output of system value `kind` decides coverage or depth (`SV_Position`,
+/// `SV_ClipDistance`, `SV_CullDistance`, `SV_Depth*`): its arithmetic stays IEEE-exact.
+pub(super) fn exact_output(kind: u8) -> bool {
+    matches!(kind, 3 | 4 | 5 | 17 | 18 | 19)
+}
+
 impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
@@ -1020,7 +1026,7 @@ impl Shader {
             .outputs
             .iter()
             .enumerate()
-            .filter(|(_, el)| matches!(el.kind, 3 | 4 | 5 | 17 | 18 | 19))
+            .filter(|(_, el)| exact_output(el.kind))
             .map(|(id, _)| id as u32)
             .collect();
         self.m.set_strict_outputs(strict_outputs);

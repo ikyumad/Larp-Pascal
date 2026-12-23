@@ -1052,6 +1052,72 @@ mod gpu {
         }
 
         #[test]
+        fn legacy_mul_bit3_matches_baseline_across_edge_cases() {
+            let mut cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    for acc in [0.0f32, 1.5, -2.0] {
+                        cases.push([a, b, acc.to_bits(), 0]);
+                    }
+                }
+            }
+            // The product alone; summed; summed with a saturated (always finite) factor on
+            // either side and on both; by a constant.
+            let sat = |vdst: u8, src: u16| [(0x35 << 26) | (0x103 << 16) | (1 << 15) | u32::from(vdst), (u32::from(vgpr(src as u8)) << 9) | 128];
+            let mac = |vdst: u8, vsrc1: u8, src0: u16| vop2(0x06, vdst, vsrc1, src0);
+            let mov = |vdst: u8, src: u8| vop1(0x01, vdst, vgpr(src));
+            let mut bodies: Vec<(&str, Vec<u32>)> = vec![
+                ("product", vec![vop2(0x07, 0, 2, vgpr(1))]),
+                ("summed", vec![mac(3, 2, vgpr(1)), mov(0, 3)]),
+                ("summed, constant", vec![mac(3, 2, 244), mov(0, 3)]),
+            ];
+            for (name, first, second) in [("first finite", true, false), ("second finite", false, true), ("both finite", true, true)] {
+                let mut body = Vec::new();
+                if first { body.extend(sat(1, 1)); }
+                if second { body.extend(sat(2, 2)); }
+                body.extend([mac(3, 2, vgpr(1)), mov(0, 3)]);
+                bodies.push((name, body));
+            }
+            for (name, body) in &bodies {
+                assert_ne!(
+                    with_float_bits(2, || build_valu_cs(body).dxil),
+                    with_float_bits(10, || build_valu_cs(body).dxil),
+                    "bit 3 must affect: {name}"
+                );
+                let base = eval_shader(2, body, &cases);
+                let fast = eval_shader(10, body, &cases);
+                for ((_, b_res), (label, f_res)) in base.iter().zip(fast.iter()) {
+                    for (&[a, b, acc, _], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                        assert!(
+                            bits_match_nan_aware(g1, g0),
+                            "{label} {name} ({a:#010x}, {b:#010x}) + {acc:#010x}: fast={g1:#010x}, base={g0:#010x}"
+                        );
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn legacy_mul_bit4_differs_only_for_nan_factors() {
+            let cases: Vec<[u32; 4]> = EDGE_F32.iter().flat_map(|&a| EDGE_F32.iter().map(move |&b| [a, b, 0, 0])).collect();
+            let body = [vop2(0x07, 0, 2, vgpr(1))];
+            let base = eval_shader(2, &body, &cases);
+            let fast = eval_shader(26, &body, &cases);
+            for ((_, b_res), (label, f_res)) in base.iter().zip(fast.iter()) {
+                for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(f_res.iter())) {
+                    if f32::from_bits(g0).is_nan() {
+                        assert!(f32::from_bits(a).is_nan() || f32::from_bits(b).is_nan());
+                        assert_eq!(g1, 0, "{label} NaN factor ({a:#010x}, {b:#010x})");
+                    } else {
+                        // A product too small for a normal number may be flushed: a zero either way.
+                        let zeros = (g0 | g1) & 0x7FFF_FFFF == 0;
+                        assert!(g0 == g1 || zeros, "{label} ({a:#010x}, {b:#010x}): fast={g1:#010x}, base={g0:#010x}");
+                    }
+                }
+            }
+        }
+
+        #[test]
         fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
             let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
             let configs: [(&str, u32, u32, [u32; 2]); 5] = [

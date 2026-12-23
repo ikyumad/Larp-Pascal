@@ -310,6 +310,10 @@ pub(crate) struct Module {
     /// (`SV_Position`, `SV_Depth*`, `SV_ClipDistance`, `SV_CullDistance`) so
     /// depth prepass and G-buffer passes match bit-for-bit (`DepthFunc = EQUAL`).
     strict_outputs: Vec<u32>,
+    /// Buffer stores that write such an output: the mesh emulation's compute step keeps its
+    /// vertices in a buffer, not in an output signature, and its position has to match the
+    /// one another program of the same model writes as a vertex shader.
+    strict_stores: HashSet<u32>,
     /// Allows contracting single-use same-block non-strict `fmul + fadd` into
     /// `dx.op.tertiary.f32(FMad)` during optimisation (enabled by `Shader::finish`).
     allow_fmad_contract: bool,
@@ -499,6 +503,14 @@ impl Module {
         self.strict_outputs = ids;
     }
 
+    /// Marks the buffer store `v` (a `rawBufferStore`) as one whose stored values must stay
+    /// strictly IEEE-exact, as [`Self::set_strict_outputs`] does for an output.
+    pub fn mark_strict_store(&mut self, v: V) {
+        if let V::Inst(i) = v {
+            self.strict_stores.insert(i);
+        }
+    }
+
     /// Enables safe non-strict `fmul + fadd -> FMad` contraction in
     /// [`Module::optimise`] (always skipping [`Self::strict_fp_insts`]).
     pub fn set_allow_fmad_contract(&mut self, on: bool) {
@@ -617,6 +629,11 @@ impl Module {
                             && let Some(&val) = args.get(4)
                         {
                             mark(val, &mut strict, &mut work);
+                        } else if self.strict_stores.contains(&i) {
+                            // rawBufferStore(op, uav, index, offset, x, y, z, w, mask, align)
+                            for &val in args.get(4..8).unwrap_or_default() {
+                                mark(val, &mut strict, &mut work);
+                            }
                         } else if name.starts_with("dx.op.isSpecialFloat.")
                             && let Some(&val) = args.get(1)
                         {

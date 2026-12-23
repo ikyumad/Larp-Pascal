@@ -13743,6 +13743,37 @@ mod pr3145_tests {
     }
 
     #[test]
+    fn a_position_stored_to_a_buffer_stays_exact() {
+        for marked in [false, true] {
+            let mut s = crate::emit::shader::Shader::new(false);
+            let b = s.entry;
+            let (f32t, i32t, void) = (s.t.f32, s.t.i32, s.t.void);
+            let ptr = s.m.global("in", f32t, 3);
+            let [a, x, c] = std::array::from_fn(|_| s.m.load(b, ptr));
+            let mul = s.m.bin(b, Bin::Mul, a, x);
+            let add = s.m.bin(b, Bin::Add, mul, c);
+            let word = s.m.cast(b, Cast::Bitcast, add, i32t);
+            let k0 = s.m.i32(0);
+            let k4 = s.m.i32(4);
+            let undef = s.m.undef(i32t);
+            let one = s.m.i8(1);
+            let store = s.op(b, "rawBufferStore.i32", Attr::NoUnwind, void, 140,
+                &[undef, k0, undef, word, undef, undef, undef, one, k4]);
+            s.m.terminate(b, Term::Ret);
+            if marked {
+                s.m.mark_strict_store(store);
+            }
+            s.m.set_fast_fp(true);
+            s.m.set_allow_fmad_contract(true);
+            s.m.optimise(FOLD | DEAD);
+            let strict = s.m.strict_fp_insts();
+            let (V::Inst(mul), V::Inst(add)) = (mul, add) else { unreachable!() };
+            assert_eq!(strict[mul as usize], marked);
+            assert_eq!(matches!(s.m.insts[add as usize].op, Op::Bin(Bin::Add, ..)), marked);
+        }
+    }
+
+    #[test]
     fn post_shift_fixed_table_offset_hoists_duplicate_t252_loads() {
         let mut s = crate::emit::shader::Shader::new(false);
         let entry = s.entry;

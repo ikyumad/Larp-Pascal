@@ -3248,16 +3248,18 @@ pub(crate) fn set_test_host_float_bits(bits: Option<u32>) -> Option<u32> {
 }
 
 pub(crate) fn resolve_host_float_bits(raw_bits: u32, is_nvidia: bool) -> u32 {
-    if is_nvidia { raw_bits & 0b111 } else { 0 }
+    if is_nvidia { raw_bits & 0b1_1111 } else { 0 }
 }
 
 /// Bitmask of enabled host float fast-paths (bit 0: FMax/FMin, bit 1: legacy_mul,
-/// bit 2: med3 clamp). Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (or bitmask `1..7`);
+/// bit 2: med3 clamp, bit 3: the legacy product's exact form of least cost on Pascal,
+/// bit 4: its one-compare form in pixel and compute programs, not exact for NaN factors).
+/// Opt-in on NVIDIA via `LARP_HOST_FLOAT=1` (bits 0 to 2) or a bitmask `1..31`;
 /// defaults to `0` (off) so existing shader caches and default lowering stay unchanged.
 pub fn host_float_bits() -> u32 {
     #[cfg(test)]
     if let Some(bits) = TEST_HOST_FLOAT_BITS.get() {
-        return bits & 0b111;
+        return bits & 0b1_1111;
     }
     static ASKED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     let bits = *ASKED.get_or_init(|| {
@@ -3268,7 +3270,7 @@ pub fn host_float_bits() -> u32 {
             } else if s == "1" || s.eq_ignore_ascii_case("on") {
                 Some(0b111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b111)
+                s.parse::<u32>().ok().map(|b| b & 0b1_1111)
             }
         }).unwrap_or(0)
     });
@@ -3292,7 +3294,7 @@ pub fn rdna_float_bits() -> u32 {
             } else if s == "1" || s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") {
                 Some(0b1111)
             } else {
-                s.parse::<u32>().ok().map(|b| b & 0b1111)
+                s.parse::<u32>().ok().map(|b| b & 0b1_1111)
             }
         })
     });
@@ -7120,7 +7122,10 @@ impl<'a> Lower<'a> {
     /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
-    fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
+    ///
+    /// `summed`: the product only goes into an addition, where the sign of a zero product
+    /// is not seen (but in a sum with -0).
+    fn legacy_mul(&mut self, inst: &Inst, a: V, b: V, summed: bool) -> V {
         let c = self.cur;
         if self.same_fsrc(inst, 0, 1) {
             return self.s.m.bin(c, Bin::Mul, a, a);
@@ -7133,6 +7138,28 @@ impl<'a> Lower<'a> {
             && self.s.m.bounded(b, 12).is_some()
         {
             return m;
+        }
+        let cheap = host_float_bits() & 8 != 0;
+        // `LARP_HOST_FLOAT` bit 3. `0 * x` is a zero for every finite `x`, so a factor that
+        // is always finite spares the other one's check: only the sign of the zero differs,
+        // which a sum does not see. On a GTX 1060 the two checks cost 5.4 plain products, one
+        // check 2.1.
+        if cheap && summed {
+            let finite = |x: V| self.s.m.bounded(x, 12).is_some();
+            let nonzero = |x: V| self.s.m.float_k(x).is_some_and(|k| k.is_normal());
+            let asked = match (finite(a), finite(b)) {
+                (true, true) => return m,
+                (true, false) => Some(a),
+                (false, true) => Some(b),
+                (false, false) => None,
+            };
+            if let Some(asked) = asked {
+                if nonzero(asked) {
+                    return m;
+                }
+                let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
+                return self.s.m.select(c, z, zero, m);
+            }
         }
         // Host float fast-path (NVIDIA `LARP_HOST_FLOAT` or AMD RDNA `LARP_RDNA_FLOAT`):
         // check only the non-constant factor when one factor is a finite non-zero constant;
@@ -7151,6 +7178,22 @@ impl<'a> Lower<'a> {
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
                 return self.s.m.select(c, z, zero, m);
             }
+        }
+        if host_float_bits() & 16 != 0 && matches!(self.x.native.stage, HwStage::Ps | HwStage::Cs) {
+            // The product itself where it is a number other than zero, else +0: a zero times an
+            // infinity or a NaN, and a zero of either sign, come out as the two checks make them.
+            // One case differs: a NaN times a number other than zero gives +0, not NaN. So not in
+            // geometry, where a NaN position drops a triangle. 2.4 plain products on a GTX 1060.
+            let kept = self.s.m.cmp(c, pred::ONE, m, zero);
+            return self.s.m.select(c, kept, m, zero);
+        }
+        if cheap {
+            // The smaller magnitude is zero where either is (the minimum of a NaN and a number
+            // is the number): the same bits as the two checks, at 3.7 plain products.
+            let (x, y) = (self.unary(6, a), self.unary(6, b));
+            let least = self.binary(36, x, y);
+            let z = self.s.m.cmp(c, pred::OEQ, least, zero);
+            return self.s.m.select(c, z, zero, m);
         }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
@@ -12842,7 +12885,7 @@ impl<'a> Lower<'a> {
                     "v_sub_f32" => self.s.m.bin(c, Bin::Sub, a, bb),
                     "v_subrev_f32" => self.s.m.bin(c, Bin::Sub, bb, a),
                     "v_mul_f32" => self.s.m.bin(c, Bin::Mul, a, bb),
-                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb),
+                    "v_mul_legacy_f32" => self.legacy_mul(inst, a, bb, false),
                     "v_max_f32" => self.max_min(true, a, bb),
                     _ => self.max_min(false, a, bb),
                 };
@@ -13023,7 +13066,7 @@ impl<'a> Lower<'a> {
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                     _ => {
-                        let m = self.legacy_mul(inst, a, bb);
+                        let m = self.legacy_mul(inst, a, bb, true);
                         self.s.m.bin(c, Bin::Add, m, acc)
                     }
                 };
@@ -13032,7 +13075,7 @@ impl<'a> Lower<'a> {
             "v_mad_f32" | "v_madak_f32" | "v_madmk_f32" | "v_mad_legacy_f32" => {
                 let (a, bb, cc) = (f(self, 0)?, f(self, 1)?, f(self, 2)?);
                 let m = if name == "v_mad_legacy_f32" {
-                    self.legacy_mul(inst, a, bb)
+                    self.legacy_mul(inst, a, bb, true)
                 } else {
                     self.s.m.bin(c, Bin::Mul, a, bb)
                 };
@@ -17523,6 +17566,20 @@ impl<'a> Lower<'a> {
         let undef = self.s.m.undef(self.s.t.i32);
         let align4 = self.s.m.i32(4);
         let void = self.s.t.void;
+        // The dwords of the position and the clip and cull distances: exact, as `Shader::finish`
+        // keeps them where they are outputs. A model's depth pass can take the vertex path and
+        // its color pass this one, and the color pass tests for equal depth.
+        let exact: Vec<u32> = if primitive {
+            Vec::new()
+        } else {
+            let m = self.mesh_emu.as_ref().expect("mesh emu");
+            m.vertex_sigs
+                .iter()
+                .zip(&m.vertex_offsets)
+                .filter(|(s, _)| super::shader::exact_output(s.kind))
+                .flat_map(|(_, &at)| at..at + 4)
+                .collect()
+        };
         let mut idx = 0;
         while idx < converted.len() {
             let start_slot = converted[idx].0;
@@ -17544,7 +17601,7 @@ impl<'a> Lower<'a> {
             let v2 = if len > 2 { converted[idx + 2].1 } else { undef };
             let v3 = if len > 3 { converted[idx + 3].1 } else { undef };
             let mask = self.s.m.i8((1u8 << len) - 1);
-            self.s.op(
+            let store = self.s.op(
                 c,
                 "rawBufferStore.i32",
                 Attr::NoUnwind,
@@ -17552,6 +17609,9 @@ impl<'a> Lower<'a> {
                 140,
                 &[uav, addr, undef, v0, v1, v2, v3, mask, align4],
             );
+            if converted[idx..idx + len].iter().any(|(slot, _)| exact.contains(slot)) {
+                self.s.m.mark_strict_store(store);
+            }
             idx += len;
         }
         self.end_guarded(at, &[]);
