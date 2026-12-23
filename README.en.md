@@ -17,7 +17,7 @@ The package contains no game files. You need your own legal copy. The project is
 - **One read per draw for the view-shift table (`LARP_SHIFTS_TABLE`):** 2.04 → 0.16 ms in a synthetic test, same values read.
 - **Cheaper console multiply (`LARP_HOST_FLOAT=27`)**, with no proven FPS gain on its own.
 - **Parts of Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` and the `mimalloc` low-RAM tuning.
-- **Own launcher (`Larp Pascal.exe`)** in Portuguese and English.
+- **Own launcher (`Larp Pascal.exe`)
 
 ## Measured performance
 
