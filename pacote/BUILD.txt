@@ -1,0 +1,10 @@
+Larp Pascal {{VERSAO}} (GTX 10) - Larp-Navi v16.9.1 + LarpCity v1.3.1-amd-rc.4 + larp-nomesh-patch
+Commit: {{COMMIT}}
+https://github.com/ikyumad/Larp-Pascal/tree/{{VERSAO}}
+Windows x64, Rust 1.98.1 GNU, GCC 16.2.0, x86-64-v3, LTO completo; instruções em BUILD.md no repositório.
+Launcher: .NET Framework 4, launcher-src\build.cmd.
+DLLs de terceiros e shaders de substituição idênticos aos do ZIP do Larp-Navi v16.9.1.
+
+SHA-256 dos executáveis (todos os arquivos: SHA256SUMS.txt):
+{{SHA_LARP}}  bin/larp.exe
+{{SHA_LAUNCHER}}  Larp Pascal.exe

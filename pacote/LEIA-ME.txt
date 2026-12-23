@@ -1,0 +1,75 @@
+LARP PASCAL {{VERSAO}} (GTX série 10) - LEIA-ME
+================================================
+
+O Larp Pascal é uma versão do Larp-Navi (kazin1898) ajustada para placas NVIDIA
+Pascal (GTX série 10). Ele roda no PC a cópia de Xbox Series do jogo que VOCÊ fornece.
+
+ESTE PACOTE NÃO TEM ARQUIVOS DO JOGO. Você precisa da sua própria cópia legal (a
+pasta com o game_scarlett_master.exe e os arquivos .rpf). O projeto não tem ligação
+com a desenvolvedora nem com a distribuidora do jogo.
+
+
+1. REQUISITOS
+-------------
+- Windows 10 ou 11, 64 bits, e processador com AVX2.
+- NVIDIA GTX série 10. Só a GTX 1060 6 GB foi testada.
+- 16 GB de RAM. Feche navegador e programas pesados antes de jogar.
+- Microsoft Visual C++ Redistributable 2015-2022 (x64):
+  https://aka.ms/vs/17/release/vc_redist.x64.exe
+- Alguns GB livres para o cache criado na primeira vez.
+
+
+2. COMO JOGAR
+-------------
+1. Botão direito no zip -> Propriedades -> marque "Desbloquear" -> OK.
+2. Extraia numa pasta sua, por exemplo D:\Jogos. Não use "Arquivos de Programas".
+3. Abra "Larp Pascal.exe".
+4. Na primeira vez, escolha a pasta que tem o game_scarlett_master.exe.
+5. Escolha preset, resolução, upscaler e geração de quadros e clique em JOGAR.
+
+A PRIMEIRA ABERTURA É LENTA: a placa compila os shaders, e isso pode levar 40
+minutos ou mais. As próximas são rápidas.
+
+
+3. CONFERIR OS ARQUIVOS (SHA-256)
+---------------------------------
+- Zip: no PowerShell, Get-FileHash .\{{ZIP}} -Algorithm SHA256
+  Compare com o SHA256SUMS.txt da mesma versão no GitHub.
+- Pasta extraída: abra "Verificar arquivos.cmd". Ele acusa arquivo corrompido ou
+  faltando. Não substitui a conferência do zip.
+Os executáveis não têm assinatura digital. O código do launcher está em launcher-src\.
+
+
+4. SE ALGO DER ERRADO
+---------------------
+O launcher reescreve o user.env a cada partida. Ajustes seus vão no arquivo user.ps1
+(crie na pasta do pacote), uma linha por item:
+- Luz ou cores estranhas:             $env:LARP_HOST_FLOAT = '11'
+- Tela preta ou travamento:           $env:LARP_SHIFTS_TABLE = '0'
+- Falhas na geometria:                $env:LARP_MESH_SPLIT_POOL = '0'
+Trocar os dois primeiros recompila shaders ou pipelines na abertura seguinte.
+O log fica em logs\play.log e é reescrito a cada partida.
+
+
+5. DICAS
+--------
+- F10 abre o menu gráfico, F9 mostra o painel de desempenho.
+- Geração de quadros: prefira XeSS-FG 2x ou desligado. O MVFG deixa rastro atrás do
+  carro e do personagem em velocidade.
+- O Modo medição (em Avançado) grava dados de desempenho em logs\medida-<data>.
+- Os saves ficam em data\. Faça backup antes de atualizar ou apagar o pacote.
+- Para atualizar, extraia numa pasta nova e copie só data\ da antiga.
+
+
+6. LIMITES CONHECIDOS
+---------------------
+- 30 FPS nativos ainda não são alcançados na GTX 1060. É a meta do projeto.
+- Com tudo no mínimo, o gargalo passa a ser o processador.
+
+
+7. CRÉDITOS E LICENÇAS
+----------------------
+Larp Pascal por ikyumad, sobre o Larp-Navi de Caique V (kazin1898), o LarpCity
+(larpcity/larp) e outros projetos. Lista completa: CREDITS.txt.
+Licença GPL-3.0-or-later (LICENSE.txt). Terceiros: THIRD-PARTY-NOTICES.txt e licenses\.
+Código: https://github.com/ikyumad/Larp-Pascal/tree/{{VERSAO}}

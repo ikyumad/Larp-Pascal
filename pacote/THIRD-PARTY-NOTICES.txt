@@ -1,0 +1,83 @@
+LARP PASCAL {{VERSAO}} (GTX 10) - THIRD-PARTY NOTICES
+=====================================================
+
+The Larp Pascal program (bin\larp.exe, bin\*.ps1, bin\shader-replace\, *.cmd,
+Larp Pascal.exe and launcher-src\) is free software under the GNU General Public
+License v3.0 or later: LICENSE.txt (also licenses\GPL-3.0.txt).
+Source code: https://github.com/ikyumad/Larp-Pascal/tree/{{VERSAO}}
+Upstream: https://github.com/kazin1898/Larp-Navi/tree/v16.9.1 and
+https://github.com/larpcity/larp
+bin\shader-replace\ includes 8 shaders (14 files) ported from LumeGX-RDNA1
+(https://github.com/gabztoo/LumeGX-RDNA1, GPL-3.0-or-later; SonicRaT's work), and
+larp.exe includes code ported from LumeGX-RDNA1 and larp-more-better
+(https://github.com/larp-more-better/larp-more-better, GPL-3.0-or-later).
+Items 1 to 5 were taken unchanged from the Larp-Navi v16.9.1 package, whose author
+wrote the notes on where each file came from.
+
+The following third-party binaries are redistributed unmodified, under their own
+licenses. Each one except msvcp140.dll was matched by SHA-256 (or git blob hash)
+to the vendor's official release. They are separate programs/libraries loaded at run time; their licenses
+apply to them only.
+
+1. Microsoft DirectX 12 Agility SDK 1.620.2 (Microsoft.Direct3D.D3D12 on NuGet)
+   Files: bin\D3D12\D3D12Core.dll, bin\D3D12\d3d12SDKLayers.dll
+   Source: https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2
+   License: Microsoft Software License Terms, "Distributable Code" - both files are
+   listed in the package's "distributable files.txt".
+   Texts: licenses\Microsoft-DirectX-Agility-SDK-LICENSE.txt,
+          licenses\Microsoft-DirectX-Agility-SDK-distributable-files.txt
+   Your use of these files is subject to those Microsoft terms.
+
+2. Microsoft DirectX Shader Compiler - DXIL validator/signer (dxil.dll 1.10.2611.19)
+   File: bin\dxil.dll (identical to bin\x64\dxil.dll of the DXC release
+   dxc_2026_11_26.zip, tag v1.10.2611)
+   Source: https://github.com/microsoft/DirectXShaderCompiler/releases/tag/v1.10.2611
+   License: Microsoft Software License Terms for the DirectX Shader Compiler,
+   "Distributable Code" (Microsoft also ships dxil.dll in the Windows SDK's
+   Redist\D3D folder). Texts: licenses\Microsoft-DXC-LICENSE-MS.txt (with the
+   release's LICENSE-LLVM.txt and LICENCE-MIT.txt for completeness).
+   Your use of this file is subject to those Microsoft terms.
+
+3. Microsoft Visual C++ runtime (msvcp140.dll 14.50.35719.0)
+   File: bin\msvcp140.dll (carried unchanged from the LarpCity release package)
+   License: part of the Microsoft Visual C++ Redistributable, distributable with
+   applications under the Visual Studio license terms ("Distributable Code").
+   Notice: licenses\Microsoft-Visual-C++-Runtime-NOTICE.txt
+   These DLLs also need VCRUNTIME140.dll and VCRUNTIME140_1.dll, which are NOT
+   bundled: install the official Microsoft Visual C++ Redistributable 2015-2022 x64
+   (https://aka.ms/vs/17/release/vc_redist.x64.exe) if Windows reports them missing.
+
+4. AMD FSR SDK 2.4.0 ("Redstone"; FidelityFX API DLLs, signed by AMD)
+   Files: bin\fsr\amd_fidelityfx_loader_dx12.dll (2.3.0.4555),
+          bin\fsr\amd_fidelityfx_upscaler_dx12.dll (4.1.2.4555),
+          bin\fsr\amd_fidelityfx_framegeneration_dx12.dll (4.0.2.4555)
+   Source: https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK
+           (tag v2.4.0, Kits/FidelityFX/signedbin)
+   License: AMD license in Kits/FidelityFX/docs/license.md - redistribution of the
+   binaries is permitted with the copyright notice, permission notice and
+   disclaimers. Text: licenses\AMD-FSR-SDK-2.4.0-license.md
+   Copyright (C) Advanced Micro Devices, Inc.
+
+5. Intel XeSS SDK (XeSS Super Resolution, XeSS Frame Generation, XeLL)
+   Files: bin\xess\libxess.dll (XeSS SDK 2.0.2.68, from XeSS SDK release 2.1.1)
+          bin\xess\libxess_fg.dll (1.3.1.78) and bin\xess\libxell.dll (1.3.2.10),
+          from XeSS SDK release 3.0.2
+   Source: https://github.com/intel/xess/releases (v2.1.1, v3.0.2)
+   License: Intel Simplified Software License (Version October 2022), identical in
+   both releases. Texts: licenses\Intel-XeSS-SDK-LICENSE.txt,
+   licenses\Intel-XeSS-SDK-2.1.1-third-party-programs.txt,
+   licenses\Intel-XeSS-SDK-3.0.2-third-party-programs.txt
+   Intel(R) Xe Super Sampling (XeSS) SDK: Copyright (C) 2025 Intel Corporation
+
+6. GCC 16.2.0 runtime and winpthreads (MinGW-w64 UCRT build by Brecht Sanders)
+   Files: bin\libstdc++-6.dll, bin\libgcc_s_seh-1.dll, bin\libwinpthread-1.dll
+   Source: https://gcc.gnu.org/releases.html (16.2.0), https://www.mingw-w64.org and
+   https://github.com/brechtsanders/winlibs_mingw
+   License: libstdc++ and libgcc are GPL-3.0 with the GCC Runtime Library Exception
+   (licenses\GPL-3.0.txt, licenses\GCC-RUNTIME-LIBRARY-EXCEPTION.txt); winpthreads:
+   licenses\mingw-w64-winpthreads-COPYING.txt
+
+NOT INCLUDED
+------------
+- NVIDIA DLSS / Streamline (bin\dlss\): not bundled; larp.exe works without it.
+- No game files, saves, settings, caches or logs are included.

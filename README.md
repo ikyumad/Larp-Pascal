@@ -1,246 +1,89 @@
-# Larp-Navi
+# Larp Pascal
+
+🌐 **Português (BR)** | [English](README.en.md)
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
-[![Base: LarpCity v1.3.1-amd-rc.4](https://img.shields.io/badge/base-LarpCity%20v1.3.1--amd--rc.4-informational)](https://github.com/larpcity/larp)
-[![Target: AMD RDNA 1 (Navi 10 / 14)](https://img.shields.io/badge/target-AMD%20RDNA%201%20(RX%205000)-red)](CREDITS.md)
+[![Base: Larp-Navi v16.9.1](https://img.shields.io/badge/base-Larp--Navi%20v16.9.1-informational)](https://github.com/kazin1898/Larp-Navi/tree/v16.9.1)
+[![Target: NVIDIA Pascal (GTX 10)](https://img.shields.io/badge/target-NVIDIA%20Pascal%20(GTX%2010)-76B900)](CREDITS.md)
 
-**Larp-Navi** é um fork comunitário do [LarpCity](https://github.com/larpcity/larp) voltado para AMD RDNA 1 (RX 5500 XT, 5600 XT, 5700 e 5700 XT), sem Mesh Shaders nem ray tracing em hardware. A base é o **LarpCity v1.3.1-amd-rc.4** com o **larp-nomesh-patch**.
+**Larp Pascal** é um fork do [Larp-Navi](https://github.com/kazin1898/Larp-Navi) ajustado para placas NVIDIA Pascal (série GTX 10), que não têm Mesh Shaders nem ray tracing em hardware. O Larp-Navi, por sua vez, vem do [LarpCity](https://github.com/larpcity/larp) com o **larp-nomesh-patch**.
 
 O pacote não contém o jogo. Você precisa da sua própria cópia legal. O projeto não tem vínculo com a desenvolvedora nem com a distribuidora do jogo.
 
 ---
 
-## Versão atual: v16.9.1
+## Versão atual: v1.0-beta1
 
-[**Baixar Larp-Navi-v16.9.1-RDNA1.zip**](https://github.com/kazin1898/Larp-Navi/releases/download/v16.9.1/Larp-Navi-v16.9.1-RDNA1.zip) · [Notas e SHA256SUMS.txt](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9.1) · [Instalação](#instalação-rdna-1) · [Compilação](BUILD.md)
+[**Baixar Larp-Pascal-v1.0-beta1-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0-beta1/Larp-Pascal-v1.0-beta1-GTX10.zip) · [Notas e SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0-beta1) · [Instalação](#instalação) · [Compilação](BUILD.md)
 
-### v16.9.1 — estabilidade, sombras/terreno sem buracos e slots jumbo neutros em VRAM
+> **Beta:** a última otimização desta versão (`LARP_SHIFTS_TABLE`) passou nos testes automáticos e num teste sintético na GTX 1060, mas ainda não foi medida dentro do jogo.
 
-- **Sem buracos pretos no terreno / slots jumbo neutros em VRAM (`LARP_MESH_EMU_JUMBO_MB=12`):** o MeshEmu dedica 4 slots de 12 MiB para shaders pesados de terreno/tesselação no slow-path (ex.: `795eb95b` com 25.088 B/grupo, que sobe de 167/250 para **501 grupos** com `capskip=0`), trocando automaticamente slots regulares para manter o pool exatamente em **325 MiB** (0 MiB extras de VRAM no perfil `4/4/40` dos launchers: 34 regulares + 4×12 MiB jumbo).
-- **Correções de sombras, terreno e janelas distantes (Bug #2):**
-  - Precisão de amostragem pontual na cascata solar (`CS_MinMaxGenerateMipMaps`, `LARP_CASCADE_POINT=1`, corrige flicker de sombra em areia/terreno — Issue #9).
-  - Correção da máscara de redução (`0x180`) em samplers imediatos de comparação.
-  - Reescrita global de desvios negados na AMD (`LARP_AMD_BRANCHES=1`) preservando a proteção contra laços longos.
-  - Barreira de sincronização após `CS_DistanceWindowEmissivesCulling`.
-- **Blindagem contra crash `a host command list did not close (0x80004005)` (Bug #1 — Issues #4 e #6):** sanitização estrita de Enhanced Barriers em listas `COMPUTE`, sincronização de `slot_map` no MeshEmu e diagnóstico detalhado em `HostList::close`.
-- **Guarda defensiva em `XMemFreeDefault`:** validação de alinhamento e cabeçalho antes de liberar blocos de heap (inspirada em `PengVIn-for-RDNA1` `42967ae` / upstream `9006c5bc`).
-- **Validado em jogo (RX 5500 XT 8 GB):** buracos poligonais na estrada de terra e flicks de sombra eliminados sem perda de qualidade gráfica nem queda de FPS (`18.3–20.6` FPS nativos / `35.5–40.7` com XeSS-FG 2×, `0` dropped draws).
+### v1.0-beta1 — primeira versão para GTX 10
 
-## Histórico (v16.x)
-
-### v16.9 — terreno em placas AMD (`918d0895`)
-
-- O compilador usa diretamente a condição de reserva de itens em 24 variantes de shader do terreno na AMD. Os destinos do desvio são trocados para manter a lógica e a proteção contra laços longos.
-- Os dois launchers reservam 6 MiB para saída e 4 MiB para compactação em 32 posições. Para grupos de 25.088 bytes, cabem 250 em vez de 167.
-- Inclui a mudança da v16.8 (`992974ad`): limpeza de texturas de cor descartadas no pool compartilhado nas RX 5000 elegíveis (`LARP_ALIAS_CLEAR_UAV=color`).
-
-### v16.7 — LumeGX-RDNA1 and larp-more-better ports, GPU upload heaps on Windows 11 23H2 (`ac7dc0b4`)
-Everything below is **on by default**; each line names its kill switch. The launchers (`Larp-Navi Seletor.exe`, `Larp-Navi.exe`) rewrite `user.env` on every launch, so put kill switches in **`user.ps1`** next to `user.env` (create it; `bin\launch.ps1` runs it after reading `user.env`, and no launcher touches it), one line each, e.g. `$env:LARP_FED_MAPPED = '0'`. Only when you start `series-s.cmd` with your own `user.env` can the `NAME=0` line go in `user.env`.
-- **BCPack AVX2 decoder** (larp-more-better `309fb14`): byte for byte the same output as the previous decoder (tests). `LARP_BCPACK_AVX2=0`. The decoded-result store under `cache\dstorage` is rebuilt once.
-- **Mip/loaded textures made on the detiling thread** (larp-more-better `309fb14`): `LARP_MIPS_PRECREATE=0`.
-- **Depth twins kept** (LumeGX-RDNA1 `d9b9e5e`): copies between a depth texture and its twins left out where both already match. `LARP_TWIN_KEEP=0` (`census` only counts).
-- **8 LumeGX-RDNA1 shader replacements** (`d9b9e5e`, SonicRaT's shaders, LumeGX-RDNA1 #45): composite, exposure histogram, deferred and cloth lighting, local-light shadow masks. `LARP_LUMEGX_REPLACE=0` (or a list of hashes).
-- **GPU upload heaps on Windows before 24H2** (`D3D12GPUUploadHeapsOnUnsupportedOS`) and every path that uses them: `LARP_GPU_UPLOAD_HEAPS=0` (all paths), `LARP_UPLOAD_HEAPS_OPT_IN=0` (do not ask).
-- **Fed graphics heap in card memory the CPU maps** (LumeGX-RDNA1 `d9b9e5e`, from ka1qux/clancy-larp): `LARP_FED_MAPPED=0`.
-- **Requirements for the last two on Windows 11 23H2 (and earlier):** Windows **Developer Mode** on (*Settings → System → For developers*) and **Resizable BAR / Smart Access Memory** enabled in the BIOS (and a driver that offers it). Without them Windows does not grant the upload heaps, and `LARP_GPU_UPLOAD_HEAPS` / `LARP_FED_MAPPED` simply stay unused (the old copy paths run); the `GPU upload heaps` and `the title's graphics heap` lines in `logs\play.log` say which. Windows 11 24H2+ offers the heaps without the opt-in.
-- **Hitch flight recorder** (larp-more-better `5c6340c`): every frame of 100 ms or more writes a headline and the last frames to `logs\play.log`, with a hitch histogram every minute and at exit. `LARP_FLIGHT_RECORDER=0`; `LARP_FLIGHT_RECORDER_MS` sets the threshold.
-- Off unless asked: `LARP_PHASE_LOG=<csv>`, `LARP_SAMPLE=<start s>,<seconds>` (in-process sampling profiler, LumeGX-RDNA1), `LARP_RECORD_TIMES=1` (LumeGX-RDNA1).
-- None of these switches invalidates the warm pipeline manifest except `LARP_LUMEGX_REPLACE`, which changes shader code. Details in [`docs/environment-variables.md`](docs/environment-variables.md).
-- **First launch after updating is slow, once:** the new build rebuilds the pipeline cache (~85,000 pipelines) and empties the decoded-texture store `cache\dstorage` (~3 GB), which refills while you play. Expect a long load, dark or missing objects for a few minutes, and more streaming hitches in that first session. Judge performance from the second session.
-- If something breaks: visual glitch → `LARP_LUMEGX_REPLACE=0` first; black screen, freeze or "device removed" → `LARP_FED_MAPPED=0`, then `LARP_GPU_UPLOAD_HEAPS=0`. Rolling back to v16.4 means restoring its `bin\larp.exe` **and** removing the 14 LumeGX `.dxil` files from `bin\shader-replace\` (v16.4 has no switch for them and would use them).
-- Tests (debug): larp-core 51, larp-formats 76, larp-loader 38, larp-hle 435, larp-gpu 680 passed (one failure, `ambient::tests::v100_ambient_pipeline_test`, fails the same way on v16.4), larp bins 152.
-
-### v16.4 — Hide the cursor while playing with a controller (`0ec16b3a`)
-- **`LARP_HIDE_CURSOR=auto|always|never`** (default `auto`): while the mouse is not captured (game start, the world map, and after closing the map), the Windows cursor is hidden over the game window whenever the last pointer input came from a controller. Moving the mouse at least 4 px or clicking shows it again, and the next controller input hides it. `always` hides it over the game at all times; `never` keeps the v16.3 behavior. The title bar and window borders keep the normal cursor.
-- **`LARP_KBM=0`** (also `off`, `false`, `no`, `desligado`): mouse and keyboard stop being game input (controller only). It forces pad mode (no Raw Input, mouse capture, map mouse, or mouse camera), no keyboard key reaches the title, and the cursor stays hidden over the game. The runtime F10 menu still reads the keyboard. Without the variable nothing changes.
-- Input code only (`crates/larp-hle/src/modules/gameinput/`) plus [`docs/environment-variables.md`](docs/environment-variables.md); no rendering changes. Tests: `larp-hle` 435 passed (including 4 new cursor/KBM tests), `larp-gpu` 663 passed.
-- In-game verification with a controller is still pending.
-
-### v16.3 — PREP_FAST_BATCH shader fix for the AMD per-lane root-constant bug (`42d0fca2`)
-- **Root cause:** on the AMD driver 32.0.21045 (RX 5500 XT), a dynamic index into root constants that differs per lane (`items[i >> 1]`) is treated as uniform, so each `PREP_FAST_BATCH` dispatch only wrote its first 2 items; items 3+ kept indirect args from an earlier draw. FXC emits correct DXBC (`dynamicIndexed`), so the defect is in the driver.
-- **Fix (shader only, no host changes):** each lane selects its own `uint4` with an `[unroll]` loop over constant indices, so the DXBC becomes `immediateIndexed` and no per-lane dynamic indexing is left for the driver.
-- The v16 PREP grouping is back as an opt-in only, `LARP_MESH_PREP_GROUP=1` (clean with the fixed shader, but no fps gain measured). The default keeps the v16.2 order.
-- New GPU test `prep_fast_batch_writes_every_item_of_a_full_dispatch` (`#[ignore]`, needs a D3D12 GPU): fails with the v16.2 shader (52 wrong slots), passes with v16.3.
-- In-game (FG off): 14.0 fps, clean over a 685 s stability run, no `0x887A0006`.
-
-### v16.2 — Revert the v16 PREP_GROUP (graphical glitches and GPU hangs) (`abc6dd9f`)
-- The v16 `PREP_FAST_BATCH` grouping (shadow base + 32-bit offset, sorted by `args_base`) packed up to 26 items per dispatch and triggered the driver bug above: stretched geometry, car bodies disappearing, flickering sky, and GPU hangs (`DXGI_ERROR_DEVICE_HUNG 0x887A0006`) in 3 of 7 test runs with it versus 0 of 11 without.
-- Reverted to the v15 addressing (16-byte-aligned root SRV address, title order) through `mesh_emu::indirect_args_root`. Everything else from v16 is kept.
-- If you added `LARP_MESH_EMU_BATCH_LIMIT=1` to `user.env` as a workaround for the v16 glitches, remove it: v16.2 runs at 7.7 fps with it and 14 fps without.
-- In-game: 14.1 fps FG off (724 s in the world, no device removal); XeSS-FG 2x 13.4 real / ~26.9 presented fps.
-
-Earlier: **v16** (`3c17f8c3`) VRAM reclaim (alias-pool/copyheaps/ownedslab) and MeshEmu Turbo; **v15** (`26cb0882`) native SM 6.2 half/i16 DXIL (`LARP_NATIVE_F16=1`).
+- **Personagens sem buracos pretos:** o caminho lento da geometria gravava a posição sem a marca de conta exata, e os passes de cor e de profundidade discordavam. Agora os dois batem. Confirmado no jogo nas 3 câmeras.
+- **Ajustes exclusivos de AMD desligados** (`LARP_NATIVE_F16`, `LARP_F16_HW_CVT`, `LARP_RDNA_FLOAT`, `LARP_MESH_FAST_AMD`): eram a causa da tela com cores estouradas na GTX 1060. Os shaders do LumeGX-RDNA1 (`LARP_LUMEGX_REPLACE`) também vêm desligados: a placa recusa um deles.
+- **Leitura única por desenho (`LARP_SHIFTS_TABLE`):** o motor relia em cada pixel uma tabela que é igual para a tela toda. No teste sintético, essa sequência caiu de 2,04 para 0,16 ms, com os mesmos valores lidos.
+- **Multiplicação do console mais barata (`LARP_HOST_FLOAT=27`).** Sozinha não mostrou ganho comprovado de FPS.
+- **Partes do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` e o ajuste de pouca RAM do `mimalloc`.
+- **Launcher próprio (`Larp Pascal.exe`):** tema verde, português e inglês, resolução, upscaler, geração de quadros e Modo medição.
 
 ---
 
-## Performance (measured)
+## Desempenho (medido)
 
-Test system: Ryzen 5 5500, 16 GB RAM, Radeon RX 5500 XT 8 GB (Navi 14), AMD driver 32.0.21045.29003. Preset: **Xbox Series S native** (stock in-game settings, no cuts), **1920×1080**, **AMD FSR 3.1 Native AA (100%)** unless noted. Scene: fixed save, parked car at a gas station at dusk, idle camera (no driving), warm pipeline cache. "Real" is rendered frames per second; "presented" includes generated frames.
+GTX 1060 6 GB (driver 582.78), Ryzen 5 3600, 16 GB de RAM, Windows 11. Preset Xbox Series S nativo, saída 1080p, XeSS Qualidade (render interno 1280×720). "Reais" são os quadros renderizados, sem contar os gerados.
 
-| Build | Upscaler / frame generation | Real fps | Presented fps |
-|---|---|---|---|
-| v16 (`3c17f8c3`) | FSR 3.1 Native AA, FG off | 13.2 (with the v16 glitches) | = real |
-| v16.2 (`abc6dd9f`) | FSR 3.1 Native AA, FG off | 14.1 (median 14.0, min 13.3 over 724 s) | = real |
-| v16.2 (`abc6dd9f`) | FSR 3.1 Native AA + XeSS-FG 2x + XeLL | 13.4 | ~26.9 |
-| v16.2 (`abc6dd9f`) | XeSS Quality (67%), FG off — data point, lower internal resolution | 16.4 | = real |
-| v16.3 (`42d0fca2`) | FSR 3.1 Native AA, FG off | 13.7–14.0 (3 runs) | = real |
+| Comparação | Antes | Depois |
+|---|---|---|
+| Parado em casa, ~8.460 desenhos, XeSS-FG 2x (v16.9.1 com a correção dos buracos → com as partes da v17) | 8,81 FPS reais (113,3 ms) | **9,60 FPS reais (104,0 ms)** |
+| 6.500 desenhos rápidos, XeSS-FG 2x → geração de quadros desligada | 9,66 FPS reais | **11,39 FPS reais** |
 
-v16.4 only changes input/cursor code and was not benchmarked separately.
+As cenas são livres, não um benchmark fixo. A v1.0-beta1 ainda não tem medição própria no jogo.
 
-**v16.7, first session, author's PC (not comparable with the table above).** One free-roam play session right after updating (17 Dec 2026), on the same PC (Windows 11 23H2, build 22631; upload heaps granted, `LARP_FED_MAPPED` in use, all 8 LumeGX-RDNA1 replacements active). Preset: Xbox Series S native, 1080p output, **Intel XeSS Quality (67%) + XeSS-FG 2x + XeLL**, controller only. It was the **first** launch of the new build, so the pipeline cache had just been rebuilt (it reached 0 pipelines pending before the world loaded) and the `cache\dstorage` store started empty. Numbers from `logs\play.log` over ~8 minutes in the world (93 five-second windows with 500+ draws per frame):
+### Limites conhecidos
 
-| v16.7 first session | Value |
-|---|---|
-| Real fps | mean **18.8**, median 18.0 (5-s windows 14.9–29.3) |
-| Presented fps (XeSS-FG 2x) | mean **~36**, median 34.5 |
-| Hitches ≥ 100 ms (flight recorder) | **8 in the world**: 6 of 100–200 ms, 1 of 200–500 ms, 1 of 865.7 ms (as the world finished loading); none ≥ 1 s. 14 over the whole run (11,021 frames), the other 6 during loading |
-| Stability | no device removed, normal exit; its only error lines are 19 `larp_gpu::regions` lines about title memory reads inside GPU-owned buffers, the same kind as in a v16.4 log (21 there) |
-
-Different preset (XeSS 67% instead of FSR Native AA), free roam instead of the fixed scene, and a cold texture store, so this is a first impression, not an A/B against v16.4. A measured A/B with a warm cache is still to be done.
-
-**Where the time goes** (v16.3, FG off, GPU timestamps): the frame is **GPU-bound at ~72 ms** with the graphics queue ~97% busy, while the CPU prepares a frame in ~5 ms. About 60 ms is the game's own 1080p rendering (game compute 25–27 ms, emulated mesh-shader geometry 18–21 ms for ~20 M primitives per frame, regular draws 7–9 ms, RTGI probes ~5 ms, FSR ~2.5 ms); the runtime's own overhead is ~8–10 ms.
-
-### Known Limitations
-- **~14 real fps at native 1080p on the RX 5500 XT, GPU-bound.** Even removing all runtime overhead would leave ~62 ms per frame (~16 fps); our estimate for the remaining image-identical optimizations is ~15–16 real fps. 30 real fps is not reachable on this GPU without lowering image quality.
-- XeSS-FG 2x roughly doubles presented frames (~25–27 fps), but the real frame rate stays ~13–14 fps.
-- **Stutters under investigation:** multi-second hitches were seen late in long sessions while the GPU was mostly idle; suspected streaming of new map areas and RAM pressure (16 GB system). Not confirmed yet.
-- Only tested on an RX 5500 XT; other RDNA 1 cards are untested.
-- The first launch after replacing `larp.exe` is slower while the pipeline cache is rebuilt for the new build (v16.7 also empties `cache\dstorage` once).
-- v16.7: `LARP_FED_MAPPED` and the LumeGX-RDNA1 shader replacements have only one play session behind them (above). The visual match of the replacements has not been checked side by side.
+- **30 FPS nativos ainda não são alcançados na GTX 1060.** É a meta do projeto, não o estado atual.
+- Com tudo no mínimo e geração de quadros ligada, o gargalo passa a ser o processador.
+- 16 GB de RAM ficam quase no limite. Feche navegador e programas pesados.
+- O MVFG 2x deixa um rastro atrás do carro e do personagem em velocidade. Prefira XeSS-FG 2x ou desligado.
+- Só testado numa GTX 1060 6 GB. As outras placas da série GTX 10 não foram testadas.
 
 ---
 
-## Launchers
+## Instalação
 
-Two small Windows launchers sit in the package root. **`Larp-Navi Seletor.exe` is the entry point**; both can be added to Steam as non-Steam games. `series-s.cmd` (with your own `user.env`) is the advanced/manual path. The old `Jogar - *.cmd` launchers, `Medir GPU - *.cmd` and their `perfis\` folder were removed from the package. Source in [`launcher/`](launcher/) (C#, built with the .NET Framework 4 `csc.exe` that ships with Windows).
+Requisitos: Windows 10/11 x64, processador com AVX2 (x86-64-v3), NVIDIA GTX série 10, 16 GB de RAM, [Visual C++ Redistributable 2015–2022 x64](https://aka.ms/vs/17/release/vc_redist.x64.exe) e uma cópia legal do jogo.
 
-- **`Larp-Navi Seletor.exe`** — a window with the steps preset, upscaler and frame generation, plus **step 4/4, mouse and keyboard on/off**. Navigable with keyboard, mouse, or an XInput controller (A/Start = play, B = back). Remembers the last choice in `Larp-Navi Seletor.ini`. Log: `logs\larp-navi-seletor.log`.
-- **`Larp-Navi.exe`** — one click, no console window. Applies the Seletor's choices `2 / 8 / 1`: Xbox Series S native + AMD FSR 3.1 Native AA + Intel XeSS-FG 2x + XeLL. It rewrites `user.env`, switches `data\7952987A\settings.ini` to the stock preset (keeping the RDNA 1 ini in `settings.rdna1.ini`), runs `bin\launch.ps1 -SeriesS`, waits for the game to close, and returns its exit code. Log: `logs\larp-navi-launcher.log`.
-- **First run:** if `game-dir.txt` is missing or does not point to a folder with `game_scarlett_master.exe`, both launchers open the Windows folder picker and save the chosen folder to `game-dir.txt` the same way `configure.cmd` does, then continue. With a valid `game-dir.txt` nothing changes.
-- **`--sem-mouse`** (either launcher, e.g. in Steam launch options): turns mouse and keyboard off in the game by appending `LARP_KBM=0` to `user.env`. The Seletor opens with "Desligado" preselected.
-- Both launchers rewrite `user.env` and `settings.ini` on every launch, so custom lines and F10 changes saved there are lost; use `series-s.cmd` for custom/A-B setups.
-- Steam: *Add a Game → Add a Non-Steam Game → Browse…*, pick the exe, and make sure *Start In* is the package folder. To navigate the Seletor with a DualSense, keep Steam Input on (it is presented as XInput); if the game then shows doubled buttons, disable Steam Input for that shortcut. The Steam overlay may not appear because the game runs as a child process.
-- Generated `user.env`/`settings.ini` output was checked against the original text-mode selector `.cmd` (189 of 189 combinations identical). That `.cmd` is kept only as a test oracle in [`launcher/test-oracle/`](launcher/test-oracle/) (not shipped in the zip). Controller navigation and Steam overlay/Steam Input behavior were not verified by us.
+1. Baixe o ZIP em [Releases](https://github.com/ikyumad/Larp-Pascal/releases). Os arquivos "Source code" do GitHub não são o pacote para jogar.
+2. Confira o SHA-256 no PowerShell e compare com o `SHA256SUMS.txt` da release:
+   ```powershell
+   Get-FileHash .\Larp-Pascal-v1.0-beta1-GTX10.zip -Algorithm SHA256
+   ```
+3. Botão direito no ZIP → *Propriedades* → *Desbloquear*. Extraia numa pasta nova, fora de *Arquivos de Programas*.
+4. Abra **`Larp Pascal.exe`**, indique a pasta com `game_scarlett_master.exe` e clique em **Jogar**.
 
----
+**A primeira abertura é lenta:** a placa compila os shaders e isso pode levar 40 minutos ou mais. As próximas são rápidas.
 
-## Highlights & RDNA 1 Optimizations (`v1` -> `v14.3`)
+Para conferir os arquivos já extraídos, abra **`Verificar arquivos.cmd`**. Ele acusa arquivo corrompido ou faltando. A garantia de origem é o SHA-256 do ZIP, comparado com o da release.
 
-### Software Mesh Shader Emulation & FastMesh (98%+ Coverage)
-- **`larp-nomesh-patch` (`mesh_emu`)**: Compute + Unpack VS software emulation for GPUs lacking hardware Mesh Shaders, tuned with ring sizing (`LARP_MESH_EMU_RING=32`), PS UAV batching, root delta (`LARP_MESH_ROOT_DELTA=1`), and `SV_Position` reuse in `unpack_vs`.
-- **FastMesh on AMD (`LARP_MESH_FAST=1`, `LARP_MESH_FAST_AMD=1`)**: Lowers eligible mesh programs directly to vertex shaders with 3-phase batched draws, uniform SOP mask tracking, EXEC-narrowed & lane-copied support, and batched single-wave `PREP_FAST` (Wave32) — unlocking **98.1%** of mesh shaders on RDNA 1.
-- **Stage-Scoped Enhanced Barriers (`LARP_MESH_EMU_SYNC=precise`)**: Replaces draining legacy barriers and null UAV barriers in `flush_batch` with stage-scoped Enhanced Barriers, paired with global barrier deduplication/merging (`LARP_BARRIER_MERGE=1`).
-
-### True Hardware Async Compute & Pipeline Scheduling
-- **True Async Compute on RDNA 1 (`LARP_ASYNC_COMPUTE=1`, `LARP_SUBRENDER_WORKERS=5`)**: Enables hardware compute queue overlap with COMPUTE-list Enhanced Barrier layout/sync/access sanitization and graphics-only state guards.
-- **Stutter & Hitch Elimination**: `LARP_PIPELINE_NO_HOLD=1`, bounded live wait (`LARP_LASTING_LIVE_WAIT_MS`), cull-first pipeline priority (`LARP_CULL_FIRST=1`), pager backoff (`LARP_PAGER_BACKOFF=1`), and EcoQoS disabled.
-
-### Intel XeSS 3.0 SR + HDR Sanitizer + XeSS-FG / XeLL
-- **Intel XeSS Super Resolution (DP4a)**: Full `libxess.dll` integration (`LARP_UPSCALER=xess`) alongside AMD FSR 3.1 (`LARP_UPSCALER=fsr`), DLSS, and DittoSR.
-- **1-Pass HDR NaN/Inf Color Sanitizer (`LARP_XESS_SANITIZE=1`, v14.3)**: Repairs NaN, Inf, negative, and FP16-overflow texels via a clean 3x3 neighbor average right before `xessD3D12Execute` without altering valid pixels — eliminating neon cyan/blue/purple/white bloom blowups on Intel XeSS DP4a.
-- **Frame Generation**: Supports **Intel XeSS-FG + XeLL** (`LARP_FRAME_GENERATOR=xess`, `LARP_XESS_FG=2..4`), **AMD FSR 3.1 FG**, and **MVFG** (`2x`–`6x`).
-
-### Shader Compiler & RDNA Native Float Fast-Paths
-- **DXIL Optimizer Passes**: `INT_RANGE`, `IDIOMS`, `GUARDS`, `WIDE`, `DOM_LOADS`, `amd_branches` Radeon driver workarounds, and `LARP_KILLS_GO_ON`.
-- **Native RDNA Float & F16 (`LARP_RDNA_FLOAT=1`, `LARP_F16_HW_CVT=1`)**: Hardware `MAX_MIN`, `MED3`, `Saturate`, `FRACT`, bounded `LEGACY`, and bit-exact `f16native` / HW F16 conversions.
-- **Smart L0 Cache Recovery (`LARP_COHERENT_VIEWS=smart`)**: Preserves visual stability without full L0 cache thrashing.
-
-### 8 GB VRAM Management & Anti-Spill
-- **Texture Heap Compaction (`LARP_COMPACT_TEXTURES=1`)** with near-band protection, `LARP_SHADOW_SLABS=1`, staging sweeper cap, heap OOM retry / emergency release, and DXIL memory shedding (`LARP_SHED_DXIL=1`).
-- **Native Total Pool + Large-Category Scaling (`LARP_STREAM_NATIVE_POOL=1`)**: Preserves the native total streaming pool while scaling large categories (>32 MiB) to fix streaming starvation, texture pop-in, and `+0x2279daa` deadlocks on 8 GB cards.
-
-### Lighting, Non-RT Cleanup & Dynamic Scaling
-- **Clean Non-RT GI / ScreenProbes**: `LARP_EMPTY_WALKS=1`, `LARP_AMBIENT_CHROMA_SCRUB=1`, indirect `CS_RayMiss` skip, and safe ambient cardzones without fireflies or speckles.
-- **Aura Dynamic LOD & Density Hooks**: Median/floor `LARP_DYN_LOD`, `LARP_MIP_BIAS=auto-soft`, `LARP_CROWD_DENSITY`, and `LARP_TRAFFIC_DENSITY`.
-- **Release Build Optimization**: Fat LTO + `target-cpu=x86-64-v3`.
+**Atualização:** extraia numa pasta nova e copie `data\` (seus saves) da pasta antiga antes da primeira partida. O launcher reescreve o `user.env` a cada partida. Ajustes seus vão no `user.ps1`, que nenhum launcher altera.
 
 ---
 
-## Instalação (RDNA 1)
+## Documentação
 
-Requisitos: Windows 10/11 x64, CPU x86-64-v3, GPU AMD RDNA 1, Visual C++ Redistributable 2015–2022 x64 e uma cópia legal do jogo.
+- [Variáveis e interruptores](docs/environment-variables.md)
+- [Problemas e códigos de erro](docs/troubleshooting-and-crashes.md)
+- [Controles, mouse e teclado](docs/controls-and-input.md)
+- [Geração de quadros](docs/frame-generation.md)
+- [Como as versões são lançadas](docs/releases.md)
 
-1. Baixe o ZIP da [v16.9.1](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9.1). Compare `Get-FileHash .\Larp-Navi-v16.9.1-RDNA1.zip -Algorithm SHA256` com `SHA256SUMS.txt`. Desbloqueie o ZIP em *Propriedades* se necessário e extraia em uma pasta nova com permissão de escrita.
-2. Abra **Larp-Navi Seletor.exe** e indique a pasta com `game_scarlett_master.exe`. Escolha o perfil e pressione **Jogar**. **Larp-Navi.exe** usa diretamente 2 / 8 / 1 (Series S nativo, FSR 3.1 Native AA, XeSS-FG 2× com XeLL).
-3. Aguarde a recompilação inicial dos shaders. Para Steam, controles e atualização, consulte **LEIA-ME.txt**.
+Parte desses guias vem do LarpCity e do Larp-Navi e está em inglês.
 
-**Atualização:** mantenha a pasta antiga e um backup separado de `data\`. Não sobreponha instalações nem reutilize caches antigos. Os launchers reescrevem `user.env`; um `user.ps1` local é lido depois e pode anular o novo perfil. Para uso manual com `series-s.cmd`, adapte o [exemplo de configuração](tools/rdna1/user.rdna1.example.env). As versões [v16.9](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.9) e [v16.7](https://github.com/kazin1898/Larp-Navi/releases/tag/v16.7) continuam disponíveis.
+## Créditos
 
-### Exemplo manual de `user.env` (8 GB RDNA 1)
+O Larp Pascal só existe por causa do **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** (Caique V, kazin1898), do **[LarpCity](https://github.com/larpcity/larp)**, do **[larp-nomesh-patch](https://github.com/cgz12345/larp-nomesh-patch)** e dos outros projetos listados em **[CREDITS.md](CREDITS.md)**. O histórico completo de commits deles está preservado neste repositório.
 
-```ini
-LARP_PIPELINE_NO_HOLD=1
-LARP_PIPELINE_WAIT_MS=4
-LARP_PRELOAD_THREADS=6
-LARP_LASTING_LIVE_WAIT_MS=16
-LARP_CULL_FIRST=1
-LARP_MESH_FAST=1
-LARP_MESH_FAST_AMD=1
-LARP_MESH_EMU_SYNC=precise
-LARP_MESH_EMU_MB=4
-LARP_MESH_COMPACT_MB=4
-LARP_MESH_EMU_RING=40
-LARP_MESH_ROOT_DELTA=1
-LARP_OPT_SKIP_UNTOUCHED_LISTS=0
-LARP_EMPTY_WALKS=1
-LARP_AMBIENT_HYBRID=0
-LARP_AMBIENT_SHADE=0
-LARP_AMBIENT_CHROMA_SCRUB=1
-LARP_PAGER_BACKOFF=1
-LARP_SUBRENDER_WORKERS=5
-LARP_ASYNC_COMPUTE=1
-LARP_BARRIER_MERGE=1
-LARP_SHADOW_SLABS=1
-LARP_COMPACT_TEXTURES=1
-LARP_SHED_DXIL=1
-LARP_STREAM_NATIVE_POOL=1
-LARP_RDNA_FLOAT=1
-LARP_F16_HW_CVT=1
-LARP_COHERENT_VIEWS=smart
-LARP_XESS_SANITIZE=1
-LARP_RESOLUTION=1920x1080
-LARP_UPSCALER=xess
-LARP_UPSCALER_SCALE=performance
-```
+## Licença
 
-Full documentation on setup, troubleshooting, controls, and environment variables is preserved in `docs/`:
-- [Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)
-- [Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)
-- [Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)
-- [Frame Generation](docs/frame-generation.md)
-- [CLI & Environment Variables Reference](docs/environment-variables.md)
-- [Community FAQ](docs/faq.md)
-
----
-
-## Compilação
-
-Veja [BUILD.md](BUILD.md) para os requisitos, o build do runtime e os testes offline dos launchers.
-
----
-
-## Credits & Upstream Projects
-
-Larp-Navi is only possible thanks to the extraordinary work of the upstream projects and community forks it builds upon. See **[CREDITS.md](CREDITS.md)** for the complete per-project attribution table.
-
-### Core Foundations & Direct Base Projects
-- **[LarpCity (`larpcity/larp`)](https://github.com/larpcity/larp)** (`GPL-3.0-or-later`) — direct upstream base (`v1.3.1-amd-rc.4`, commit `2554c234`), core engine, AMD RC4 pipeline, UI/localisation, `LARP_KILLS_GO_ON` (`#3535`), compaction / native total pool (`#5691`), population density hooks (`@ZerefDragnee1l`), and all LarpCity maintainers & contributors.
-- **[larp-nomesh-patch (`cgz12345/larp-nomesh-patch`)](https://github.com/cgz12345/larp-nomesh-patch)** (`GPL-3.0-or-later`) — software mesh-shader emulation (`mesh_emu` compute + unpack VS and FastMesh foundations) enabling pre-RDNA 2 GPUs to run the title.
-- **[VIctory (`Marvisak/VIctory`)](https://github.com/Marvisak/VIctory)** (`GPL-3.0-or-later`) and **CNF (`larp` `1c2a608`, `GPL-3.0-or-later`)** — original upstream compatibility layer foundations.
-
-### Community Forks & Ported Optimizations
-- **[LumeGX-RDNA1 (`gabztoo/LumeGX-RDNA1`)](https://github.com/gabztoo/LumeGX-RDNA1)** by gabztoo and contributors (`GPL-3.0-or-later`) — `LARP_MESH_EMU_SYNC=precise` (adapted from `LARP_MESH_RECORDS_SYNC`), `LARP_EMPTY_WALKS=1`, and RDNA 1 population hook integration. v16.5–v16.7 ports (`d9b9e5e`): `LARP_FED_MAPPED` (itself from ka1qux/clancy-larp `25f21397`), `LARP_TWIN_KEEP`, `LARP_SAMPLE`, `LARP_RECORD_TIMES`, and the 8 shader replacements behind `LARP_LUMEGX_REPLACE` (SonicRaT's work, LumeGX-RDNA1 #45).
-- **[larp-more-better (`larp-more-better/larp-more-better`)](https://github.com/larp-more-better/larp-more-better)** and its contributors (`GPL-3.0-or-later`, derived from larp-frontier) — v16.6/v16.7 ports: the BCPack AVX2 decoder and BMI2 BC7 path (`LARP_BCPACK_AVX2`, `309fb14`), mip texture pre-creation on the detiling thread (`LARP_MIPS_PRECREATE`, `309fb14`), the per-frame phase timeline and hitch flight recorder (`LARP_PHASE_LOG`, `LARP_FLIGHT_RECORDER`, `5c6340c`).
-- **[victory-rx580 / Old Wolf (`bymsec/victory-rx580`)](https://github.com/bymsec/victory-rx580)** (`GPL-3.0-or-later`) — FastMesh vertex-shader lowering on AMD (`LARP_MESH_FAST_AMD`), `@lasting_wait` (`LARP_LASTING_LIVE_WAIT_MS`), and cull-first pipeline reference.
-- **[Aura / aura-rx580 (`nogueiraaaabb/aura`)](https://github.com/nogueiraaaabb/aura)** (`GPL-3.0-or-later`) — `DYN_LOD` median/floor tuning, native AMD RDNA hardware float fast-paths (`LARP_RDNA_FLOAT`), and verified non-RT ScreenProbes skips.
-- **[Vodka (`skuza-oss/vodka`)](https://github.com/skuza-oss/vodka)** & **`VGLALALA/vodka-rdna`** (`GPL-3.0-or-later`) — DXIL optimizer passes (`INT_RANGE`, `IDIOMS`, `GUARDS`, `WIDE`, `DOM_LOADS`), Radeon `amd_branches` workarounds (with `iceboerg00/larp-amd`, `LeagueRaINi` `larp-amd#1026`, `hodenbaer` `vodka#1489`), texture heap compaction (`#947`/`#1008`), native total pool, and `FAST_FP` / `f16native`.
-- **[Larp-Fall (`Fall3D2/Larp-Fall`)](https://github.com/Fall3D2/Larp-Fall)**, **[MrEikka/jaxe](https://github.com/MrEikka/jaxe)**, and **[clancy-larp (`ka1qux/clancy-larp`)](https://github.com/ka1qux/clancy-larp)** (`GPL-3.0-or-later`) — Intel XeSS-SR 3.0 & Intel XeSS-FG / XeLL swapchain frame generation (`xess.rs`, `xefg.rs`), MultiQueue / batching inspiration.
-- **[`cicicitroen/pascal-gtx10`](https://github.com/cicicitroen/pascal-gtx10)** (`GPL-3.0-or-later`) — non-RT ray clean-miss lowering and shader optimizations.
-- **[Darner (`tyr0nsur/Darner`)](https://github.com/tyr0nsur/Darner)**, **[XCL (`ivall/xcl`)](https://github.com/ivall/xcl)**, **ReVIctory** (`staticman256`), **VIctory-Hydra** (`ToLIManl`), **VIctory-Belobug-AMD** (`beloooo`), **VIctory-7900XTX** (`avatarmanz`), **DILIH** (`cullfirst`), **GIMZZY larp V4** (`recguard.rs`), and **MiniXS**.
-- **Third-Party SDKs**: [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) (MIT), Intel XeSS / XeSS-FG / XeLL SDK, and Microsoft DirectX 12 Agility SDK.
-
----
-
-## License
-
-Licensed under **GNU General Public License v3.0 or later (`GPL-3.0-or-later`)**. See [LICENSE](LICENSE).
+**GNU General Public License v3.0 ou posterior (`GPL-3.0-or-later`)**. Veja [LICENSE](LICENSE).

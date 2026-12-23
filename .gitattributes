@@ -7,3 +7,5 @@ patches/*.patch -text
 # Launcher build script keeps CRLF for cmd.exe
 launcher/*.cmd text eol=crlf
 launcher/test-oracle/*.cmd text eol=crlf
+pacote/base.sha256 text eol=lf
+"pacote/Verificar arquivos.cmd" text eol=crlf

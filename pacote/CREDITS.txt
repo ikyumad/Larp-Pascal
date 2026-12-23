@@ -1,0 +1,154 @@
+LARP PASCAL {{VERSAO}} - CREDITOS
+================================
+
+Larp Pascal: ikyumad (https://github.com/ikyumad/Larp-Pascal), com desenvolvimento
+assistido por Claude (Anthropic).
+Base direta: Larp-Navi v16.9.1 e partes da v17.0, de Caique V (kazin1898),
+https://github.com/kazin1898/Larp-Navi, GPL-3.0-or-later. O launcher tambem vem da v17.0.
+Os creditos do Larp-Navi seguem abaixo, sem alteracao.
+
+LARP-NAVI v16.9.1 (RDNA 1) - CREDITS / CRÉDITOS
+==============================================
+
+Créditos da v16.9.1
+-------------------
+Correções de cascata solar, samplers de comparação, desvios negados AMD,
+barreira de janelas distantes, fechamento de command list (0x80004005) e
+slots jumbo neutros em VRAM no MeshEmu: Larp-Navi, com referências técnicas
+do upstream larpcity/larp e PengVIn-for-RDNA1 (bit-twins/PengVIn-for-RDNA1).
+Guarda defensiva em XMemFreeDefault: inspirada em PengVIn-for-RDNA1 (42967ae,
+portado do upstream 9006c5bc), adaptada ao heap Windows do Larp-Navi.
+
+Créditos da v16.9
+-----------------
+Desvios condicionais AMD: iceboerg00/larp-amd (5414ec2) e LeagueRaINi
+(larp-amd #1026), via VGLALALA/vodka-rdna (6b35050 e 1d86ea3).
+A seleção das variantes e o perfil de memória dos launchers são do Larp-Navi.
+Limpeza de texturas: gabztoo e colaboradores do LumeGX-RDNA1 (d9b9e5e),
+a partir de Imontlaji/larp (#4307, 69f09456 e cff10e37).
+
+Larp-Navi
+---------
+Larp-Navi (RDNA 1 fork, launchers Larp-Navi.exe / Larp-Navi Seletor.exe and this
+package) by Caique (GitHub: kazin1898).
+https://github.com/kazin1898/Larp-Navi
+License: GPL-3.0-or-later (LICENSE.txt).
+
+Larp-Navi commits after the LarpCity base also include work by: Anon0ne,
+SteamEngineAmur, ZerefDragnee1l and eyyun (cherry-picked from upstream).
+
+
+LarpCity (larpcity/larp) - direct upstream
+------------------------------------------
+https://github.com/larpcity/larp - GPL-3.0-or-later
+Larp-Navi is based on LarpCity v1.3.1-amd-rc.4 (commit 2554c234). LarpCity is a
+modified version of VIctory (https://github.com/Marvisak/VIctory), which started
+from CNF's original "larp" (commit 1c2a608), all GPL-3.0-or-later.
+
+LarpCity authors, as recorded in the upstream git history (1,266 commits up to
+2554c234, commit author names, alphabetical):
+00jackwild00, 0nezer0, ABDULKADİR ATEŞ, Abhishek, Aiden, Alejandro Vega, Allerek,
+Altroo, amazedturnip, ambrosia-works, Andy Casafranca, Antoan Peychev, AntoanBG3,
+aptenstudio, Arno, Assaf112, Atef Moazzen, Avttok, az1111mb, Baichuan,
+bangforyourbuck-sudo, bar, BeegSchmooze, Berkay Muvaffak, biega-dev, boludoz,
+Brandon, BrandonCasa, BronkOnGithub, Bruno Maeda, Bruno Magalhães, Bud-Open,
+c4k3ss, cafeoh, Callimann8, Carl Llewellyn, Christopher Helmbold, cjt42554-crypto,
+compl3xity1337, dana, DanteP, deebsy, Diego Spoleto Couto, Dr.Jumbled,
+DriifterSelf, DrinkYourKoolAid, dtoasted, eaglescoutmaster, egemego, EmberReD,
+erdtreefaithful, ExzoTikStyle, eyyun, feng, FIocker, gabrielcorreabsb,
+gamingwithhomie, Gauss999, geektechniquestudios, George, greedtv92, gsucristo,
+gunvalk, H-Bole, hederbrian, Helkio, hlriffel, HolyRoses, IndianStalker, iPixzl,
+Iván, iws322112, j, James Forrester, java1202, Jeff Mitchell, Jesse Casco,
+jfm1894, John Doe, Jonathan Sigg, jonathansigg, Jordan S, Jose Vizuete Gonzalez,
+Jumbled, JW.H., Kaan Koç, Kadir Ates, Kal0s-design, Kassadd, KelboLive, Kicsizee,
+Kirk Sweeney, ktaylor9200, larp-amd-fix, LarperLarpLarpson, Lee-cher, Lesloo,
+liam-mcelhaney122, Logan, Logard0, LuCz, Lynat1k, Magn-coder, Maia, MariaHomeless,
+Mathi5, Mert Bak, mihalij, mikakod, Mike, modeape, Molier, monsterlag, MoonYueya,
+morphberry, nathan, Neptune, Nicolas Ferreira, niiniiniintje, notaxeltv, nvdw1,
+Oliwier Kulczycki, owsware, Oztürk Yunus, P2xe1, Pablo, Pavan Rikhi, Pedro Castro,
+Pooldead, Pop993, PrincessStellar, qenjuquany, r32601366, ramenbellic,
+RedactedMule, Reece, Renega91, Robbie Groenewoudt, Rodri Mora, rtho782, ruoye,
+RussianSanta12, s3lverd, sagita88123, Sanjeev Kumar, Sans0001010, Saurabh Bhoir,
+Sergey Shipkov, sh3nw4ld, skid, Skid-ster, smacket, smacket-dev, SnakeD, SnakeD (G.
+Corrêa), SophieTheDoe, Ssionn, SteamEngineAmur, sulcov, susu, talfour, Thiago
+Diogo, timorjay, TrinityForever15, turnip, UlisesVoxer, unluckiestly, vanya890,
+viceframe, VicO, victor, Vishnu S, vsf16, weidana678-star, xinxin, XueRuoMi, yaro,
+Yoshi-233, Youness El Alami, Yve, yyc160, zackorenberg, Zeref, ZerefDragnee1l, ZOT
+
+Also credited as co-authors in upstream commits:
+ABDULKADİR ATEŞ, ambrosia-works, Bad3r, boludoz, BrandonCasa, Bud-Open,
+christopear, cjt42554-crypto, egemego, eyyun, FIocker, fuloskop, gamingwithhomie,
+gaut33680-sudo, hederbrian, HyDRAdmt, iws322112, janvitos, jfm1894, John Doe,
+jonathansigg, Kal0s-design, Lakanya, Larpmaster241, Lee-cher, liam-mcelhaney122,
+lingbz112, Lynat1k, Mateus Biegalski, Mert Bak, mihalij, Morphberry, notaxeltv,
+nvdw1, Pavan Rikhi, PoPoGH, ramenbellic, RedactedMule, Robert Žerdík, ruoye,
+sagita88123, setsumi-vrc, sh3nw4ld, Skid-ster, smacket-dev, SnakeD, sulcov,
+timorjay, UlisesVoxer, vanya890, Yoshi-233, ZerefDragnee1l
+
+Thanked in the LarpCity README (reviewers, testers, forks): vanya890, ZerefDragnee1l,
+Kal0s-design, weidana678-star, snakeed, erdtreefaithful, yyc160, kadiratesdev,
+ambrosia-works, Lakanya, smacket-dev, prikhi, SteamEngineAmur, ExzoTikStyle,
+unluckiestly, mikakod, az1111mb, HolyRoses, DriifterSelf, Logan1h, iws322112,
+rtho782, kirksw, talfour, Sans0001010, owsware, Bud-Open, Mitto (drawn-pipelines.txt
+design); Dyll-Dot, Skilletz-ttv, Spo7ty, iceboerg00 (larp-amd), Bov3rs (larp-amd),
+Zelbrad (VIda-LARP), StormicK (larp-amd-linux), MrStuffnStuff (larp-amd-linux);
+cadae, r32601366 (Linux / SteamOS / Proton); greedtv92, IndianStalker, Kassadd,
+860776819, Logard0, Lynat1k, Wraithstalker90, H-Bole, Magn-coder, SheppardX,
+Omnicrash, compl3xity1337 (controls, input, UI, localisation); Xinsys and
+NotPecunia (Fluxer community moderators).
+
+
+Community projects ported or adapted in Larp-Navi (all GPL-3.0-or-later unless noted)
+----------------------------------------------------------------------------------
+- larp-nomesh-patch (cgz12345) - software mesh-shader emulation and FastMesh base.
+  https://github.com/cgz12345/larp-nomesh-patch
+- LumeGX-RDNA1 (gabztoo and contributors) - LARP_MESH_EMU_SYNC=precise,
+  LARP_EMPTY_WALKS, population hooks; in v16.5-v16.7 (d9b9e5e): LARP_FED_MAPPED
+  (itself from ka1qux/clancy-larp), LARP_TWIN_KEEP, LARP_SAMPLE, LARP_RECORD_TIMES
+  and the 8 shader replacements behind LARP_LUMEGX_REPLACE (bin\shader-replace;
+  SonicRaT's work, LumeGX-RDNA1 #45). https://github.com/gabztoo/LumeGX-RDNA1
+- larp-more-better (larp-more-better and contributors, derived from larp-frontier) -
+  in v16.6-v16.7: BCPack AVX2 decoder and BMI2 BC7 path (LARP_BCPACK_AVX2, 309fb14),
+  mip texture pre-creation (LARP_MIPS_PRECREATE, 309fb14), per-frame phase timeline
+  and hitch flight recorder (LARP_PHASE_LOG, LARP_FLIGHT_RECORDER, 5c6340c).
+  https://github.com/larp-more-better/larp-more-better
+- victory-rx580 / Old Wolf (bymsec) - FastMesh on AMD, lasting_wait cap, cull-first.
+  https://github.com/bymsec/victory-rx580
+- Aura / aura-rx580 (nogueiraaaabb) - DYN_LOD tuning, RDNA float fast paths, non-RT
+  probe skips. https://github.com/nogueiraaaabb/aura
+- Vodka (skuza-oss) and vodka-rdna (VGLALALA) - DXIL optimizer passes, Radeon
+  workarounds (with hodenbaer), texture heap compaction, FAST_FP / f16native.
+  https://github.com/skuza-oss/vodka
+- Larp-Fall (Fall3D2) - Intel XeSS-SR / XeSS-FG / XeLL port, MultiQueue ideas.
+  https://github.com/Fall3D2/Larp-Fall
+- jaxe (MrEikka) - original XeSS-FG / XeLL swapchain (xefg.rs).
+  https://github.com/MrEikka/jaxe
+- clancy-larp (ka1qux) - intermediate XeSS-FG / XeLL and AMD port.
+  https://github.com/ka1qux/clancy-larp
+- pascal-gtx10 (cicicitroen) - non-RT ray clean-miss lowering.
+  https://github.com/cicicitroen/pascal-gtx10
+- larp-amd (iceboerg00, Bov3rs, LeagueRaINi) - AMD Radeon shader workarounds.
+- Darner (tyr0nsur) - DualSense HID, prompts, HDR10, mouse camera (via LarpCity).
+  https://github.com/tyr0nsur/Darner
+- XCL (ivall, GPL-2.0-only) - behavioral reference (via upstream).
+  https://github.com/ivall/xcl
+- ReVIctory (staticman256), VIctory-Hydra (ToLIManl), VIctory-Belobug-AMD (beloooo),
+  VIctory-7900XTX (avatarmanz), DILIH (cullfirst), GIMZZY larp V4 (recguard.rs),
+  MiniXS - fixes and references carried via LarpCity or ported directly.
+
+Full per-project table: CREDITS.md in https://github.com/kazin1898/Larp-Navi
+If an attribution is missing or wrong, please open an issue in that repository.
+
+
+Third-party runtime components bundled in this package
+-------------------------------------------------------
+Microsoft DirectX 12 Agility SDK 1.620.2, Microsoft DirectX Shader Compiler
+(dxil.dll 1.10.2611), Microsoft Visual C++ runtime (msvcp140.dll), AMD FSR SDK 2.4.0
+(FidelityFX upscaler / frame generation / loader), Intel XeSS SDK 2.1.1 (libxess)
+and 3.0.2 (XeSS-FG, XeLL). Details and license texts: THIRD-PARTY-NOTICES.txt and
+licenses\.
+
+AMD, FidelityFX and FSR are trademarks of Advanced Micro Devices, Inc. Intel and
+XeSS are trademarks of Intel Corporation. Microsoft, DirectX and Windows are
+trademarks of Microsoft Corporation. Their use here only identifies the components;
+no endorsement is implied.

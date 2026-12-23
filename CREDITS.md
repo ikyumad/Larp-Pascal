@@ -1,5 +1,13 @@
 # Credits & Upstream Attribution
 
+## Créditos do Larp Pascal
+
+- **Larp Pascal:** ikyumad, com desenvolvimento assistido por Claude (Anthropic).
+- **Base direta:** **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** v16.9.1, de **Caique V (kazin1898)**, GPL-3.0-or-later. O histórico de commits foi mantido.
+- **Portado do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, root delta, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC`, ajuste do `mimalloc` e o launcher WPF, adaptado para o `Larp Pascal.exe`.
+
+Tudo abaixo são os créditos do Larp-Navi, sem alteração.
+
 ## Créditos da v16.9.1
 
 - **Correções de compilador, sombras, terreno e barreiras (v16.9.1):** ampliação do tratamento global de desvios negados AMD (`LARP_AMD_BRANCHES`), precisão de amostragem pontual de cascata solar (`LARP_CASCADE_POINT`, `CS_MinMaxGenerateMipMaps`), correção da máscara de redução em samplers de comparação, barreira de culling de janelas distantes (`CS_DistanceWindowEmissivesCulling`), blindagem de fechamento de command lists (`Close 0x80004005`) e slots jumbo neutros em VRAM no MeshEmu (`LARP_MESH_EMU_JUMBO_MB=12`) desenvolvidos e validados no Larp-Navi, com referências técnicas do upstream `larpcity/larp` e **PengVIn-for-RDNA1** ([bit-twins/PengVIn-for-RDNA1](https://github.com/bit-twins/PengVIn-for-RDNA1)).
