@@ -73,6 +73,36 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_coalesce_layer_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_COALESCE_LAYER_LISTS",
+        "coalesce graphics-queue layer upload lists into the submission ExecuteCommandLists",
+    )
+}
+
+/// Whether `t<SLOT_SHIFTS>` (the raw view shifts by view heap slot) is bound
+/// as a one-view table and not as a root SRV. NVIDIA's driver reads a load
+/// through a table once for the whole draw where its address is the same for
+/// every lane, and does not do so through a root SRV; every raw load whose
+/// offset takes a shift then runs again for each lane too. On a GTX 1060 a
+/// synthetic chain of such loads took 2.04 ms with the root SRV and 0.16 ms
+/// with the table. The bytes read are the same.
+#[inline]
+pub(crate) fn shifts_table() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_SHIFTS_TABLE", "raw view shifts read through a descriptor table")
+}
+
+/// Whether the shader-resource view `t<slot>` of ours is a one-view table in
+/// the host root signatures, and not a root descriptor.
+#[inline]
+pub(crate) fn srv_tabled(slot: u8) -> bool {
+    slot == larp_shader::emit::SLOT_TABLES || (slot == larp_shader::emit::SLOT_SHIFTS && shifts_table())
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

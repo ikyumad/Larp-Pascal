@@ -121,6 +121,9 @@ pub(crate) struct HostHeap {
     /// stride table, `SLOT_STRIDES_COUNT` dwords, its GPU address and its
     /// mapping ([`Shifts`]). Every slot of the heap lies below that count.
     shifts: Option<(ID3D12Resource, u64, std::sync::Arc<Shifts>)>,
+    /// The host slot of the raw view of `shifts`, one of the dynamic slots
+    /// that are never handed out ([`HostHeap::shifts_view`]).
+    shifts_slot: u32,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -531,7 +534,9 @@ impl HostHeap {
         };
         let slots_end = if sampler { count } else { dynamic_base + SINGLES + STAGED };
         // The dynamic slots that are never handed out.
-        let fixed = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        // (The heap view, the loop report's buffer, the view of the shifts.)
+        let shifts_at = if cfg!(feature = "diagnostics") && larp_shader::emit::loop_report() { 2 } else { 1 };
+        let fixed = shifts_at + 1;
         let mode = std::env::var("LARP_DESCRIPTOR_STRIPES")
             .ok()
             .and_then(|v| v.parse().ok())
@@ -570,6 +575,7 @@ impl HostHeap {
             },
             strides,
             shifts,
+            shifts_slot: dynamic_base + shifts_at,
             buffers: Mutex::default(),
             is_buffer: (0..(count as usize).div_ceil(64))
                 .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -590,6 +596,9 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            if let Some((buffer, ..)) = &h.shifts {
+                h.raw_at(h.shifts_slot, buffer, 0, u64::from(larp_shader::emit::SLOT_STRIDES_COUNT) * 4);
+            }
             let shifts = h.shifts.as_ref().map(|s| s.2.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1181,6 +1190,12 @@ impl HostHeap {
     /// heaps; see the field).
     pub(crate) fn shifts_gpu(&self) -> Option<u64> {
         self.shifts.as_ref().map(|s| s.1)
+    }
+
+    /// The GPU handle of the raw view of that table in this heap, what
+    /// `LARP_SHIFTS_TABLE` binds it by.
+    pub(crate) fn shifts_view(&self) -> Option<u64> {
+        self.shifts.as_ref().map(|_| self.gpu + u64::from(self.shifts_slot) * u64::from(self.step))
     }
 
     /// The table of raw view shifts by host slot (see the field).
@@ -5411,6 +5426,119 @@ mod tests {
         // SAFETY: a valid slot of a live heap.
         unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, None, heap.cpu(0)) };
         assert!(host.log_messages().is_some(), "the debug layer is not on: the test told nothing");
+    }
+
+    /// What a shader reads through the view [`HostHeap::shifts_view`] names
+    /// (`LARP_SHIFTS_TABLE`) is what it reads through a root SRV of the same
+    /// table: each slot's shift, the last slot's too.
+    #[test]
+    #[ignore = "requires D3D12: the card reads the table"]
+    fn the_shifts_read_the_same_through_the_table_as_through_the_root() {
+        const SLOTS: usize = 64;
+        const BYTES: u64 = SLOTS as u64 * 8;
+        const LAST: u32 = larp_shader::emit::SLOT_STRIDES_COUNT - 1;
+        let host = host().expect("a D3D12 host");
+        let heap = HostHeap::new(false, 64).expect("a host view heap");
+        for i in 0..SLOTS as u32 {
+            heap.set_shift(i, (i % 4) * 4);
+        }
+        let handle = heap.shifts_view().expect("the table's view");
+        let root_srv = heap.shifts_gpu().expect("the table");
+        assert!(heap.shifts_slot > heap.dynamic_base && heap.shifts_slot < heap.dynamic_base + SINGLES);
+        assert!(heap.dynamic(1).expect("a slot") != heap.shifts_slot, "the view's slot is never handed out");
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 1,
+            BaseShaderRegister: 1,
+            ..Default::default()
+        };
+        let params = [
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_SRV, 2),
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ];
+        let root = crate::host::root_signature_from_params(&host.device, &params).unwrap();
+        let source = format!(
+            "ByteAddressBuffer T : register(t1); ByteAddressBuffer R : register(t2); RWByteAddressBuffer O : register(u0);\n\
+             [numthreads({SLOTS}, 1, 1)] void main(uint i : SV_DispatchThreadID) {{ uint at = i == {SLOTS} - 1 ? {LAST}u : i; \
+             O.Store2(i * 8, uint2(T.Load(at * 4), R.Load(at * 4) )); }}"
+        );
+        heap.set_shift(LAST, 0);
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")).unwrap();
+        let buffer = |kind, flags, state| {
+            let mut made: Option<ID3D12Resource> = None;
+            // SAFETY: a buffer on the live device.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: BYTES,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut made,
+                    )
+                    .unwrap();
+            }
+            made.unwrap()
+        };
+        let out = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let run = host.new_list().unwrap();
+        // SAFETY: an open list; every object lives until `execute` returns.
+        unsafe {
+            let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                ..Default::default()
+            };
+            let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).unwrap();
+            run.keep(&pso);
+            run.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            run.list.SetComputeRootSignature(&root);
+            run.list.SetPipelineState(&pso);
+            run.list.SetComputeRootDescriptorTable(0, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: handle });
+            run.list.SetComputeRootShaderResourceView(1, root_srv);
+            run.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            run.list.Dispatch(1, 1, 1);
+        }
+        run.close();
+        host.execute(&[&run]);
+        let copy = host.new_list().unwrap();
+        // SAFETY: an open list; both buffers live and hold `BYTES`.
+        unsafe { copy.list.CopyBufferRegion(&back, 0, &out, 0, BYTES) };
+        copy.close();
+        host.execute(&[&copy]);
+        let mut read = [[0u32; 2]; SLOTS];
+        // SAFETY: the copy has run; the mapping holds `BYTES` bytes.
+        unsafe {
+            let mut mapped = std::ptr::null_mut();
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            std::ptr::copy_nonoverlapping(mapped.cast::<u8>(), read.as_mut_ptr().cast::<u8>(), BYTES as usize);
+            back.Unmap(0, None);
+        }
+        for (i, [table, root]) in read.into_iter().enumerate() {
+            let want = if i == SLOTS - 1 { 0 } else { (i as u32 % 4) * 4 };
+            assert_eq!((table, root), (want, want), "slot {i}");
+        }
+        run.release();
+        copy.release();
     }
 
     #[test]

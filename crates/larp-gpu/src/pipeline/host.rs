@@ -837,7 +837,7 @@ impl HostPipeline {
                                 || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                                 || crate::rt::is_positions_slot(slot))
                         } else {
-                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                            kind == D3D12_ROOT_PARAMETER_TYPE_SRV && crate::perf_flags::srv_tabled(slot)
                         };
                         if tabled {
                             ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
@@ -1390,7 +1390,7 @@ impl HostPipeline {
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
-                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                        kind == D3D12_ROOT_PARAMETER_TYPE_SRV && crate::perf_flags::srv_tabled(slot)
                     };
                     if tabled {
                         ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {

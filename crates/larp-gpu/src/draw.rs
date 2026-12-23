@@ -4067,8 +4067,12 @@ impl State {
                         let shifts = self.view_shifts(list);
                         times::took(times::ROOT_SHIFTS, shifts_at);
                         match shifts {
-                            // SAFETY: an open list; the list holds the table.
-                            Some(gpu) => unsafe { self.sent.set(list, compute_host, param, Arg::Srv, gpu) },
+                            // SAFETY: an open list; the list holds the table, and
+                            // its view's slot is in the bound view heap.
+                            Some(gpu) => unsafe {
+                                let kind = if crate::perf_flags::shifts_table() { Arg::Table } else { Arg::Srv };
+                                self.sent.set(list, compute_host, param, kind, gpu)
+                            },
                             None if p.mesh_emu.is_some() => return false,
                             None => once!("view heap: a shader reads buffers through one that is not set"),
                         }
@@ -4343,7 +4347,8 @@ impl State {
             .map(|&h| crate::descriptor::heap(h as This))
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
-        let gpu = host.shifts_gpu()?;
+        // (With `LARP_SHIFTS_TABLE` the handle of the table's own view.)
+        let gpu = if crate::perf_flags::shifts_table() { host.shifts_view()? } else { host.shifts_gpu()? };
         let asked = (id, self.heaps, gpu);
         if self.heap_tables[1] == asked {
             return Some(gpu);
@@ -6304,7 +6309,7 @@ impl State {
                 }
                 if srv && slot == larp_shader::emit::SLOT_SHIFTS {
                     let gpu = self.view_shifts(list)?;
-                    views.push((param, 1, gpu));
+                    views.push((param, 1 + u8::from(crate::perf_flags::shifts_table()), gpu));
                     continue;
                 }
                 let Some(&Root::View(address, size)) = self.roots_ref(false).get(usize::from(slot)) else {
@@ -6746,8 +6751,15 @@ impl State {
                 multi,
             }
         };
+        let next_slot = || {
+            if fast.indices_only {
+                list.mesh_emu_next_fast_slot(bufs)
+            } else {
+                list.mesh_emu_next_slot(bufs)
+            }
+        };
         if direct_groups == 0 {
-            let slot = list.mesh_emu_next_slot(bufs);
+            let slot = next_slot();
             list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
@@ -6755,7 +6767,7 @@ impl State {
             let mut base = 0u32;
             while base < direct_groups {
                 let count = (direct_groups - base).min(cap);
-                let slot = list.mesh_emu_next_slot(bufs);
+                let slot = next_slot();
                 list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
                 base += count;
             }
