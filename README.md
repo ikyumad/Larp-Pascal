@@ -25,7 +25,7 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 - **Leitura única por desenho (`LARP_SHIFTS_TABLE`):** o motor relia em cada pixel uma tabela que é igual para a tela toda. No teste sintético, essa sequência caiu de 2,04 para 0,16 ms, com os mesmos valores lidos.
 - **Multiplicação do console mais barata (`LARP_HOST_FLOAT=27`).** Sozinha não mostrou ganho comprovado de FPS.
 - **Partes do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` e o ajuste de pouca RAM do `mimalloc`.
-- **Launcher próprio (`Larp Pascal.exe`):** tema verde, português e inglês, resolução, upscaler, geração de quadros e Modo medição.
+- **Launcher próprio (`Larp Pascal.exe`)
 
 ---
 
@@ -43,7 +43,6 @@ As cenas são livres, não um benchmark fixo. A v1.0-beta1 ainda não tem mediç
 ### Limites conhecidos
 
 - **30 FPS nativos ainda não são alcançados na GTX 1060.** É a meta do projeto, não o estado atual.
-- Com tudo no mínimo e geração de quadros ligada, o gargalo passa a ser o processador.
 - 16 GB de RAM ficam quase no limite. Feche navegador e programas pesados.
 - O MVFG 2x deixa um rastro atrás do carro e do personagem em velocidade. Prefira XeSS-FG 2x ou desligado.
 - Só testado numa GTX 1060 6 GB. As outras placas da série GTX 10 não foram testadas.
