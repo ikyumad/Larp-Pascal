@@ -12,6 +12,25 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 
 ---
 
+## Tenho uma GTX série 10. Funciona na minha?
+
+Até agora, só a **GTX 1060 6 GB** foi testada. Se você tem outra placa da série, pode baixar e testar à vontade: o seu teste ajuda o projeto.
+
+| Placa | Memória | O que esperar |
+|---|---|---|
+| GTX 1050 | 2 ou 3 GB | **Sem garantia.** Pode ser que nem o launcher nem o jogo abram. |
+| GTX 1050 Ti | 4 GB | **Sem garantia.** Pode ser que nem o launcher nem o jogo abram. |
+| GTX 1060 6 GB | 6 GB | **Testada.** É a placa usada no desenvolvimento. Veja o [desempenho medido](#desempenho-medido). |
+| GTX 1070 / 1070 Ti / 1080 | 8 GB | **Não testadas.** Talvez rodem melhor que a 1060. |
+| GTX 1080 Ti | 11 GB | **Não testada.** Talvez rode melhor que a 1060. |
+
+- **1050 e 1050 Ti:** o maior risco é a memória de vídeo. Na 1060, o jogo passa de 5,5 GB, bem mais do que essas placas têm. Se quiser tentar, comece com 720p, XeSS Ultra Performance e geração de quadros desligada.
+- **1070, 1070 Ti, 1080 e 1080 Ti:** elas são mais fortes e têm mais memória, então o desempenho pode ser melhor que o da 1060. Ainda não temos medição. O processador também pode limitar o ganho.
+
+**Testou?** Abra uma [issue](https://github.com/ikyumad/Larp-Pascal/issues) mesmo que não tenha funcionado. Conte a placa, o processador, a RAM, as opções escolhidas no launcher e o FPS com a geração de quadros desligada. Se puder, anexe o `logs\play.log`. Ele mostra o caminho da sua pasta, que pode ter o seu nome de usuário do Windows: troque antes de enviar, se preferir.
+
+---
+
 ## Versão atual: v1.0-beta1
 
 [**Baixar Larp-Pascal-v1.0-beta1-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0-beta1/Larp-Pascal-v1.0-beta1-GTX10.zip) · [Notas e SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0-beta1) · [Instalação](#instalação) · [Compilação](BUILD.md)
@@ -25,7 +44,7 @@ O pacote não contém o jogo. Você precisa da sua própria cópia legal. O proj
 - **Leitura única por desenho (`LARP_SHIFTS_TABLE`):** o motor relia em cada pixel uma tabela que é igual para a tela toda. No teste sintético, essa sequência caiu de 2,04 para 0,16 ms, com os mesmos valores lidos.
 - **Multiplicação do console mais barata (`LARP_HOST_FLOAT=27`).** Sozinha não mostrou ganho comprovado de FPS.
 - **Partes do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` e o ajuste de pouca RAM do `mimalloc`.
-- **Launcher próprio (`Larp Pascal.exe`)
+- **Launcher próprio (`Larp Pascal.exe`)**
 
 ---
 
@@ -45,7 +64,7 @@ As cenas são livres, não um benchmark fixo. A v1.0-beta1 ainda não tem mediç
 - **30 FPS nativos ainda não são alcançados na GTX 1060.** É a meta do projeto, não o estado atual.
 - 16 GB de RAM ficam quase no limite. Feche navegador e programas pesados.
 - O MVFG 2x deixa um rastro atrás do carro e do personagem em velocidade. Prefira XeSS-FG 2x ou desligado.
-- Só testado numa GTX 1060 6 GB. As outras placas da série GTX 10 não foram testadas.
+- Só testado numa GTX 1060 6 GB. Veja [o que esperar das outras placas](#tenho-uma-gtx-série-10-funciona-na-minha).
 
 ---
 
