@@ -103,6 +103,16 @@ pub(crate) fn srv_tabled(slot: u8) -> bool {
     slot == larp_shader::emit::SLOT_TABLES || (slot == larp_shader::emit::SLOT_SHIFTS && shifts_table())
 }
 
+#[inline]
+pub(crate) fn opt_merge_lists() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_MERGE_LISTS",
+        "lazy cut/end-at-write and deferred light-list coalescing",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

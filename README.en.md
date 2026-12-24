@@ -23,11 +23,36 @@ So far, only the **GTX 1060 6 GB** has been tested. If you have another card of 
 
 **Tried it?** Open an [issue](https://github.com/ikyumad/Larp-Pascal/issues), even if it did not work. Tell us your card, CPU, RAM, launcher options and the fps with frame generation off. If you can, attach `logs\play.log`. It shows your folder's path, which may contain your Windows user name: replace it first if you prefer.
 
-## Current version: v1.0-beta1
+## Current version: v1.0
 
-[**Download Larp-Pascal-v1.0-beta1-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0-beta1/Larp-Pascal-v1.0-beta1-GTX10.zip) · [Notes and SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0-beta1) · [Build guide](BUILD.md)
+[**Download Larp-Pascal-v1.0-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0/Larp-Pascal-v1.0-GTX10.zip) · [Notes and SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0) · [Build guide](BUILD.md) · [All versions](https://github.com/ikyumad/Larp-Pascal/releases)
 
-> **Beta:** the newest optimization (`LARP_SHIFTS_TABLE`) passed the automated tests and a synthetic test on a GTX 1060, but has not been measured in the game yet.
+First version confirmed in the game, on a GTX 1060 6 GB. v1.0-beta1 stays available.
+
+### What's new in v1.0
+
+**Picture**
+
+- **No more jagged light patches at night.** Without ray tracing, the indirect light was estimated from what was on screen, so it flared when the camera turned. It is now a slow, steady mean (`LARP_AMBIENT_STEADY`). Confirmed on the street and inside shops.
+
+**Video memory**
+
+- **Geometry pool: 321 → 171 MB.** Draws share two linear arenas instead of a fixed 4 MB slot each, with a guard that shrinks the batches if an arena ever fills up.
+- **Memory copies: about 750 → 630 MB**, without the shared blocks that only wasted memory on this card.
+- **Alt+Tab no longer leaves the game at 1 to 3 fps.** Geometry now has high priority in video memory. It dips and comes back.
+
+**Speed**
+
+- **3 to 10% less time per frame than the code of v1.0-beta1**, same street, resolution and upscaler ([table](#measured-performance)).
+- Culled triangles are dropped before drawing, about half as many command lists per frame, new shader optimizer and less waiting between CPU threads.
+- **Optional:** object detail matched to the render resolution (*Advanced*). It was up to 7% faster in our test, with no difference noticed in the picture. Off by default.
+
+**Launcher**
+
+- Clear language button (Português / English), remembered at once.
+
+<details>
+<summary>v1.0-beta1 — first version for GTX 10</summary>
 
 - **No black holes in characters:** slow-path mesh positions are now stored as exact, so the color and depth passes agree.
 - **AMD-only paths off**, which caused blown-out colors on the GTX 1060.
@@ -35,6 +60,8 @@ So far, only the **GTX 1060 6 GB** has been tested. If you have another card of 
 - **Cheaper console multiply (`LARP_HOST_FLOAT=27`)**, with no proven FPS gain on its own.
 - **Parts of Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` and the `mimalloc` low-RAM tuning.
 - **Own launcher (`Larp Pascal.exe`)**
+
+</details>
 
 ## Measured performance
 
@@ -45,11 +72,27 @@ GTX 1060 6 GB, Ryzen 5 3600, 16 GB RAM, Xbox Series S preset, 1080p output, XeSS
 | Idle indoors, ~8,460 draws, XeSS-FG 2x (v16.9.1 with the hole fix → with the v17 parts) | 8.81 fps | **9.60 fps** |
 | 6,500 fast draws, XeSS-FG 2x → frame generation off | 9.66 fps | **11.39 fps** |
 
-30 native fps is the project's goal, **not** its current state. Only a GTX 1060 6 GB has been tested: see [what to expect from the other cards](#i-have-a-gtx-10-card-will-it-work-on-mine).
+Free play, not a fixed benchmark.
+
+**v1.0-beta1 → v1.0**, same street at night, frame generation off:
+
+| Same street at night, 1080p, XeSS Quality, frame generation off | Code of v1.0-beta1 | v1.0 |
+|---|---|---|
+| 4,500 to 6,000 draws per frame | 74.0 ms (13.5 fps) | **70.7 ms (14.1 fps)** |
+| 6,000 to 7,500 draws per frame | 80.1 ms (12.5 fps) | **72.4 ms (13.8 fps)** |
+
+### Current limits
+
+- **30 native fps is the goal, not the current state.** Expect about 13 to 16 real fps on a GTX 1060 6 GB at 1080p with XeSS Quality. Card and CPU (Ryzen 5 3600) are now almost equally the limit.
+- **No ray tracing on these cards.** The indirect light is a stand-in: more uniform than the console's, and it takes up to about 20 seconds to settle when you enter a much brighter or darker place.
+- The game fills nearly all the video memory of a 6 GB card, and 16 GB of RAM is close to the limit.
+- MVFG leaves a trail behind the car and the character at speed.
+- One graphics card hang (`0x887A0006`) happened once during development, with the code of v1.0-beta1. It was not reproduced and its cause is unknown.
+- Other GTX 10 cards are untested. See [what to expect from the other cards](#i-have-a-gtx-10-card-will-it-work-on-mine).
 
 ## Install
 
-1. Download the ZIP from [Releases](https://github.com/ikyumad/Larp-Pascal/releases) and compare `Get-FileHash .\Larp-Pascal-v1.0-beta1-GTX10.zip -Algorithm SHA256` with `SHA256SUMS.txt`.
+1. Download the ZIP from [Releases](https://github.com/ikyumad/Larp-Pascal/releases) and compare `Get-FileHash .\Larp-Pascal-v1.0-GTX10.zip -Algorithm SHA256` with `SHA256SUMS.txt`.
 2. Unblock it in *Properties* and extract into a new folder.
 3. Open **`Larp Pascal.exe`**, point it to the folder with `game_scarlett_master.exe` and press **Play**. The first launch compiles shaders and can take 40 minutes or more.
 

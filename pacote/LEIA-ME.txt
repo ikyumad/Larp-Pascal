@@ -46,14 +46,19 @@ O launcher reescreve o user.env a cada partida. Ajustes seus vão no arquivo use
 (crie na pasta do pacote), uma linha por item:
 - Luz ou cores estranhas:             $env:LARP_HOST_FLOAT = '11'
 - Tela preta ou travamento:           $env:LARP_SHIFTS_TABLE = '0'
-- Falhas na geometria:                $env:LARP_MESH_SPLIT_POOL = '0'
+- Falhas na geometria:                $env:LARP_MESH_ARENA = '0'
+- Listas ou texturas piscando:        $env:LARP_MERGE_LISTS = '0'
+- Luz indireta antiga (mancha à noite): $env:LARP_AMBIENT_STEADY = '0'
 Trocar os dois primeiros recompila shaders ou pipelines na abertura seguinte.
 O log fica em logs\play.log e é reescrito a cada partida.
 
 
 5. DICAS
 --------
-- F10 abre o menu gráfico, F9 mostra o painel de desempenho.
+- F10 abre o menu gráfico, F9 mostra o painel de desempenho. Nos presets nativos, o
+  launcher volta as opções do F10 ao padrão a cada partida.
+- Avançado > Detalhe dos objetos conforme a resolução interna: um pouco mais rápido.
+- O botão com o globo troca o idioma do launcher.
 - Geração de quadros: prefira XeSS-FG 2x ou desligado. O MVFG deixa rastro atrás do
   carro e do personagem em velocidade.
 - O Modo medição (em Avançado) grava dados de desempenho em logs\medida-<data>.
@@ -61,10 +66,13 @@ O log fica em logs\play.log e é reescrito a cada partida.
 - Para atualizar, extraia numa pasta nova e copie só data\ da antiga.
 
 
-6. LIMITES CONHECIDOS
----------------------
-- 30 FPS nativos ainda não são alcançados na GTX 1060. É a meta do projeto.
-- Com tudo no mínimo, o gargalo passa a ser o processador.
+6. LIMITES ATUAIS
+-----------------
+- 30 FPS nativos ainda não são alcançados na GTX 1060. É a meta do projeto. Espere
+  cerca de 13 a 16 FPS reais em 1080p com XeSS Qualidade.
+- Sem ray tracing, a luz indireta é um substituto mais uniforme que o do console. Ela
+  leva até uns 20 segundos para se ajustar ao entrar num lugar bem mais claro ou escuro.
+- A placa e o processador limitam quase por igual.
 
 
 7. CRÉDITOS E LICENÇAS

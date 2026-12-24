@@ -15,6 +15,9 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+// First: its `thread_local!` is the one of every module below.
+#[macro_use]
+mod tls;
 mod submitzones;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
@@ -131,6 +134,9 @@ mod safecopy;
 mod staging;
 mod ambient;
 mod mesh_emu;
+mod mesh_guard;
+mod mesh_meter;
+mod mesh_probe;
 mod benchmark;
 #[cfg(feature = "diagnostics")]
 mod nullviews;

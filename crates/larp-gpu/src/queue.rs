@@ -106,7 +106,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<crate::list::Queued>, Vec<usize>, [u64; 2]),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -316,8 +316,10 @@ fn submit_cut(this: This, lists: &[This]) {
         // Sent to the card and not waited for: their host sides are taken
         // from the title's lists (which it may reset before they have run)
         // and come back, with their tables' slots, when they are settled.
+        let host_queue = crate::queues::for_kind(queue(this).kind);
         let (taken, order) = crate::list::detach(&lists[..first]);
-        host.execute_late(taken, order, crate::queues::for_kind(queue(this).kind), [0; 2]);
+        let (taken, order) = crate::list::coalesce_queued(taken, order, host_queue);
+        host.execute_late(taken, order, host_queue, [0; 2]);
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
@@ -472,9 +474,18 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             // until they are settled.
                             // SAFETY: a live queue, as above.
                             let kind = unsafe { (*(q as *const Queue)).kind };
-                            host.execute_late(lists, order, crate::queues::for_kind(kind), after);
+                            let host_queue = crate::queues::for_kind(kind);
+                            let (lists, order) = crate::list::coalesce_queued(lists, order, host_queue);
+                            host.execute_late(lists, order, host_queue, after);
                         } else {
                             let _ = after;
+                            // SAFETY: a live queue, as above.
+                            let kind = unsafe { (*(q as *const Queue)).kind };
+                            let (lists, order) = crate::list::coalesce_queued(
+                                lists,
+                                order,
+                                crate::queues::for_kind(kind),
+                            );
                             let ran = {
                                 let runs: Vec<&crate::host::HostList> =
                                     order.iter().map(|&i| lists[i].host()).collect();

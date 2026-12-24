@@ -1242,6 +1242,62 @@ enum Source {
     Own(usize),
 }
 
+/// Packed 2-bit raw-view shift (`shift >> 2` for shifts `4, 8, 12`) in bits
+/// `28..29` of a non-`BYTES_IN_HEAP` `t252` (`SLOT_TABLES`) word. Bit 31
+/// (`BYTES_IN_HEAP` / `CONSTANTS_IN_HEAP`) is unchanged; bit 30 is always 0.
+const PACKED_SHIFT_MASK: u32 = 0x3000_0000;
+/// Host descriptor slot mask for a non-`BYTES_IN_HEAP` `t252` word (bits `0..27`).
+const PACKED_SLOT_MASK: u32 = 0x0FFF_FFFF;
+
+#[inline]
+fn pack_shift_into_word(word: u32, shift: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    if shift != 0 && shift <= 12 && (shift & 3) == 0 {
+        slot | ((shift >> 2) << 28)
+    } else {
+        slot
+    }
+}
+
+#[inline]
+fn pack_table_word(word: u32, host: &crate::descriptor::host::HostHeap) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return word;
+    }
+    let slot = word & PACKED_SLOT_MASK;
+    pack_shift_into_word(slot, host.shift_of(slot))
+}
+
+#[inline]
+fn table_word_slot(word: u32) -> u32 {
+    debug_assert_eq!(word & larp_shader::emit::BYTES_IN_HEAP, 0);
+    word & PACKED_SLOT_MASK
+}
+
+#[inline]
+fn has_packed_shift(words: &[u32]) -> bool {
+    words.iter().any(|&w| (w & larp_shader::emit::BYTES_IN_HEAP) == 0 && (w & PACKED_SHIFT_MASK) != 0)
+}
+
+#[inline]
+fn strip_table_word_shift(word: u32) -> u32 {
+    if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+        word & PACKED_SLOT_MASK
+    } else {
+        word
+    }
+}
+
+#[inline]
+fn strip_table_words_shifts(words: &mut [u32]) {
+    for w in words {
+        *w = strip_table_word_shift(*w);
+    }
+}
+
 /// The staged slots (`crate::descriptor::stage::numbered`) a draw state's
 /// tables named in its host list, a bit each: named (the state's lists
 /// named the slot since it was made live, [`State::live`]), and made
@@ -1838,13 +1894,51 @@ struct Span<T = crate::shadow::Shadow> {
 }
 
 /// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
-/// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
-/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
+/// been claimed yet and `frame + 1` stamps `frame`, so out-of-order recorder
+/// arrivals (`11, 10, 11`) cannot regress the gate and re-admit a frame.
 /// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
 /// `u64::MAX`, which is admitted once.
-fn admit_heap_pass_frame(last_stamp: &AtomicU64, frame: u64) -> bool {
-    let stamp = frame.saturating_add(1);
-    last_stamp.fetch_max(stamp, Ordering::AcqRel) < stamp
+///
+/// The winning recorder claims `frame` atomically before acquiring
+/// `WHOLE_PASS`, so same-frame sibling recording threads return immediately
+/// instead of stalling on `WHOLE_PASS` while the pass sweeps descriptors and
+/// queues refreshes on the winning list. `WHOLE_PASS` still serializes
+/// overlapping passes from different frames, and `completed` lets a delayed
+/// earlier frame skip if a newer frame already finished while it waited.
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(
+        claimed: &AtomicU64,
+        completed: &'a AtomicU64,
+        lock: &'a Mutex<()>,
+        frame: u64,
+    ) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if claimed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        if claimed.fetch_max(stamp, Ordering::AcqRel) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A strictly newer frame may have claimed and finished while we waited
+        // for `lock`; skip the obsolete earlier frame rather than running it
+        // after a newer pass.
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self {
+            completed,
+            stamp,
+            _lock: guard,
+        })
+    }
+
+    fn finish(self) {
+        self.completed.fetch_max(self.stamp, Ordering::Release);
+    }
 }
 
 /// Returns true when a heap-pass slot was NOT written since the last pass,
@@ -2611,6 +2705,7 @@ mod constant_span_tests {
         assert_eq!(constant_span(Some(&a), &a), 0..0);
         assert_eq!(constant_span(Some(&a), &b), 1..4);
     }
+
     #[test]
     fn changing_constants_reconstruct_every_word() {
         let mut seed = 23u64;
@@ -2909,6 +3004,10 @@ impl State {
         true
     }
 
+    pub(crate) fn cache_topology_only(&mut self, topology: u32) {
+        self.cache_topology(topology);
+    }
+
     pub(crate) fn set_topology(&mut self, list: &HostList, topology: u32) {
         if self.cache_topology(topology) {
             emit_topology(list, topology);
@@ -3125,6 +3224,34 @@ impl State {
         self.index = view.copied().unwrap_or_default();
     }
 
+    /// Caches render targets and depth view records at record time without
+    /// emitting `OMSetRenderTargets` on a host list (used while a title list
+    /// is recording in deferred light mode; replayed by [`Self::replay_state_only`]
+    /// if the list later materializes).
+    pub(crate) fn cache_targets_only(&mut self, handles: &[u64], depth: u64) {
+        if crate::host::host().is_none() {
+            return;
+        }
+        self.target_handles.clear();
+        self.target_handles.extend_from_slice(handles);
+        self.depth_handle = depth;
+        self.targets_set = true;
+        self.target_views.clear();
+        for &h in handles {
+            match crate::descriptor::rtv_record(h) {
+                Some(record) => self.target_views.push(record),
+                None => once!(
+                    handle = format_args!("{h:#x}"),
+                    "render target: no recorded view"
+                ),
+            }
+        }
+        self.depth_view = crate::descriptor::dsv_record(depth);
+        if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
+            crate::resource::DEPTH_UNORDERED[1].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Render targets and depth, set on the host list at once.
     pub(crate) fn set_targets(&mut self, list: &HostList, handles: &[u64], depth: u64) {
         if crate::host::host().is_none() {
@@ -3243,6 +3370,13 @@ impl State {
         self.scratch.rtvs = rtvs;
     }
 
+    /// What `crate::mesh_probe` needs of an emulated mesh draw; nothing without it.
+    fn mesh_probe(&self, p: &crate::pipeline::host::HostPipeline) -> Option<crate::mesh_probe::Draw> {
+        crate::mesh_probe::on().then(|| {
+            crate::mesh_probe::Draw::new(&self.targets_name(), !self.targets.is_empty(), &crate::cardzones::pipeline(p), &self.scissors)
+        })
+    }
+
     /// The bound targets for a zone's name (`crate::cardzones`): the size
     /// of the first one's texture (the depth texture's with none), and how
     /// many there are.
@@ -3272,6 +3406,10 @@ impl State {
         true
     }
 
+    pub(crate) fn cache_viewports_only(&mut self, viewports: &[D3D12_VIEWPORT]) {
+        self.cache_viewports(viewports);
+    }
+
     pub(crate) fn set_viewports(&mut self, list: &HostList, viewports: &[D3D12_VIEWPORT]) {
         if self.cache_viewports(viewports)
             && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::Viewports(viewports.to_vec()))
@@ -3287,6 +3425,10 @@ impl State {
         self.scissors.clear();
         self.scissors.extend_from_slice(rects);
         true
+    }
+
+    pub(crate) fn cache_scissors_only(&mut self, rects: &[RECT]) {
+        self.cache_scissors(rects);
     }
 
     pub(crate) fn set_scissors(&mut self, list: &HostList, rects: &[RECT]) {
@@ -3307,6 +3449,10 @@ impl State {
         true
     }
 
+    pub(crate) fn cache_blend_factor_only(&mut self, factor: Option<&[f32; 4]>) {
+        self.cache_blend_factor(factor);
+    }
+
     pub(crate) fn set_blend_factor(&mut self, list: &HostList, factor: Option<&[f32; 4]>) {
         if self.cache_blend_factor(factor)
             && !list.mesh_emu_defer_om(crate::mesh_emu::OmChange::BlendFactor(factor.copied()))
@@ -3321,6 +3467,10 @@ impl State {
         }
         self.stencil = Some(reference);
         true
+    }
+
+    pub(crate) fn cache_stencil_ref_only(&mut self, reference: u32) {
+        self.cache_stencil_ref(reference);
     }
 
     pub(crate) fn set_stencil_ref(&mut self, list: &HostList, reference: u32) {
@@ -3339,6 +3489,10 @@ impl State {
         }
         self.depth_bounds = Some([min, max]);
         true
+    }
+
+    pub(crate) fn cache_depth_bounds_only(&mut self, min: f32, max: f32) {
+        self.cache_depth_bounds(min, max);
     }
 
     pub(crate) fn set_depth_bounds(&mut self, list: &HostList, min: f32, max: f32) {
@@ -3372,7 +3526,21 @@ impl State {
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
-        self.set_again(list);
+        self.set_again(list, true);
+    }
+
+    /// Replays cached draw state onto a newly materialized `HostList` after
+    /// `cardzones::START` and any deferred light ops have already been
+    /// recorded on `list`.
+    pub(crate) fn replay_state_only(&mut self, list: &HostList, from_cut: bool) {
+        self.mark_used();
+        if from_cut {
+            self.part += 1;
+            for block in &mut self.upload_blocks {
+                block.copy = None;
+            }
+        }
+        self.set_again(list, from_cut);
     }
 
     /// Something not of ours recorded into `list` and left it in a state of
@@ -3380,10 +3548,10 @@ impl State {
     /// the next draw or dispatch sets the heaps, root signatures and
     /// pipeline, and the fixed-function state the title set is set again.
     pub(crate) fn after_foreign(&mut self, list: &HostList) {
-        self.set_again(list);
+        self.set_again(list, true);
     }
 
-    fn set_again(&mut self, list: &HostList) {
+    fn set_again(&mut self, list: &HostList, clear_unset_targets: bool) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -3394,7 +3562,7 @@ impl State {
         }
         if self.targets_set {
             self.targets_viewed(list);
-        } else {
+        } else if clear_unset_targets {
             // The title set none: none of ours stays set (the depth target
             // of the pass that draws a twin into its depth plane).
             // SAFETY: an open list.
@@ -3836,7 +4004,7 @@ impl State {
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
-            self.set_again(list);
+            self.set_again(list, true);
         }
         if compute_host || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, pso.as_raw() as u64, || crate::cardzones::pipeline(p));
@@ -4412,20 +4580,20 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static CLAIMED: AtomicU64 = AtomicU64::new(0);
+        static COMPLETED: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.load(Ordering::Acquire) >= frame.saturating_add(1) {
+        if CLAIMED.load(Ordering::Acquire) >= frame.saturating_add(1) {
             return Some(gpu);
         }
-        // Serialize admitted passes through refresh so a later frame cannot
-        // overtake an earlier frame's copies.
+        // Claim `frame` before acquiring `WHOLE_PASS` so same-frame sibling
+        // recorders return immediately instead of stalling on the mutex.
         let pass_at = crate::recordtimes::now();
-        let _pass = WHOLE_PASS.lock().unwrap_or_else(|e| e.into_inner());
-        if !admit_heap_pass_frame(&FRAME, frame) {
+        let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             crate::recordtimes::took(crate::recordtimes::HEAP_PASS_LOST, pass_at);
             return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -4633,7 +4801,7 @@ impl State {
             shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
         }
         crate::recordtimes::took(crate::recordtimes::HEAP_PASS_REFRESH, refresh_at);
-        drop(_pass);
+        pass.finish();
         crate::recordtimes::took(crate::recordtimes::HEAP_PASS, pass_at);
         HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
         HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
@@ -6134,7 +6302,7 @@ impl State {
     fn ensure_mesh_emu_heaps(&mut self, list: &HostList) {
         if list.pass_state_left() {
             list.flush_mesh_emu();
-            self.set_again(list);
+            self.set_again(list, true);
         }
         if self.host_heaps != self.heaps {
             list.flush_mesh_emu();
@@ -6378,7 +6546,7 @@ impl State {
             return false;
         }
         if let Some(fast) = emu.fast.as_ref() {
-            let fast_cap = bufs.fast_group_cap(&emu.info);
+            let fast_cap = bufs.fast_group_cap_for(&emu.info, fast.indices_only);
             if fast_cap != 0 {
                 let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
                     && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
@@ -6387,10 +6555,13 @@ impl State {
                 if batch_ok
                     && crate::mesh_emu::fast_batch_enabled()
                     && crate::mesh_emu::batch_enabled()
+                    && (!fast.compacted || bufs.has_fast_arena() || bufs.has_fast_pool())
                 {
                     return self.push_mesh_fast(list, p, emu, fast, bufs, total, 0, 0, fast_cap, None);
                 }
-                return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+                if !fast.compacted {
+                    return self.dispatch_mesh_fast(list, p, emu, fast, bufs, total, fast_cap);
+                }
             }
         }
         let use_jumbo = bufs.needs_jumbo_slot(emu.info.group_bytes());
@@ -6434,6 +6605,8 @@ impl State {
                 };
                 list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                     slot_index: slot.index,
+                    arena_draw: None,
+                    arena_direct_start: 0,
                     direct_groups: total,
                     direct_base: 0,
                     args_base: 0,
@@ -6453,6 +6626,7 @@ impl State {
                     gfx_bindings,
                     pre_om: Vec::new(),
                     dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                probe: self.mesh_probe(p),
                     fast: None,
                     multi: None,
                 });
@@ -6467,6 +6641,8 @@ impl State {
                     };
                     list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                         slot_index: slot.index,
+                        arena_draw: None,
+                        arena_direct_start: 0,
                         direct_groups: count,
                         direct_base: base,
                         args_base: 0,
@@ -6486,6 +6662,7 @@ impl State {
                         gfx_bindings: gfx_bindings.clone(),
                         pre_om: Vec::new(),
                         dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                probe: self.mesh_probe(p),
                         fast: None,
                         multi: None,
                     });
@@ -6616,8 +6793,13 @@ impl State {
                 false,
             );
             unsafe {
-                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
-                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                if fast.indices_only {
+                    l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.compact_va);
+                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, bufs.dummy_uav_va);
+                } else {
+                    l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                }
                 if let Some(param) = emu.cs_base_param {
                     l.SetComputeRoot32BitConstant(param, base, 0);
                 }
@@ -6724,10 +6906,13 @@ impl State {
             gfx_map_param: fast.gfx_map_param,
             indexed: fast.indexed,
             indices_only: fast.indices_only,
+            compacted: fast.compacted,
         };
-        let item = |slot_index: usize, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
+        let item = |slot_index: usize, arena_draw: Option<u16>, groups: u32, base: u32, cs_binding: crate::mesh_emu::ResolvedStage, gfx_bindings: crate::mesh_emu::GfxBindings| {
             crate::mesh_emu::PendingMeshDraw {
                 slot_index,
+                arena_draw,
+                arena_direct_start: 0,
                 direct_groups: groups,
                 direct_base: base,
                 args_base,
@@ -6747,32 +6932,61 @@ impl State {
                 gfx_bindings,
                 pre_om: Vec::new(),
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                probe: self.mesh_probe(p),
                 fast: Some(draw),
                 multi,
             }
         };
-        let next_slot = || {
+        let use_arena = fast.indices_only && multi.is_none() && bufs.has_fast_arena();
+        let small_cap = if fast.indices_only {
+            bufs.fast_small_group_cap(emu.info.max_primitives)
+        } else {
+            0
+        };
+        let next_slot = |groups: u32| {
             if fast.indices_only {
-                list.mesh_emu_next_fast_slot(bufs)
+                if groups != 0 && groups <= small_cap {
+                    list.mesh_emu_next_fast_small_slot(bufs)
+                } else {
+                    list.mesh_emu_next_fast_slot(bufs)
+                }
             } else {
                 list.mesh_emu_next_slot(bufs)
             }
         };
         if direct_groups == 0 {
-            let slot = next_slot();
-            list.mesh_emu_push(item(slot.index, 0, 0, cs_binding, gfx_bindings));
+            if use_arena {
+                list.mesh_emu_push(item(0, Some(0), 0, 0, cs_binding, gfx_bindings));
+                crate::mesh_emu::STAT_FAST_ARENA.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let slot = next_slot(0);
+                list.mesh_emu_push(item(slot.index, None, 0, 0, cs_binding, gfx_bindings));
+            }
             crate::mesh_emu::STAT_INDIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_INDIRECT.fetch_add(1, Ordering::Relaxed);
+            if fast.compacted {
+                crate::mesh_emu::STAT_FAST_COMPACTED.fetch_add(1, Ordering::Relaxed);
+            }
         } else {
             let mut base = 0u32;
             while base < direct_groups {
                 let count = (direct_groups - base).min(cap);
-                let slot = next_slot();
-                list.mesh_emu_push(item(slot.index, count, base, cs_binding.clone(), gfx_bindings.clone()));
+                if use_arena {
+                    list.mesh_emu_push(item(0, Some(0), count, base, cs_binding.clone(), gfx_bindings.clone()));
+                } else {
+                    let slot = next_slot(count);
+                    list.mesh_emu_push(item(slot.index, None, count, base, cs_binding.clone(), gfx_bindings.clone()));
+                }
                 base += count;
+            }
+            if use_arena {
+                crate::mesh_emu::STAT_FAST_ARENA.fetch_add(1, Ordering::Relaxed);
             }
             crate::mesh_emu::STAT_DIRECT_BATCH.fetch_add(1, Ordering::Relaxed);
             crate::mesh_emu::STAT_FAST_DIRECT.fetch_add(1, Ordering::Relaxed);
+            if fast.compacted {
+                crate::mesh_emu::STAT_FAST_COMPACTED.fetch_add(1, Ordering::Relaxed);
+            }
             crate::mesh_emu::STAT_DIRECT_GROUPS.fetch_add(u64::from(direct_groups), Ordering::Relaxed);
             crate::mesh_emu::STAT_DIRECT_VERTS
                 .fetch_add(u64::from(direct_groups) * u64::from(emu.info.max_primitives) * 3, Ordering::Relaxed);
@@ -6886,8 +7100,13 @@ impl State {
             return false;
         }
         unsafe {
-            l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
-            l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+            if fast.indices_only {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.compact_va);
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, bufs.dummy_uav_va);
+            } else {
+                l.SetComputeRootUnorderedAccessView(emu.cs_uav_param, slot.output_va);
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+            }
             if let Some(param) = emu.cs_base_param {
                 l.SetComputeRoot32BitConstant(param, base, 0);
             }
@@ -7023,15 +7242,23 @@ impl State {
         });
         if let Some(fast) = emu.fast.as_ref() {
             if single_fast || (emu.cs_base_param.is_some() && emu.cs_map_param.is_some()) {
-                if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap(&emu.info)) {
+                if let Some(fast_cap) = crate::mesh_emu::indirect_fast_cap(cap, bufs.fast_group_cap_for(&emu.info, fast.indices_only)) {
                     let batch_ok = Self::mesh_emu_batch_safe(&emu.cs_stage)
                         && p.stages.iter().all(Self::mesh_emu_batch_safe_ps)
                         && fast.gfx_stages.first().is_none_or(Self::mesh_emu_batch_safe)
                         && fast.gfx_stages.get(1..).is_none_or(|s| s.iter().all(Self::mesh_emu_batch_safe_ps));
-                    if batch_ok && crate::mesh_emu::fast_batch_enabled() && crate::mesh_emu::batch_enabled() {
+                    if batch_ok
+                        && crate::mesh_emu::fast_batch_enabled()
+                        && crate::mesh_emu::batch_enabled()
+                        && (!fast.compacted
+                            || (multi.is_none() && bufs.has_fast_arena())
+                            || bufs.has_fast_pool())
+                    {
                         return self.push_mesh_fast(list, p, emu, fast, bufs, 0, args_base, args_off, fast_cap, multi);
                     }
-                    return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+                    if !fast.compacted {
+                        return self.execute_indirect_mesh_fast(list, p, emu, fast, bufs, args_base, args_off, fast_cap, safe_max, stride, count_base, count_off, has_count);
+                    }
                 }
                 crate::mesh_emu::STAT_FAST_IND_CAP_SKIP.fetch_add(1, Ordering::Relaxed);
             }
@@ -7079,6 +7306,8 @@ impl State {
             };
             list.mesh_emu_push(crate::mesh_emu::PendingMeshDraw {
                 slot_index: slot.index,
+                arena_draw: None,
+                arena_direct_start: 0,
                 direct_groups: 0,
                 direct_base: 0,
                 args_base,
@@ -7098,6 +7327,7 @@ impl State {
                 gfx_bindings,
                 pre_om: Vec::new(),
                 dred_label: crate::host::dred_on().then(|| p.name.clone()),
+                probe: self.mesh_probe(p),
                 fast: None,
                 multi,
             });
@@ -7559,7 +7789,8 @@ impl State {
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            if twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let strip_shifts = t.replaced && has_packed_shift(&built.words);
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -7602,6 +7833,9 @@ impl State {
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
+                }
+                if t.replaced {
+                    strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
@@ -7683,7 +7917,7 @@ impl State {
                     Source::Table(table) => &self.built_ref(compute, table).words,
                     Source::Own(start) => &words[start..start + p.len],
                 };
-                crate::shows::listed(list_words, |slot| host.cpu(slot).ptr, || program_of(self.pipeline, t));
+                crate::shows::listed(list_words, |word| host.cpu(table_word_slot(word)).ptr, || program_of(self.pipeline, t));
             }
         }
         let view = match self.list_views.get(&(heap_key, target)) {
@@ -7843,7 +8077,9 @@ impl State {
                     // A single slot of the list's own with a view of the
                     // record: taken again for the same record, as at a walk
                     // again. (A constant view's bytes are taken anew.)
-                    Some(old) if Own::of(old) != Own::Place => Some((Own::of(old), built.words[k as usize])),
+                    Some(old) if Own::of(old) != Own::Place => {
+                        Some((Own::of(old), table_word_slot(built.words[k as usize])))
+                    }
                     _ => None,
                 };
                 if from_before {
@@ -7899,7 +8135,8 @@ impl State {
                 let word = &mut built.words[k as usize];
                 let kept = match Own::of(*e) {
                     Own::None => None,
-                    own => Some((own, *word)),
+                    Own::Place => Some((Own::Place, *word)),
+                    own => Some((own, table_word_slot(*word))),
                 };
                 let entry =
                     self.list_entry(list, title(k), host, heap_key, staged_here, handle(k), entry_kind(*e), reads.has(k), kept);
@@ -8025,7 +8262,7 @@ impl State {
         // in the thread's new set, and the list's word shows the same view
         // until the list ends (`stage::moved`), as a standing list's does.
         let record = crate::descriptor::staged_record(handle);
-        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(word) {
+        if !was_bytes && Own::of(old) == Own::None && crate::descriptor::stage::of_ended_set(table_word_slot(word)) {
             tablefill::add(N::CarrySetEnded, 1);
             return;
         }
@@ -8066,10 +8303,16 @@ impl State {
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
+        let slot = if word & larp_shader::emit::BYTES_IN_HEAP == 0 {
+            Some(table_word_slot(word))
+        } else {
+            None
+        };
+        if let Some(slot) = slot
+            && let Some(r) = crate::descriptor::staged_record(handle)
             && let Some(q) = stage::quick(&r)
-            && q.index == word
-            && let Some(n) = stage::numbered(word)
+            && q.index == slot
+            && let Some(n) = stage::numbered(slot)
         {
             if self.seen.named.test(n)
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
@@ -8080,7 +8323,7 @@ impl State {
                 return Some(lasts);
             }
             if let Some(taken) = stage::find(&r, &self.live)
-                && taken.index() == word
+                && taken.index() == slot
             {
                 return match readable(list, kind, taken.view(), Some(&taken)) {
                     Some(steady) if self.seen.named.test(n) => {
@@ -8248,7 +8491,7 @@ impl State {
                 count(staged_kind);
                 as_constants();
                 let lasts = ready.unwrap_or(Lasts::Counts);
-                return Some(Entry { word: q.index, owed: ready.is_none(), lasts, own: Own::None });
+                return Some(Entry { word: pack_table_word(q.index, host), owed: ready.is_none(), lasts, own: Own::None });
             }
         }
         // What follows a view's slot: its memory made readable if the stage
@@ -8311,7 +8554,7 @@ impl State {
                     count(staged_kind);
                     as_constants();
                     let lasts = ready.unwrap_or(Lasts::Counts);
-                    return Some(Entry { word: index, owed: ready.is_none(), lasts, own: Own::None });
+                    return Some(Entry { word: pack_table_word(index, host), owed: ready.is_none(), lasts, own: Own::None });
                 }
                 Got::Direct(view) | Got::Other(view) => Some(view),
                 Got::Refused(view) => {
@@ -8327,7 +8570,7 @@ impl State {
                     let steady = after(&view, None);
                     count(single_kind);
                     as_constants();
-                    return Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
+                    return Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::Refused });
                 }
                 Got::Gone => None,
             },
@@ -8405,7 +8648,7 @@ impl State {
                 let steady = after(&view, None);
                 count(single_kind);
                 as_constants();
-                Some(Entry { word: index, owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
+                Some(Entry { word: pack_table_word(index, host), owed: steady.is_none(), lasts: lasts_of(steady), own: Own::View })
             }
             None => {
                 once!("table entry: one its layout names holds no view, it is given the null slot");
@@ -8439,7 +8682,7 @@ impl State {
         }
         readable(list, kind, &view, None);
         crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -8462,7 +8705,7 @@ impl State {
         }
         readable(list, kind, view, None);
         crate::halves::add(crate::halves::N::Twins, 1);
-        Some(index)
+        Some(pack_table_word(index, host))
     }
 
     /// Diagnostics builds, at an entry of
@@ -10484,7 +10727,8 @@ mod picks_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{Picked, Picks, admit_heap_pass_frame};
+    use std::sync::Mutex;
+    use super::{HeapPass, Picked, Picks};
 
     fn snap_sorted(picks: &mut Picks<u32>) -> Vec<(u32, u64, u64)> {
         let mut out: Vec<(u32, u64, u64)> =
@@ -10607,37 +10851,99 @@ mod picks_tests {
         assert_eq!(weak.strong_count(), 0, "the invalidated cache still owns the removed copy");
     }
 
+    fn run_heap_pass(claimed: &AtomicU64, completed: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
+        let Some(pass) = HeapPass::begin(claimed, completed, lock, frame) else {
+            return false;
+        };
+        pass.finish();
+        true
+    }
+
+    #[test]
+    fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicUsize;
+
+        const THREADS: usize = 8;
+        let claimed = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let lock = Arc::new(Mutex::new(()));
+        let start = Arc::new(Barrier::new(THREADS));
+        let siblings_done = Arc::new(Barrier::new(THREADS));
+        let winners = Arc::new(AtomicUsize::new(0));
+        let skipped = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::with_capacity(THREADS);
+        for _ in 0..THREADS {
+            let claimed = Arc::clone(&claimed);
+            let completed = Arc::clone(&completed);
+            let lock = Arc::clone(&lock);
+            let start = Arc::clone(&start);
+            let siblings_done = Arc::clone(&siblings_done);
+            let winners = Arc::clone(&winners);
+            let skipped = Arc::clone(&skipped);
+            handles.push(std::thread::spawn(move || {
+                start.wait();
+                if let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, 7) {
+                    winners.fetch_add(1, Ordering::Relaxed);
+                    // Wait for all 7 losing siblings to return while `WHOLE_PASS`
+                    // is still held; would deadlock if siblings blocked on `lock`.
+                    siblings_done.wait();
+                    pass.finish();
+                } else {
+                    skipped.fetch_add(1, Ordering::Relaxed);
+                    siblings_done.wait();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(winners.load(Ordering::Relaxed), 1);
+        assert_eq!(skipped.load(Ordering::Relaxed), THREADS - 1);
+        assert_eq!(claimed.load(Ordering::Acquire), 8);
+        assert_eq!(completed.load(Ordering::Acquire), 8);
+    }
+
     #[test]
     fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
-        let gate = AtomicU64::new(0);
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
         let frames = [0u64, 0, 11, 10, 11, 12];
-        let admitted: Vec<bool> = frames.iter().map(|&f| admit_heap_pass_frame(&gate, f)).collect();
+        let admitted: Vec<bool> =
+            frames.iter().map(|&f| run_heap_pass(&claimed, &completed, &lock, f)).collect();
         assert_eq!(admitted, vec![true, false, true, false, false, true]);
-        assert_eq!(gate.load(Ordering::Relaxed), 13);
+        assert_eq!(claimed.load(Ordering::Relaxed), 13);
+        assert_eq!(completed.load(Ordering::Relaxed), 13);
 
-        assert!(admit_heap_pass_frame(&gate, u64::MAX - 2));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
-        assert!(admit_heap_pass_frame(&gate, u64::MAX - 1));
-        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
-        assert!(!admit_heap_pass_frame(&gate, u64::MAX));
-        assert!(!admit_heap_pass_frame(&gate, 0));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX - 1);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1));
+        assert_eq!(claimed.load(Ordering::Acquire), u64::MAX);
+        assert_eq!(completed.load(Ordering::Acquire), u64::MAX);
+        assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX));
+        assert!(!run_heap_pass(&claimed, &completed, &lock, 0));
     }
 
     #[test]
     fn heap_pass_fast_path_and_gate_agree_at_saturation() {
-        let gate = AtomicU64::new(0);
-        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let fast_path = |frame: u64| claimed.load(Ordering::Acquire) >= frame.saturating_add(1);
 
         assert!(!fast_path(u64::MAX - 2));
-        assert!(admit_heap_pass_frame(&gate, u64::MAX - 2));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX - 2));
         assert!(fast_path(u64::MAX - 2));
 
         // Both recorders miss the fast path. By the time the earlier frame
-        // acquires the mutex, the later frame has already been admitted.
+        // tries to claim, the later frame has already claimed and finished.
         assert!(!fast_path(u64::MAX - 1));
         assert!(!fast_path(u64::MAX));
-        assert!(admit_heap_pass_frame(&gate, u64::MAX));
-        assert!(!admit_heap_pass_frame(&gate, u64::MAX - 1));
+        assert!(run_heap_pass(&claimed, &completed, &lock, u64::MAX));
+        assert!(!run_heap_pass(&claimed, &completed, &lock, u64::MAX - 1));
 
         assert!(fast_path(u64::MAX - 2));
         assert!(fast_path(u64::MAX - 1));
@@ -10779,5 +11085,67 @@ mod picks_tests {
         println!(
             "bench_published_spans_vs_rebuild (80k slots, 6.4k copies, {PASSES} passes): naive_spans={naive_spans_us:.2} us/pass, cached_spans={cached_spans_us:.2} us/pass, take_put_1k={take_put_us:.2} us/pass, update_noop_1k={update_noop_us:.2} us/pass"
         );
+    }
+}
+
+#[cfg(test)]
+mod table_word_tests {
+    use super::{
+        PACKED_SHIFT_MASK, PACKED_SLOT_MASK, has_packed_shift, pack_shift_into_word, strip_table_word_shift,
+        strip_table_words_shifts, table_word_slot,
+    };
+
+    #[test]
+    fn pack_table_word_packs_raw_shifts_and_preserves_heap_words() {
+        let slot = 0x000A_BCDE;
+
+        // Raw buffer view shifts {0, 4, 8, 12} pack into bits 28..29.
+        assert_eq!(pack_shift_into_word(slot, 0), slot);
+        assert_eq!(pack_shift_into_word(slot, 4), slot | (1 << 28));
+        assert_eq!(pack_shift_into_word(slot, 8), slot | (2 << 28));
+        assert_eq!(pack_shift_into_word(slot, 12), slot | (3 << 28));
+
+        for shift in [0u32, 4, 8, 12] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed & larp_shader::emit::BYTES_IN_HEAP, 0);
+            assert_eq!(packed & (1 << 30), 0);
+            assert_eq!(table_word_slot(packed), slot);
+            assert_eq!(((packed & PACKED_SHIFT_MASK) >> 28) << 2, shift);
+            // Idempotent when re-packed with the same shift.
+            assert_eq!(pack_shift_into_word(packed, shift), packed);
+        }
+
+        // Never pack RTAS SHIFT_STRUCTURE (0x80), shifts > 12, or unaligned shifts.
+        for shift in [1u32, 2, 3, 5, 6, 7, 9, 10, 11, 13, 16, 20, larp_shader::emit::SHIFT_STRUCTURE, 255, 260] {
+            let packed = pack_shift_into_word(slot, shift);
+            assert_eq!(packed, slot, "unexpected shift bits packed for shift {shift}");
+            assert_eq!(packed & PACKED_SHIFT_MASK, 0);
+            assert_eq!(table_word_slot(packed), slot);
+        }
+
+        // BYTES_IN_HEAP / CONSTANTS_IN_HEAP words must NEVER be altered, even when bits 28..29 are set in units.
+        let heap_word = larp_shader::emit::BYTES_IN_HEAP | 0x3234_5678;
+        assert_eq!(pack_shift_into_word(heap_word, 0), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 4), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 8), heap_word);
+        assert_eq!(pack_shift_into_word(heap_word, 12), heap_word);
+        assert_eq!(strip_table_word_shift(heap_word), heap_word);
+
+        // Replacement-shader stripping clears bits 28..29 on slots only, leaving BYTES_IN_HEAP intact.
+        let mut table = vec![
+            pack_shift_into_word(123, 0),
+            pack_shift_into_word(456, 4),
+            pack_shift_into_word(789, 8),
+            pack_shift_into_word(999_999, 12),
+            heap_word,
+        ];
+        assert!(has_packed_shift(&table));
+        strip_table_words_shifts(&mut table);
+        assert!(!has_packed_shift(&table));
+        assert_eq!(table, vec![123, 456, 789, 999_999, heap_word]);
+        assert_eq!(table[3] & PACKED_SLOT_MASK, 999_999);
+
+        // A table containing only shift-0 slots and BYTES_IN_HEAP words reports no packed shifts.
+        assert!(!has_packed_shift(&[0, 123, 999_999, heap_word]));
     }
 }

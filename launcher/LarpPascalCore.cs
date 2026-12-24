@@ -30,6 +30,8 @@ sealed class Escolha
     public readonly string Resolution;
     public readonly string UpscalerEngine, UpscalerScale;
     public readonly bool SemMouse, SkipUntouchedLists, OneQueue, CardTimes;
+    // Detalhe dos objetos em 0,75 nos presets nativos: o jogo o escolhe para 1080p, e com upscaler renderizamos menos.
+    public bool DetalhePareado;
 
     // Campos derivados para user.env / settings.ini / dry-run
     public readonly string PresetMode, PresetLabel, ConsoleArg;
@@ -234,7 +236,7 @@ sealed class Escolha
 
 static class LarpCore
 {
-    public const string AppVersion = "GTX 1060";
+    public const string AppVersion = "v1.0";
     public const string StockIniLine = "; Preset NATIVO do console - todas as opcoes graficas no padrao original";
 
     static readonly string[] Comuns =
@@ -257,11 +259,15 @@ static class LarpCore
         "LARP_AMBIENT_HYBRID=0",
         "LARP_AMBIENT_SHADE=0",
         "LARP_AMBIENT_CHROMA_SCRUB=1",
+        // Luz indireta estavel: a estimativa antiga manchava a rua de noite.
+        "LARP_AMBIENT=0.72",
+        "LARP_AMBIENT_STEADY=1",
         "LARP_PAGER_BACKOFF=1",
         "LARP_SUBRENDER_WORKERS=5",
         "LARP_ASYNC_COMPUTE=1",
         "LARP_BARRIER_MERGE=1",
-        "LARP_SHADOW_SLABS=1",
+        "LARP_SHADOW_SLABS=0",
+        "LARP_OWNED_SLAB=0",
         "LARP_COMPACT_TEXTURES=1",
         "LARP_SHED_DXIL=1",
         "LARP_STREAM_NATIVE_POOL=1",
@@ -274,6 +280,7 @@ static class LarpCore
         "LARP_LUMEGX_REPLACE=0",
         "LARP_HOST_FLOAT=27",
         // Partes da v17 que o nosso larp.exe tem.
+        "LARP_MESH_EMU_JUMBO_MB=8",
         "LARP_MESH_SPLIT_POOL=1",
         "LARP_COALESCE_LAYER_LISTS=1",
     };
@@ -433,7 +440,7 @@ static class LarpCore
     }
 
     // Troca segura de settings.ini / settings.mode com backup em settings.rdna1.ini. Saves NUNCA sao tocados.
-    public static void ApplySettings(string dataDir, string presetMode)
+    public static void ApplySettings(string dataDir, string presetMode, bool detalhePareado = false)
     {
         if (!Directory.Exists(dataDir)) return;
         string curIni = Path.Combine(dataDir, "settings.ini");
@@ -463,7 +470,7 @@ static class LarpCore
         }
 
         if (!prevStock && File.Exists(curIni)) File.Copy(curIni, rdna1Ini, true);
-        File.WriteAllText(curIni, StockIniLine + "\r\n", Encoding.ASCII);
+        File.WriteAllText(curIni, StockIniLine + "\r\n" + (detalhePareado ? "[untested]\r\nobject_detail_distance = 0.75\r\n" : ""), Encoding.ASCII);
         File.WriteAllText(modeFile, "stock\r\n", Encoding.ASCII);
     }
 
@@ -481,7 +488,7 @@ static class LarpCore
             note(exeName + " (" + AppVersion + ") em " + root);
             note(e.Resumo);
             if (e.SemMouse) note("Mouse e teclado: desligados (LARP_KBM=0)");
-            ApplySettings(Path.Combine(root, "data", "7952987A"), e.PresetMode);
+            ApplySettings(Path.Combine(root, "data", "7952987A"), e.PresetMode, e.DetalhePareado);
             WriteEnv(Path.Combine(root, "user.env"), EnvLines(e, envHeader));
             note("user.env e settings.ini escritos");
 

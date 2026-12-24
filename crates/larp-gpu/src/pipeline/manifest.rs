@@ -51,7 +51,10 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 42] = [
+const RUNTIME_ONLY: [&str; 53] = [
+    "LARP_RESIDENCY_ELEVATED_HIGH",
+    "LARP_D3D12_DRED",
+    "LARP_FAST_TLS",
     "LARP_PRELOAD",
     "LARP_PIPELINE_NO_HOLD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
@@ -81,6 +84,14 @@ const RUNTIME_ONLY: [&str; 42] = [
     "LARP_COMPACT_TEXTURES",
     "LARP_SHED_DXIL",
     "LARP_MESH_COMPACT_MB",
+    "LARP_MESH_METER",
+    "LARP_MERGE_LISTS",
+    "LARP_MESH_RASTER_PROBE",
+    "LARP_MESH_POOL_SAVE",
+    "LARP_MESH_ARENA_JUMBO",
+    "LARP_MESH_ARENA_BATCH_LIMIT",
+    "LARP_MESH_ARENA_MB",
+    "LARP_MESH_EMU_JUMBO_MB",
     "LARP_STREAM_NATIVE_POOL",
     "LARP_STREAM_CATEGORIES",
     "LARP_GPU_UPLOAD_HEAPS",

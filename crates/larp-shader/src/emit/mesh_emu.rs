@@ -800,6 +800,11 @@ mod tests {
 
     fn fixture_fast_mesh_wave<F>(wave64: bool, lds_bytes: u32, body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
     where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+        fixture_fast_mesh_sized(wave64, lds_bytes, (3, 1), body, f)
+    }
+
+    fn fixture_fast_mesh_sized<F>(wave64: bool, lds_bytes: u32, (max_vertices, max_primitives): (u32, u32), body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
+    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
         use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
         let mut words = Vec::new();
         for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
@@ -809,7 +814,7 @@ mod tests {
         words.extend([0xf800_00cf, 0x0302_0100, 0xf800_0941, 4, 0xbf81_0000]);
         let native = NativeProgram {
             stage: HwStage::Ms, wave64, vgprs: 8, layout: Vec::new(), used: Vec::new(),
-            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: if wave64 { 64 } else { 32 }, max_vertices: 3, max_primitives: 1, topology: 2, lds_bytes }),
+            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: if wave64 { 64 } else { 32 }, max_vertices, max_primitives, topology: 2, lds_bytes }),
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
         };
         let sig = super::super::container::signature(&[SigElement {
@@ -853,6 +858,240 @@ mod tests {
             assert_eq!(vs.mesh_emu.as_ref().unwrap().group_bytes(), emu.group_bytes());
         }
         assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn fast_mesh_compacted_emits_wave_atomic_index_compaction() {
+        use super::super::{emit, lower, validator::Validator};
+        let mut compacted = lower::with_mesh_fast_compact(|| {
+            lower::with_mesh_vertex_indexed(|| lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[], emit)))
+        })
+        .expect("compacted index compute");
+        assert!(!lower::mesh_fast_translation());
+        let mut validator = Validator::load(Validator::default_path().as_deref())
+            .expect("dxil.dll validator available");
+        validator
+            .validate(&mut compacted.dxil)
+            .expect("dxil.dll validates compacted FastMesh CS");
+        if let Ok(dxc) = std::env::var("DXC") {
+            let tmp = std::env::temp_dir().join("larp_fast_mesh_compacted_test.dxil");
+            std::fs::write(&tmp, &compacted.dxil).expect("write temp dxil");
+            let out = std::process::Command::new(&dxc)
+                .args(["-dumpbin", tmp.to_str().unwrap()])
+                .output()
+                .expect("dxc -dumpbin");
+            let _ = std::fs::remove_file(&tmp);
+            let asm = String::from_utf8_lossy(&out.stdout);
+            assert!(asm.contains("WavePrefixBitCount"), "missing WavePrefixBitCount:\n{asm}");
+            assert!(asm.contains("WaveAllBitCount"), "missing WaveAllBitCount:\n{asm}");
+            assert!(asm.contains("WaveIsFirstLane"), "missing WaveIsFirstLane:\n{asm}");
+            assert!(asm.contains("dx.op.atomicBinOp.i32"), "missing atomicBinOp.i32:\n{asm}");
+            assert!(asm.contains("dx.op.waveReadLaneFirst.i32"), "missing waveReadLaneFirst.i32:\n{asm}");
+            assert_eq!(
+                asm.matches("call void @dx.op.rawBufferStore.i32").count(),
+                1,
+                "expected 1 compacted rawBufferStore.i32 (no prologue store):\n{asm}"
+            );
+        }
+        // A second primitive export in the same block overwrites the per-lane slot
+        // and still compacts once at the exit epilogue.
+        let mut dup = lower::with_mesh_fast_compact(|| {
+            lower::with_mesh_vertex_indexed(|| {
+                lower::with_mesh_index_only(|| fixture_fast_mesh(0, &[0xf800_0941, 4], emit))
+            })
+        })
+        .expect("multiple primitive exports overwrite slot cleanly");
+        validator
+            .validate(&mut dup.dxil)
+            .expect("dxil.dll validates multi-export compacted FastMesh CS");
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    /// On the card: the triangles the compacting program keeps are those the plain one
+    /// writes whole, each once, and its count is theirs. Lane `l` of group `g` makes the
+    /// triangle `l, l + 1, l + 2` and culls it where `l ^ g` is odd; the last two lanes'
+    /// name vertices past the group's 32 and go too. Both write from the start index the
+    /// draw's arguments (`u1`) name in the shared arena (`u0`), and nothing before it.
+    #[test]
+    #[ignore = "requires D3D12: the card runs both programs"]
+    fn compacted_indices_are_the_same_triangles_on_the_card() {
+        use super::super::{MESH_EMU_SPACE, emit, host::Host, lower, validator::Validator};
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Direct3D::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::Interface;
+        const GROUPS: u32 = 2048;
+        const VERTS: u32 = 32;
+        const PRIMS: u32 = 32;
+        // The arena begins behind the 32 bytes of arguments; the draw's share, at `START`.
+        const START: usize = 3 * 77;
+        const BYTES: u64 = 32 + START as u64 * 4 + (GROUPS * PRIMS * 12) as u64;
+        let body = [
+            0xd765_0004, 0x0001_00c1, // v4 = the lane
+            0x7e00_0505, // s0 = the group's first thread (v5: the group times 32)
+            0x340c_0885, // v6 = v4 << 5
+            0x3a0c_0c00, // v6 ^= s0
+            0x340c_0c9a, // v6 <<= 26
+            0xd569_0004, 0x0002_08ff, 0x0010_0401, // v4 *= 1 | 1 << 10 | 1 << 20
+            0x4a08_08ff, 0x0020_0400, // v4 += 1 << 10 | 2 << 20
+            0x3808_0d04, // v4 |= v6
+        ];
+        let make = |compact: bool| {
+            let plain = || {
+                lower::with_mesh_vertex_indexed(|| {
+                    lower::with_mesh_index_only(|| fixture_fast_mesh_sized(false, 0, (VERTS, PRIMS), &body, emit))
+                })
+            };
+            let mut cs = if compact { lower::with_mesh_fast_compact(plain) } else { plain() }.expect("index compute");
+            Validator::load(Validator::default_path().as_deref()).expect("dxil.dll").validate(&mut cs.dxil).expect("valid");
+            cs
+        };
+        let programs = [make(false), make(true)];
+        let _gpu = super::super::host::GPU_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let host = Host::new().expect("a card");
+        let d = &host.device;
+        // SAFETY: D3D12 calls on live objects; the lists' resources outlive their run.
+        let read = unsafe {
+            let view = |kind, register| D3D12_ROOT_PARAMETER {
+                ParameterType: kind,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: register, RegisterSpace: MESH_EMU_SPACE },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            };
+            let params = [
+                D3D12_ROOT_PARAMETER {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                    Anonymous: D3D12_ROOT_PARAMETER_0 {
+                        Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: MESH_EMU_SPACE, Num32BitValues: 1 },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                },
+                view(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+                view(D3D12_ROOT_PARAMETER_TYPE_UAV, 1),
+                view(D3D12_ROOT_PARAMETER_TYPE_SRV, 0),
+            ];
+            let mut blob = None;
+            D3D12SerializeRootSignature(
+                &D3D12_ROOT_SIGNATURE_DESC { NumParameters: 4, pParameters: params.as_ptr(), ..Default::default() },
+                D3D_ROOT_SIGNATURE_VERSION_1,
+                &mut blob,
+                None,
+            )
+            .expect("root signature");
+            let blob = blob.unwrap();
+            let root: ID3D12RootSignature = d
+                .CreateRootSignature(0, std::slice::from_raw_parts(blob.GetBufferPointer().cast(), blob.GetBufferSize()))
+                .expect("root signature");
+            let buffer = |heap, state, flags| {
+                let mut made: Option<ID3D12Resource> = None;
+                d.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: heap, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: BYTES,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        Flags: flags,
+                        ..Default::default()
+                    },
+                    state,
+                    None,
+                    &mut made,
+                )
+                .expect("a buffer");
+                made.unwrap()
+            };
+            let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            let out = buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uav);
+            let start = buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_FLAG_NONE);
+            let back = buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_NONE);
+            let mut p = std::ptr::null_mut();
+            start.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::write_bytes(p.cast::<u8>(), 0xff, BYTES as usize);
+            std::ptr::copy_nonoverlapping([0u32, 1, START as u32, 0, 0].as_ptr(), p.cast::<u32>(), 5);
+            start.Unmap(0, None);
+            let queue: ID3D12CommandQueue = d
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap();
+            let fence: ID3D12Fence = d.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+            let mut runs = 0;
+            let mut run = |cs: &super::super::HostShader| -> Vec<u32> {
+                assert!(cs.root_srvs.is_empty() && cs.root_cbvs.is_empty() && cs.user_data_dwords() == 0);
+                let pso = host.compute_pipeline_with(&root, &cs.dxil).expect("the driver takes the program");
+                let alloc: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, &pso).unwrap();
+                let turn = |from, to| {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::transmute_copy(&out),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: from,
+                                StateAfter: to,
+                            }),
+                        },
+                        ..Default::default()
+                    }]);
+                };
+                let (write, copy_to, copy_from) =
+                    (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                turn(write, copy_to);
+                list.CopyBufferRegion(&out, 0, &start, 0, BYTES);
+                turn(copy_to, write);
+                list.SetComputeRootSignature(&root);
+                list.SetComputeRoot32BitConstant(0, 0, 0);
+                list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress() + 32);
+                list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+                list.SetComputeRootShaderResourceView(3, start.GetGPUVirtualAddress());
+                list.Dispatch(GROUPS, 1, 1);
+                turn(write, copy_from);
+                list.CopyBufferRegion(&back, 0, &out, 0, BYTES);
+                turn(copy_from, write);
+                list.Close().unwrap();
+                queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+                runs += 1;
+                queue.Signal(&fence, runs).unwrap();
+                fence.SetEventOnCompletion(runs, HANDLE::default()).unwrap();
+                d.GetDeviceRemovedReason().expect("the card is still there");
+                let mut p = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut p)).unwrap();
+                let words = std::slice::from_raw_parts(p.cast::<u32>(), BYTES as usize / 4).to_vec();
+                back.Unmap(0, None);
+                words
+            };
+            // Several runs of the compacting one: its order differs from run to run.
+            let plain = run(&programs[0]);
+            (plain, (0..8).map(|_| run(&programs[1])).collect::<Vec<_>>())
+        };
+        let mut want: Vec<[u32; 3]> = (0..GROUPS)
+            .flat_map(|g| (0..PRIMS).filter(move |l| (l ^ g) & 1 == 0 && l + 2 < VERTS).map(move |l| [g * VERTS + l, g * VERTS + l + 1, g * VERTS + l + 2]))
+            .collect();
+        want.sort_unstable();
+        let triangles = |words: &[u32]| words.chunks_exact(3).map(|t| [t[0], t[1], t[2]]).collect::<Vec<_>>();
+        let mut whole = triangles(&read.0[8 + START..]);
+        whole.retain(|t| t[0] != t[1] && t[1] != t[2] && t[2] != t[0]);
+        whole.sort_unstable();
+        assert_eq!(whole, want, "the plain program");
+        assert_eq!(read.0[..5], [0, 1, START as u32, 0, 0], "the plain program leaves the arguments");
+        for words in std::iter::once(&read.0).chain(&read.1) {
+            assert!(words[8..8 + START].iter().all(|&w| w == u32::MAX), "nothing before the draw's share");
+        }
+        for words in &read.1 {
+            assert_eq!(words[..5], [want.len() as u32 * 3, 1, START as u32, 0, 0], "the draw's arguments");
+            let (kept, rest) = words[8 + START..].split_at(want.len() * 3);
+            let mut kept = triangles(kept);
+            kept.sort_unstable();
+            assert_eq!(kept, want, "the compacting program");
+            assert!(rest.iter().all(|&w| w == u32::MAX), "nothing past the count");
+        }
     }
 
     #[test]

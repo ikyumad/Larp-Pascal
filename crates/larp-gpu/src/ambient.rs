@@ -506,9 +506,12 @@ Texture2D<float> depth : register(t0);
 // light at each of the 25 places of a cell the keep reads (x; y: written).
 #define SHARES (2 * CELLS + 1)
 RWStructuredBuffer<float4> cells : register(u1);
-// Three a point: red, green and blue, each a mean and a direction.
+// Three a point: red, green and blue, each a mean and a direction, followed by
+// the readiness element and cached per-probe linear depths (`POINTS_Z`) written by
+// `gather` so `raise` and `reflect_light` skip 4 scattered full-res depth reads/pixel.
 RWStructuredBuffer<float4> points : register(u2);
 #define POINTS_READY (PX * PY * 3)
+#define POINTS_Z (POINTS_READY + 1)
 #define HX 320
 #define HY 180
 #define TX 80
@@ -532,6 +535,11 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 // `LARP_AMBIENT_HOLD` (#305): the slow mean's share of a point's light (0:
 // the old 0.2), and the mean falls four times slower than it rises, so a lamp
 // leaving the view no longer darkens the room at once.
+// `LARP_AMBIENT_STEADY`: the share of the new mean a frame, and the most a cell counts for.
+#ifndef STEADY_RATE
+#define STEADY_RATE 0.01
+#endif
+static const float STEADY_CAP = 3.0;
 #ifndef HOLD
 #define HOLD 0.0
 #endif
@@ -543,6 +551,18 @@ float3 seen(int2 p, float2 size) {
     float z = min(near / max(d, 1e-7), 1000.0);
     float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
+}
+
+// Fast hoisted variants of `seen` with precomputed screen-to-view linear factors.
+float seen_z_fast(int2 p, int2 max_p) {
+    float d = depth.Load(int3(clamp(p, int2(0, 0), max_p), 0));
+    return min(near / max(d, 1e-7), 1000.0);
+}
+
+float3 seen_fast(int2 p, int2 max_p, float2 xy_scale, float2 xy_bias) {
+    float z = seen_z_fast(p, max_p);
+    float2 xy = (float2(p) * xy_scale + xy_bias) * z;
+    return float3(xy, z);
 }
 
 
@@ -741,7 +761,18 @@ groupshared float3 sh_mean[64];
 [numthreads(64, 1, 1)]
 void mean(uint tid : SV_GroupIndex) {
     float3 acc = 0;
+#if STEADY
+    // A cell counts for no more than `STEADY_CAP` times the mean so far: headlights or a
+    // lit window coming into view move it by little, a brighter place still raises it.
+    float4 so_far = cells[CELLS];
+    float cap = STEADY_CAP * max(dot(so_far.rgb, LUMA), 1e-4);
+    for (uint i = tid; i < CELLS; i += 64) {
+        float3 c = cells[i].rgb;
+        acc += so_far.a > 0.0 ? c * min(1.0, cap / max(dot(c, LUMA), 1e-6)) : c;
+    }
+#else
     for (uint i = tid; i < CELLS; i += 64) acc += cells[i].rgb;
+#endif
     sh_mean[tid] = acc;
     GroupMemoryBarrierWithGroupSync();
     [unroll]
@@ -752,7 +783,11 @@ void mean(uint tid : SV_GroupIndex) {
     if (tid == 0) {
         float4 was = cells[CELLS];
         float3 now = sh_mean[0] / CELLS;
+#if STEADY
+        float rate = STEADY_RATE;
+#else
         float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
+#endif
         cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
     }
 }
@@ -778,8 +813,14 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     uint2 grid = probe_grid();
     bool valid = (cells[CELLS].a != 0.0) && (at.x < grid.x && at.y < grid.y);
     float2 size = float2(width, height);
-    float3 p = valid ? seen(int2((float2(at.xy) + 0.5) * size / float2(grid)), size) : float3(0, 0, 1);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
+    float3 p = valid ? seen_fast(int2((float2(at.xy) + 0.5) * size / float2(grid)), max_p, xy_scale, xy_bias) : float3(0, 0, 1);
     float r2 = 0.25 + 0.0025 * p.z * p.z;
+    float r2_quarter = 0.25 * r2;
     float whole = 0;
     float3 toward = 0, light = 0, red = 0, green = 0, blue = 0;
     for (uint tile = 0; tile < CELLS; tile += 128) {
@@ -788,22 +829,25 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
         sh_clight[tid] = cells[idx].rgb;
         GroupMemoryBarrierWithGroupSync();
         if (valid) {
+            [unroll(4)]
             for (uint k = 0; k < 128; k++) {
                 float4 c = sh_cpos[k];
                 float3 L = sh_clight[k];
                 float3 d = c.xyz - p;
                 float dd = dot(d, d);
                 float w = c.w * rcp(dd + r2);
-                float3 dir = d * rsqrt(dd + 0.25 * r2);
+                float3 wd = d * (w * rsqrt(dd + r2_quarter));
                 whole += w;
-                toward += w * dir;
+                toward += wd;
                 light += w * L;
-                red += w * L.r * dir;
-                green += w * L.g * dir;
-                blue += w * L.b * dir;
+                red += L.r * wd;
+                green += L.g * wd;
+                blue += L.b * wd;
             }
         }
-        GroupMemoryBarrierWithGroupSync();
+        if (tile + 128 < CELLS) {
+            GroupMemoryBarrierWithGroupSync();
+        }
     }
     if (!valid) {
         if (at.x == 0 && at.y == 0) points[POINTS_READY] = 0;
@@ -817,6 +861,7 @@ void gather(uint3 at : SV_DispatchThreadID, uint tid : SV_GroupIndex) {
     points[at0] = float4(red * inv_whole - light.r * toward, light.r);
     points[at0 + 1] = float4(green * inv_whole - light.g * toward, light.g);
     points[at0 + 2] = float4(blue * inv_whole - light.b * toward, light.b);
+    points[POINTS_Z + at.y * grid.x + at.x] = float4(p.z, 0.0, 0.0, 0.0);
     // The UAV barrier after this dispatch makes the points and flag visible together.
     if (at0 == 0) points[POINTS_READY] = float4(1, float2(grid), 0);
 }
@@ -874,12 +919,19 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     if (at.x >= w || at.y >= h) return;
     if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) return;
     float2 size = float2(width, height);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
     int2 p = int2((float2(at.xy) + 0.5) * size / float2(w, h));
-    float3 c = seen(p, size);
+    float3 c = seen_fast(p, max_p, xy_scale, xy_bias);
     // Nothing is reflected by the sky.
     if (c.z >= 999.0) return;
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 l = seen_fast(p + int2(-1, 0), max_p, xy_scale, xy_bias);
+    float3 r = seen_fast(p + int2(1, 0), max_p, xy_scale, xy_bias);
+    float3 u = seen_fast(p + int2(0, -1), max_p, xy_scale, xy_bias);
+    float3 d = seen_fast(p + int2(0, 1), max_p, xy_scale, xy_bias);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -887,17 +939,20 @@ void reflect_light(uint3 at : SV_DispatchThreadID) {
     float3 v = normalize(c);
     float3 ray = v - 2.0 * dot(v, n) * n;
     uint2 grid = ready_grid();
-    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5;
+    float2 g = (float2(p) + 0.5) * inv_size * float2(grid) - 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
+    float inv_cz = 1.0 / c.z;
     float4 sr = 0, sg = 0, sb = 0;
     float sum = 0;
+    [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
+        uint qidx = q.y * grid.x + q.x;
+        float z = points[POINTS_Z + qidx].x;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * grid.x + q.x) * 3;
+        float wgt = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) * inv_cz);
+        uint at0 = qidx * 3;
         sr += wgt * points[at0];
         sg += wgt * points[at0 + 1];
         sb += wgt * points[at0 + 2];
@@ -965,15 +1020,39 @@ uint pack(float3 c) {
     uint3 m = min(uint3(c * scale + 0.5), 511u);
     return m.r | (m.g << 9) | (m.b << 18) | (uint(e) << 27);
 }
+// Precomputed 12-tap Vogel spiral offsets: `(cos(i * 2.399963), sin(i * 2.399963)) * sqrt((i + 0.5) / 12.0)`
+// eliminating 24 transcendental sin/cos + 12 sqrt calls per pixel in `raise`.
+static const float2 RAISE_AO_TAPS[12] = {
+    float2( 0.20412415,  0.00000000),
+    float2(-0.26069921,  0.23882194),
+    float2( 0.03990399, -0.45468781),
+    float2( 0.32859484,  0.42859316),
+    float2(-0.60301149, -0.10666367),
+    float2( 0.57122462, -0.36336727),
+    float2(-0.19106262,  0.71074731),
+    float2(-0.36438013, -0.70158900),
+    float2( 0.79055720,  0.28870858),
+    float2(-0.82244178,  0.33949400),
+    float2( 0.39646968, -0.84723774),
+    float2( 0.29298481,  0.93407346),
+};
+
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void raise(uint3 at : SV_DispatchThreadID) {
-    float2 size = float2(width, height);
     if (at.x >= width || at.y >= height) return;
+    float2 size = float2(width, height);
+    float2 inv_size = 1.0 / size;
+    int2 max_p = max(int2(int(width) - 1, int(height) - 1), int2(0, 0));
+    float tan_x = tan_y * (size.x * inv_size.y);
+    float2 xy_scale = float2(2.0 * tan_x * inv_size.x, -2.0 * tan_y * inv_size.y);
+    float2 xy_bias = float2(tan_x * (inv_size.x - 1.0), tan_y * (1.0 - inv_size.y));
     int2 p = int2(at.xy);
-    float3 c = seen(p, size);
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 c = seen_fast(p, max_p, xy_scale, xy_bias);
+    float3 l = seen_fast(p + int2(-1, 0), max_p, xy_scale, xy_bias);
+    float3 r = seen_fast(p + int2(1, 0), max_p, xy_scale, xy_bias);
+    float3 u = seen_fast(p + int2(0, -1), max_p, xy_scale, xy_bias);
+    float3 d = seen_fast(p + int2(0, 1), max_p, xy_scale, xy_bias);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx) + float3(0, 0, -1e-9));
@@ -985,15 +1064,22 @@ void raise(uint3 at : SV_DispatchThreadID) {
     if (strength > 0.0 && px >= 1.5 && c.z < 400.0) {
         float sum = 0.0;
         const int N = 12;
+        float sn, cs;
+        sincos(noise * 6.2831853, sn, cs);
+        float2 rot_x = float2(cs, sn) * px;
+        float2 rot_y = float2(-sn, cs) * px;
+        float bias = 0.004 * c.z + 0.005;
+        float inv_r2 = 1.0 / (radius * radius);
+        [unroll]
         for (int i = 0; i < N; i++) {
-            float a = i * 2.399963 + noise * 6.2831853;
-            float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-            float3 v = seen(p + int2(round(o)), size) - c;
+            float2 t = RAISE_AO_TAPS[i];
+            float2 o = t.x * rot_x + t.y * rot_y;
+            float3 v = seen_fast(p + int2(round(o)), max_p, xy_scale, xy_bias) - c;
             float vv = dot(v, v);
-            float over = dot(v, n) - 0.004 * c.z - 0.005;
-            sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
+            float over = dot(v, n) - bias;
+            sum += max(over, 0.0) * rsqrt(vv + 1e-6) * saturate(1.0 - vv * inv_r2);
         }
-        open = max(saturate(1.0 - strength * 2.0 * sum / N), 0.55);
+        open = max(saturate(1.0 - strength * (2.0 / 12.0) * sum), 0.55);
     }
     open = isnan(open) || isinf(open) ? 1.0 : saturate(open);
     float3 found;
@@ -1003,27 +1089,42 @@ void raise(uint3 at : SV_DispatchThreadID) {
         return;
     }
     // Preserve the title's light until a keep and gather have executed (unless replacing it).
-    if (cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0) {
+#if STEADY
+    bool waiting = cells[CELLS].a == 0.0;
+#else
+    bool waiting = cells[CELLS].a == 0.0 || points[POINTS_READY].x == 0.0;
+#endif
+    if (waiting) {
         if (replace_only != 0) {
             light[p] = pack(float3(0.15, 0.145, 0.14) * open);
         }
         return;
     }
+#if STEADY
+    // The same light everywhere: nothing of where the camera looks but the slow mean.
+    float3 room = cells[CELLS].rgb;
+    room = any(isnan(room)) || any(isinf(room)) ? 0.0 : max(room, 0.0);
+    found = room * level * open;
+#else
     // Between the four points around, those at its own depth first; which
     // four is dithered a little.
     uint2 grid = ready_grid();
-    float2 g = (float2(p) + 0.5) / size * float2(grid) - 0.5 + (noise - 0.5) * 0.5;
+    float2 grid_f = float2(grid);
+    float inv_cz = 1.0 / c.z;
+    float2 g = (float2(p) + 0.5) * inv_size * grid_f - 0.5 + (noise - 0.5) * 0.5;
     int2 g0 = int2(floor(g));
     float2 f = g - float2(g0);
     float4 sr = 0, sg = 0, sb = 0;
     float4 traced = 0;
     float sum = 0;
+    [unroll]
     for (int k = 0; k < 4; k++) {
         int2 q = clamp(g0 + int2(k & 1, k >> 1), int2(0, 0), int2(grid) - 1);
-        float z = seen(int2((float2(q) + 0.5) * size / float2(grid)), size).z;
+        uint qidx = q.y * grid.x + q.x;
+        float z = points[POINTS_Z + qidx].x;
         float2 b = float2(k & 1 ? f.x : 1 - f.x, k >> 1 ? f.y : 1 - f.y);
-        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) / c.z);
-        uint at0 = (q.y * grid.x + q.x) * 3;
+        float w = (b.x * b.y + 1e-3) / (0.02 + abs(z - c.z) * inv_cz);
+        uint at0 = qidx * 3;
         sr += w * points[at0];
         sg += w * points[at0 + 1];
         sb += w * points[at0 + 2];
@@ -1043,6 +1144,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
             found = found * (1.0 - 0.5 * confidence) + 0.5 * max(traced.rgb, 0.0);
         }
     }
+#endif
     // Indoor dark-scene safety floor: when no direct light/sun is visible on screen
     // (e.g., interior cutscene close-ups), screen-space radiance decays toward 0.
     // Keep a gentle room-tinted GI floor (modulated by depth AO `open`) so faces
@@ -1070,6 +1172,7 @@ void raise(uint3 at : SV_DispatchThreadID) {
     }
     float3 was = unpack(light[p]);
     was = (isnan(was) || isinf(was)) ? 0.0 : max(was, 0.0);
+#if !(TITLE & 1)
     // Magenta/violet garbage the probes' memory held (green far under red and
     // blue): dropped, as VIctory-Belobug-AMD does (ambient.rs, "Filter magenta
     // garbage probes"). Seen on an RTX 5080 as a purple-blue glow on a lit
@@ -1088,11 +1191,14 @@ void raise(uint3 at : SV_DispatchThreadID) {
         if (was.g > 2.5 * max(was.r, was.b) && was.g > 0.02) was = 0.0;
         if (was.r < 0.35 * min(was.g, was.b) && max(was.g, was.b) > 0.02) was = 0.0;
     }
+#endif
     // What the program left counts as far as it can be true: the sky's light
     // outdoors, not the blocks of other memory.
     float top = max(dot(found, LUMA) * most, 1e-6);
     float has = dot(was, LUMA);
+#if !(TITLE & 2)
     was *= min(1.0, top / max(has, 1e-6));
+#endif
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
     light[p] = pack(now);
@@ -1121,8 +1227,8 @@ const LEAST: usize = 13;
 /// Bytes of the cells' buffer and of the points'.
 const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS + 12 + 2 * 320 * 180 + 80 * 45) * 16;
-// Includes the readiness element at POINTS_READY in the shaders.
-const POINT_BYTES: u64 = (160 * 90 * 3 + 1) * 16;
+// Includes the readiness element at POINTS_READY and cached per-probe linear depths at POINTS_Z.
+const POINT_BYTES: u64 = (160 * 90 * 4 + 1) * 16;
 
 /// `LARP_AMBIENT_AIR_ROOM=1` (off by default; read once, when the passes are made): the air
 /// pass (`clear_air`, after the title's local-light inscattering volume) holds the air near the
@@ -1144,6 +1250,55 @@ fn floor_level() -> f32 {
         }
         if !crate::rt::on() { 0.15 } else { 0.0 }
     })
+}
+
+/// `LARP_AMBIENT_TITLE` (0 to 3, 0 if not given): what of the light the title left the
+/// raise does not touch. 1: its colours. The raise drops violet, deep blue and (with
+/// `LARP_AMBIENT_CHROMA_SCRUB`) green and cyan light as garbage of the probes' memory, all or
+/// nothing pixel by pixel; at night the title's own light has those colours, and the cut
+/// draws hard edges on the ground. 2: its brightness, held to four times the estimate.
+fn title_kept() -> u32 {
+    static KEPT: OnceLock<u32> = OnceLock::new();
+    *KEPT.get_or_init(|| {
+        let set = std::env::var("LARP_AMBIENT_TITLE").ok();
+        let kept = if set.is_none() && steady() { 3 } else { title_kept_from(set.as_deref()) };
+        if kept != 0 {
+            tracing::info!(kept, "the raise leaves the title's light alone (LARP_AMBIENT_TITLE; 1: colours, 2: brightness)");
+        }
+        kept
+    })
+}
+
+/// `LARP_AMBIENT_STEADY=1` (or the share of the new mean a frame, up to 0.2; 1: 0.01): the stand-in's diffuse light is the slow mean of what the last
+/// seconds showed, the same in the whole picture. The estimate from the cells on screen
+/// changes with every turn of the camera: at night, when the title leaves almost no light of
+/// its own to cover it, the street and the shops flare and darken in patches. What the title
+/// left is then not cut either ([`title_kept`]), and no points are gathered for it.
+fn steady() -> bool {
+    steady_rate().is_some()
+}
+
+fn steady_rate() -> Option<f32> {
+    static RATE: OnceLock<Option<f32>> = OnceLock::new();
+    *RATE.get_or_init(|| {
+        let rate = steady_from(std::env::var("LARP_AMBIENT_STEADY").ok().as_deref())
+            .filter(|_| !crate::rt::on() && !hybrid_enabled());
+        if let Some(rate) = rate {
+            tracing::info!(rate, "the stand-in's light is steady: the slow mean alone (LARP_AMBIENT_STEADY)");
+        }
+        rate
+    })
+}
+
+fn steady_from(set: Option<&str>) -> Option<f32> {
+    match set?.trim() {
+        "1" => Some(0.01),
+        v => v.parse().ok().filter(|r: &f32| *r > 0.0 && *r <= 0.2),
+    }
+}
+
+fn title_kept_from(set: Option<&str>) -> u32 {
+    set.and_then(|v| v.trim().parse().ok()).filter(|v| *v <= 3).unwrap_or(0)
 }
 
 fn air_room_asked() -> bool {
@@ -1183,7 +1338,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut root: Option<ID3D12RootSignature> = None;
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
-            &format!("#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n{SOURCE}", hold(), floor_level()),
+            &format!(
+                "#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n#define TITLE {}\n#define STEADY {}\n#define STEADY_RATE {:?}\n{SOURCE}",
+                hold(),
+                floor_level(),
+                title_kept(),
+                u32::from(steady()),
+                steady_rate().unwrap_or(0.01)
+            ),
             entry,
             s!("cs_5_1"),
         )?;
@@ -1924,7 +2086,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2))
             }
             Role::Resolve => {
-                if constant == 0.0 {
+                if constant == 0.0 && !steady() {
                     run(&pass.place, 8, 9, 1);
                     if let Some(h) = hybrid {
                         run(&pass.gather, 5, 6, 1);
@@ -1971,6 +2133,11 @@ mod tests {
             ("LINK_HISTORY", s!("link_history")),
             ("TRACE_DIFFUSE", s!("trace_diffuse")),
             ("RAISE", s!("raise")),
+            ("RAISE\n#define TITLE 1", s!("raise")),
+            ("RAISE\n#define TITLE 2", s!("raise")),
+            ("RAISE\n#define TITLE 3", s!("raise")),
+            ("RAISE\n#define TITLE 3\n#define STEADY 1", s!("raise")),
+            ("KEEP\n#define STEADY 1", s!("mean")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -1980,6 +2147,17 @@ mod tests {
             let code = crate::host::compile(&format!("#define {part}\n#define FLOOR 0.55\n{SOURCE}"), entry, s!("cs_5_1"));
             assert!(code.is_ok(), "{part}: {:?}", code.err());
         }
+    }
+
+    #[test]
+    fn steady_takes_a_switch_or_a_rate() {
+        let got = [None, Some("0"), Some("1"), Some("0.025"), Some("0.5"), Some("nan"), Some("on")].map(steady_from);
+        assert_eq!(got, [None, None, Some(0.01), Some(0.025), None, None, None]);
+    }
+
+    #[test]
+    fn title_kept_takes_the_two_bits_only() {
+        assert_eq!([None, Some("0"), Some(" 3 "), Some("1"), Some("4"), Some("on")].map(title_kept_from), [0, 0, 3, 1, 0, 0]);
     }
 
     #[test]

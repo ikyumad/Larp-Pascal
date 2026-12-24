@@ -5,6 +5,7 @@
 - **Larp Pascal:** ikyumad, com desenvolvimento assistido por Claude (Anthropic).
 - **Base direta:** **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** v16.9.1, de **Caique V (kazin1898)**, GPL-3.0-or-later. O histórico de commits foi mantido.
 - **Portado do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, root delta, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC`, ajuste do `mimalloc` e o launcher WPF, adaptado para o `Larp Pascal.exe`.
+- **Portado do Larp-Navi v17.1 a v17.3:** descarte de triângulos no shader (`LARP_MESH_FAST_COMPACT`), deslocamentos empacotados (`LARP_PACKED_SHIFTS`), otimizador de shaders, arena linear de índices (`LARP_MESH_ARENA`), união de listas de comandos (`LARP_MERGE_LISTS`), luz ambiente mais rápida e ajustes de filas e alocadores.
 
 Tudo abaixo são os créditos do Larp-Navi, sem alteração.
 

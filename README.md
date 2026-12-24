@@ -31,13 +31,36 @@ Até agora, só a **GTX 1060 6 GB** foi testada. Se você tem outra placa da sé
 
 ---
 
-## Versão atual: v1.0-beta1
+## Versão atual: v1.0
 
-[**Baixar Larp-Pascal-v1.0-beta1-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0-beta1/Larp-Pascal-v1.0-beta1-GTX10.zip) · [Notas e SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0-beta1) · [Instalação](#instalação) · [Compilação](BUILD.md)
+[**Baixar Larp-Pascal-v1.0-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0/Larp-Pascal-v1.0-GTX10.zip) · [Notas e SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0) · [Instalação](#instalação) · [Compilação](BUILD.md) · [Todas as versões](https://github.com/ikyumad/Larp-Pascal/releases)
 
-> **Beta:** a última otimização desta versão (`LARP_SHIFTS_TABLE`) passou nos testes automáticos e num teste sintético na GTX 1060, mas ainda não foi medida dentro do jogo.
+Primeira versão confirmada no jogo, numa GTX 1060 6 GB. A v1.0-beta1 continua disponível.
 
-### v1.0-beta1 — primeira versão para GTX 10
+### O que mudou na v1.0
+
+**Imagem**
+
+- **Fim das manchas de luz serrilhadas à noite.** Sem ray tracing, a luz indireta era estimada pelo que aparecia na tela, então saltava quando a câmera girava. Agora é uma média lenta e estável (`LARP_AMBIENT_STEADY`). Confirmado na rua e dentro de lojas.
+
+**Memória de vídeo**
+
+- **Reserva da geometria: de 321 para 171 MB.** Os objetos dividem dois blocos contínuos, em vez de ocupar uma fatia fixa de 4 MB cada. Uma proteção diminui os lotes se um bloco encher.
+- **Cópias de memória: de cerca de 750 para 630 MB**, sem os blocos compartilhados, que só desperdiçavam memória nesta placa.
+- **O Alt+Tab não deixa mais o jogo preso em 1 a 3 FPS.** A geometria agora tem prioridade alta na memória de vídeo: o FPS cai e volta.
+
+**Desempenho**
+
+- **De 3 a 10% menos tempo por quadro que o código da v1.0-beta1**, na mesma rua, com a mesma resolução e o mesmo upscaler ([tabela](#desempenho-medido)).
+- Triângulos invisíveis saem antes do desenho, cerca de metade das listas de comandos por quadro, novo otimizador de shaders e menos espera entre threads do processador.
+- **Opcional:** detalhe dos objetos conforme a resolução interna (em *Avançado*). No nosso teste ficou até 7% mais rápido, sem diferença percebida na imagem. Vem desligado.
+
+**Launcher**
+
+- Botão de idioma claro (Português / English), com a escolha salva na hora.
+
+<details>
+<summary>v1.0-beta1 — primeira versão para GTX 10</summary>
 
 - **Personagens sem buracos pretos:** o caminho lento da geometria gravava a posição sem a marca de conta exata, e os passes de cor e de profundidade discordavam. Agora os dois batem. Confirmado no jogo nas 3 câmeras.
 - **Ajustes exclusivos de AMD desligados** (`LARP_NATIVE_F16`, `LARP_F16_HW_CVT`, `LARP_RDNA_FLOAT`, `LARP_MESH_FAST_AMD`): eram a causa da tela com cores estouradas na GTX 1060. Os shaders do LumeGX-RDNA1 (`LARP_LUMEGX_REPLACE`) também vêm desligados: a placa recusa um deles.
@@ -45,6 +68,8 @@ Até agora, só a **GTX 1060 6 GB** foi testada. Se você tem outra placa da sé
 - **Multiplicação do console mais barata (`LARP_HOST_FLOAT=27`).** Sozinha não mostrou ganho comprovado de FPS.
 - **Partes do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` e o ajuste de pouca RAM do `mimalloc`.
 - **Launcher próprio (`Larp Pascal.exe`)**
+
+</details>
 
 ---
 
@@ -57,14 +82,23 @@ GTX 1060 6 GB (driver 582.78), Ryzen 5 3600, 16 GB de RAM, Windows 11. Preset Xb
 | Parado em casa, ~8.460 desenhos, XeSS-FG 2x (v16.9.1 com a correção dos buracos → com as partes da v17) | 8,81 FPS reais (113,3 ms) | **9,60 FPS reais (104,0 ms)** |
 | 6.500 desenhos rápidos, XeSS-FG 2x → geração de quadros desligada | 9,66 FPS reais | **11,39 FPS reais** |
 
-As cenas são livres, não um benchmark fixo. A v1.0-beta1 ainda não tem medição própria no jogo.
+As cenas são livres, não um benchmark fixo.
 
-### Limites conhecidos
+**v1.0-beta1 → v1.0**, mesma rua à noite, geração de quadros desligada:
 
-- **30 FPS nativos ainda não são alcançados na GTX 1060.** É a meta do projeto, não o estado atual.
-- 16 GB de RAM ficam quase no limite. Feche navegador e programas pesados.
-- O MVFG 2x deixa um rastro atrás do carro e do personagem em velocidade. Prefira XeSS-FG 2x ou desligado.
-- Só testado numa GTX 1060 6 GB. Veja [o que esperar das outras placas](#tenho-uma-gtx-série-10-funciona-na-minha).
+| Mesma rua à noite, 1080p, XeSS Qualidade, geração de quadros desligada | Código da v1.0-beta1 | v1.0 |
+|---|---|---|
+| 4.500 a 6.000 desenhos por quadro | 74,0 ms (13,5 FPS) | **70,7 ms (14,1 FPS)** |
+| 6.000 a 7.500 desenhos por quadro | 80,1 ms (12,5 FPS) | **72,4 ms (13,8 FPS)** |
+
+### Limites atuais
+
+- **30 FPS nativos são a meta, não o estado atual.** Espere cerca de 13 a 16 FPS reais numa GTX 1060 6 GB em 1080p com XeSS Qualidade. A placa e o processador (Ryzen 5 3600) limitam quase por igual.
+- **Estas placas não têm ray tracing.** A luz indireta é um substituto: mais uniforme que a do console, e leva até uns 20 segundos para se ajustar ao entrar num lugar bem mais claro ou mais escuro.
+- O jogo ocupa quase toda a memória de vídeo de uma placa de 6 GB, e 16 GB de RAM ficam perto do limite.
+- O MVFG deixa rastro atrás do carro e do personagem em velocidade.
+- Um travamento da placa (`0x887A0006`) aconteceu uma vez no desenvolvimento, com o código da v1.0-beta1. Não foi reproduzido e a causa é desconhecida.
+- As outras placas da série GTX 10 não foram testadas.
 
 ---
 
@@ -75,7 +109,7 @@ Requisitos: Windows 10/11 x64, processador com AVX2 (x86-64-v3), NVIDIA GTX sér
 1. Baixe o ZIP em [Releases](https://github.com/ikyumad/Larp-Pascal/releases). Os arquivos "Source code" do GitHub não são o pacote para jogar.
 2. Confira o SHA-256 no PowerShell e compare com o `SHA256SUMS.txt` da release:
    ```powershell
-   Get-FileHash .\Larp-Pascal-v1.0-beta1-GTX10.zip -Algorithm SHA256
+   Get-FileHash .\Larp-Pascal-v1.0-GTX10.zip -Algorithm SHA256
    ```
 3. Botão direito no ZIP → *Propriedades* → *Desbloquear*. Extraia numa pasta nova, fora de *Arquivos de Programas*.
 4. Abra **`Larp Pascal.exe`**, indique a pasta com `game_scarlett_master.exe` e clique em **Jogar**.

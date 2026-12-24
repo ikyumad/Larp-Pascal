@@ -42,6 +42,17 @@ use windows::core::Interface;
 /// `D3D12_RESIDENCY_PRIORITY_HIGH` (`0xA001_0000`).
 const PRIORITY_ELEVATED: D3D12_RESIDENCY_PRIORITY = D3D12_RESIDENCY_PRIORITY(0x9000_0000_u32 as i32);
 
+/// Whether [`Priority::Elevated`] is `HIGH` itself (`LARP_RESIDENCY_ELEVATED_HIGH`, default on;
+/// `0` for [`PRIORITY_ELEVATED`]). Windows does not keep a value between its own ones apart: on a
+/// GTX 1060 with the card 450 MB past its budget, buffers at `0x9000_0000` went to the PC's memory
+/// as readily as those at `NORMAL` when another program took card memory, and stayed there after
+/// it gave it back (a pass of 13.6 ms took 131 ms, then 89 ms for good). At `HIGH` the same pass
+/// took 19 ms meanwhile and 13.6 ms after. An `Alt+Tab` did that to the game.
+fn elevated_is_high() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| flag_on(std::env::var_os("LARP_RESIDENCY_ELEVATED_HIGH").as_deref()))
+}
+
 /// Residency tier for a committed resource or `ID3D12Heap`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Priority {
@@ -58,9 +69,10 @@ pub(crate) enum Priority {
 
 impl Priority {
     #[inline]
-    pub(crate) const fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
+    pub(crate) fn raw(self) -> D3D12_RESIDENCY_PRIORITY {
         match self {
             Self::Critical => D3D12_RESIDENCY_PRIORITY_HIGH,
+            Self::Elevated if elevated_is_high() => D3D12_RESIDENCY_PRIORITY_HIGH,
             Self::Elevated => PRIORITY_ELEVATED,
             Self::Low => D3D12_RESIDENCY_PRIORITY_LOW,
         }
@@ -271,7 +283,7 @@ mod tests {
         assert!(min < low);
         assert!(low < normal);
         assert!(normal < elevated);
-        assert!(elevated < critical);
+        assert!(elevated <= critical); // (the same: see `elevated_is_high`)
         assert!(critical < max);
     }
 

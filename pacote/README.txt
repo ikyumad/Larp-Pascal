@@ -20,7 +20,7 @@ with SHA256SUMS.txt on GitHub. "Verificar arquivos.cmd" checks the extracted fol
 TROUBLESHOOTING: create user.ps1 in this folder, one line per switch.
 - Odd light or colors:      $env:LARP_HOST_FLOAT = '11'
 - Black screen or freeze:   $env:LARP_SHIFTS_TABLE = '0'
-- Broken geometry:          $env:LARP_MESH_SPLIT_POOL = '0'
+- Broken geometry:          $env:LARP_MESH_ARENA = '0'
 
 Saves are in data\. To update, extract into a new folder and copy only data\.
 License: GPL-3.0-or-later. Credits: CREDITS.txt. Third parties: THIRD-PARTY-NOTICES.txt.

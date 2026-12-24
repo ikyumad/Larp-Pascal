@@ -21,10 +21,15 @@ pub(crate) static STAT_SHADOW_SKIP: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSHES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSH_ITEMS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FLUSH_COLLISION: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION_ARENA: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION_JUMBO: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FLUSH_COLLISION_REG: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_GROUPS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_DIRECT_VERTS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_DIRECT: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_INDIRECT: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FAST_COMPACTED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_FAST_ARENA: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_NO_PIPE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_CAP_SKIP: AtomicU64 = AtomicU64::new(0);
 
@@ -41,10 +46,15 @@ pub(crate) fn report(frames: f64) {
     let fl = STAT_FLUSHES.swap(0, Ordering::Relaxed);
     let fi = STAT_FLUSH_ITEMS.swap(0, Ordering::Relaxed);
     let fc = STAT_FLUSH_COLLISION.swap(0, Ordering::Relaxed);
+    let fc_arena = STAT_FLUSH_COLLISION_ARENA.swap(0, Ordering::Relaxed);
+    let fc_jumbo = STAT_FLUSH_COLLISION_JUMBO.swap(0, Ordering::Relaxed);
+    let fc_reg = STAT_FLUSH_COLLISION_REG.swap(0, Ordering::Relaxed);
     let dg = STAT_DIRECT_GROUPS.swap(0, Ordering::Relaxed);
     let dv = STAT_DIRECT_VERTS.swap(0, Ordering::Relaxed);
     let fd = STAT_FAST_DIRECT.swap(0, Ordering::Relaxed);
     let fi_fast = STAT_FAST_INDIRECT.swap(0, Ordering::Relaxed);
+    let fcomp = STAT_FAST_COMPACTED.swap(0, Ordering::Relaxed);
+    let farena = STAT_FAST_ARENA.swap(0, Ordering::Relaxed);
     let fi_nopipe = STAT_FAST_IND_NO_PIPE.swap(0, Ordering::Relaxed);
     let fi_capskip = STAT_FAST_IND_CAP_SKIP.swap(0, Ordering::Relaxed);
     if db + di + ib + ii + sk + fl == 0 {
@@ -52,7 +62,7 @@ pub(crate) fn report(frames: f64) {
     }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0}), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (nopipe {:.0}, capskip {:.0})",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0} [arena {:.0}, jumbo {:.0}, reg {:.0}]), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, nopipe {:.0}, capskip {:.0})",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -62,24 +72,81 @@ pub(crate) fn report(frames: f64) {
         fl as f64 / frames,
         avg_batch,
         fc as f64 / frames,
+        fc_arena as f64 / frames,
+        fc_jumbo as f64 / frames,
+        fc_reg as f64 / frames,
         sk as f64 / frames,
         dg as f64 / frames,
         (dv as f64 / frames) / 1_000_000.0,
         fd as f64 / frames,
         fi_fast as f64 / frames,
+        fcomp as f64 / frames,
+        farena as f64 / frames,
         fi_nopipe as f64 / frames,
         fi_capskip as f64 / frames,
     );
+    crate::mesh_guard::report();
+    crate::mesh_meter::report();
 }
 
+use windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO;
 use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::s;
 
 use crate::host::{Host, host};
 
-/// Maximum number of output buffer slots in the ring.
-pub(crate) const RING: usize = 64;
+/// Maximum number of output buffer slots in the ring (backed by `u128` bitmasks).
+pub(crate) const RING: usize = 128;
+
+/// Maximum compacted `indices_only` fast mesh draws queued in a single arena batch
+/// (9-bit draw index `0..511` packed into `PREP_ARENA_BATCH` items).
+pub(crate) const ARENA_MAX_DRAWS: usize = 512;
+
+/// Maximum total items (arena + legacy slots) in a single `flush_batch` call.
+pub(crate) const MAX_BATCH_ITEMS: usize = ARENA_MAX_DRAWS + RING;
+
+/// Stack capacity for batched D3D12 buffer barriers in `flush_batch` and list close.
+pub(crate) const BARRIER_CAP: usize = RING * 4 + 16;
+
+/// Byte stride of each draw's `D3D12_DRAW_INDEXED_ARGUMENTS` header in `fast_hdr`.
+pub(crate) const ARENA_HDR_STRIDE: u64 = 32;
+
+/// Byte offset of the 32-bit atomic linear index allocator cursor inside `fast_hdr`.
+pub(crate) const ARENA_CURSOR_OFFSET: u64 = (ARENA_MAX_DRAWS as u64) * ARENA_HDR_STRIDE;
+
+/// Total byte size of each `fast_hdr` bank (`512 * 32 + 64` bytes).
+pub(crate) const ARENA_HDR_BYTES: u64 = ARENA_CURSOR_OFFSET + 64;
+
+/// Byte stride of each draw's `D3D12_DISPATCH_ARGUMENTS` in `arena_dispatch`.
+pub(crate) const ARENA_DISPATCH_STRIDE: u64 = 16;
+
+/// Total byte size of each `arena_dispatch` bank (`512 * 16` bytes).
+pub(crate) const ARENA_DISPATCH_BYTES: u64 = (ARENA_MAX_DRAWS as u64) * ARENA_DISPATCH_STRIDE;
+
+/// Fallback large static `fast_ib_pool` slots retained alongside the double-buffered
+/// arena for rare multi-indirect `indices_only` fast draws (both compacted and
+/// order-preserving single-indirect/direct `indices_only` draws run in `fast_arena`).
+const ARENA_FALLBACK_SMALL_SLOTS: usize = 0;
+const ARENA_FALLBACK_LARGE_SLOTS: usize = 2;
+/// Draws a batch takes unless `LARP_MESH_ARENA_BATCH_LIMIT` says otherwise. Measured on the
+/// title (`crate::mesh_meter`): up to 28 KiB a draw on average, 3.3 MiB for the largest, so
+/// 256 draws ask for 7 MiB of a 32 MiB bank and leave room for a run of large ones.
+const ARENA_DEFAULT_DRAWS: usize = 256;
+const ARENA_MIN_BANK_BYTES: u64 = 16 << 20;
+const ARENA_TARGET_BANK_BYTES: u64 = 32 << 20;
+const ARENA_AUTO_MAX_BANK_BYTES: u64 = 64 << 20;
+const ARENA_MAX_BANK_BYTES: u64 = 128 << 20;
+const ARENA_MIN_REGULAR_SLOTS: usize = 12;
+const ARENA_MAX_REGULAR_SLOTS: usize = 40;
+const ARENA_MAX_JUMBO_SLOTS: usize = 24;
+const ARENA_SAVED_JUMBO_SLOTS: usize = 8;
+
+/// Dedicated small fast-only slot tier inside `fast_ib_pool` for direct draws
+/// (avg ~7.7 groups = 12 KiB; 256 KiB holds up to 170 groups of 128 prims while
+/// costing only 6 MiB total, leaving maximum 4 MiB slots for indirect draws).
+const FAST_SMALL_SLOTS: usize = 24;
+const FAST_SMALL_BYTES: u64 = 256 << 10;
 
 /// Fallback per-slot sizes for the intermediate vertex/primitive output buffer.
 const OUTPUT_FALLBACK_SIZES: &[u64] = &[8 << 20, 4 << 20, 2 << 20];
@@ -108,10 +175,10 @@ pub(crate) const COMPACT_READ_STATE: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STAT
 /// Fallback per-slot sizes for the compacted index buffer (`Slot::compact`).
 const COMPACT_FALLBACK_SIZES: &[u64] = &[2 << 20, 1 << 20, 512 << 10];
 
-/// Per-slot index buffer size when `LARP_MESH_FAST=1` is enabled: `6 MiB` holds
-/// `4096 * 128 * 12` bytes, matching `MAX_GROUP_CAP` for all standard `<= 128`-primitive
-/// meshlets so `indirect_fast_cap` does not reject indirect draws back to the slow path.
-const FAST_COMPACT_BYTES: u64 = 6 << 20;
+/// Per-slot index buffer size when `LARP_MESH_FAST=1` is enabled: `6 MiB + 64 KiB`
+/// holds `4096 * 128 * 12` bytes plus the 32-byte `D3D12_DRAW_INDEXED_ARGUMENTS`
+/// compaction header, matching `MAX_GROUP_CAP` for all `<= 128`-primitive meshlets.
+const FAST_COMPACT_BYTES: u64 = (6 << 20) + (64 << 10);
 
 /// Number of dedicated large-output slots appended to the ring for heavy
 /// slow-path mesh shaders (e.g. terrain tessellation `795eb95b` at 25,088 B/group).
@@ -144,41 +211,263 @@ fn split_pool_enabled_for(value: Option<&str>) -> bool {
     )
 }
 
-fn split_pool_enabled() -> bool {
+pub(crate) fn split_pool_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| split_pool_enabled_for(std::env::var("LARP_MESH_SPLIT_POOL").ok().as_deref()))
 }
 
-/// Trades unused `output` buffers on `indices_only` fast draws for more fast-only
-/// slots within the exact same VRAM budget (`<= RING` total slots).
-/// Returns `(full_regular_slots, fast_only_slots)`.
+fn fast_compact_enabled_for(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether opaque `indices_only` fast mesh pipelines compact live non-degenerate
+/// triangles directly inside the mesh compute shader via wave atomics
+/// (`LARP_MESH_FAST_COMPACT`, default on; `"0"` disables).
+pub(crate) fn fast_compact_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| fast_compact_enabled_for(std::env::var("LARP_MESH_FAST_COMPACT").ok().as_deref()))
+}
+
+fn arena_enabled_for(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+/// Whether compacted `indices_only` fast mesh draws use a double-buffered GPU-allocated
+/// linear index arena (`LARP_MESH_ARENA`, default on when `fast_compact` + `split_pool`
+/// are active; `"0"` falls back to the static per-slot `fast_ib_pool`).
+pub(crate) fn arena_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| arena_enabled_for(std::env::var("LARP_MESH_ARENA").ok().as_deref()))
+}
+
+pub(crate) fn arena_batch_limit() -> usize {
+    static LIMIT: OnceLock<usize> = OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("LARP_MESH_ARENA_BATCH_LIMIT")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|&v| (1..=ARENA_MAX_DRAWS).contains(&v))
+            .unwrap_or(ARENA_DEFAULT_DRAWS)
+    });
+    crate::mesh_guard::limit(limit)
+}
+
+fn arena_bank_size_for(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&mb| (16..=128).contains(&mb))
+        .map(|mb| (mb << 20) & !((4 << 20) - 1))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ArenaPoolPlan {
+    regular_slots: usize,
+    jumbo_slots: usize,
+    arena_bank_bytes: u64,
+    fb_large_slots: usize,
+    fb_small_slots: usize,
+}
+
+/// Rebalances the VRAM-neutral pool when `LARP_MESH_ARENA` is active:
+/// `fast_arena` only needs `2 × 32 MiB` (8.39M indices = 2.80M compacted triangles
+/// per 512-draw batch) instead of hoarding `2 × 96 MiB`, and regular slow-path slots
+/// only need `64 KiB` for `compact` when `!compact_on`. The freed ~128+ MiB goes
+/// straight into expanding `jumbo_slots` (4 -> 12..24) and `regular_slots` (8 -> 12..40),
+/// cutting slow-path ring wrap flushes by 3–4× at zero extra VRAM.
+#[allow(clippy::too_many_arguments)]
+fn arena_pool_plan(
+    total_budget: u64,
+    output_bytes: u64,
+    regular_compact_size: u64,
+    compact_size: u64,
+    jumbo_bytes: u64,
+    jumbo_compact_size: u64,
+    has_jumbo: bool,
+    custom_bank_bytes: Option<u64>,
+    enabled: bool,
+) -> Option<ArenaPoolPlan> {
+    if !enabled || output_bytes == 0 || compact_size == 0 {
+        return None;
+    }
+    let fb_small = if compact_size >= (2 << 20) { ARENA_FALLBACK_SMALL_SLOTS } else { 0 };
+    let fb_large = ARENA_FALLBACK_LARGE_SLOTS;
+    let fb_slots = fb_small + fb_large;
+    let fb_bytes = FAST_SMALL_BYTES
+        .saturating_mul(fb_small as u64)
+        .saturating_add(compact_size.saturating_mul(fb_large as u64));
+    let per_regular = mesh_pool_bytes(output_bytes, regular_compact_size, 1);
+    let per_jumbo = if has_jumbo {
+        mesh_pool_bytes(jumbo_bytes, jumbo_compact_size, 1)
+    } else {
+        0
+    };
+    if per_regular == 0 {
+        return None;
+    }
+    let min_regular = ARENA_MIN_REGULAR_SLOTS;
+    let min_jumbo = if has_jumbo { JUMBO_SLOTS } else { 0 };
+    let min_slots_bytes = per_regular
+        .saturating_mul(min_regular as u64)
+        .saturating_add(per_jumbo.saturating_mul(min_jumbo as u64));
+    let min_needed = fb_bytes
+        .saturating_add(ARENA_MIN_BANK_BYTES * 2)
+        .saturating_add(min_slots_bytes);
+    if total_budget < min_needed || min_regular + min_jumbo + fb_slots > RING {
+        return None;
+    }
+    let target_bank = custom_bank_bytes
+        .unwrap_or(ARENA_TARGET_BANK_BYTES)
+        .clamp(ARENA_MIN_BANK_BYTES, ARENA_MAX_BANK_BYTES);
+    let max_bank_fit = ((total_budget - fb_bytes - min_slots_bytes) / 2) & !((4 << 20) - 1);
+    let mut bank_bytes = target_bank.min(max_bank_fit);
+    if bank_bytes < ARENA_MIN_BANK_BYTES {
+        return None;
+    }
+    let mut rem = total_budget - fb_bytes - bank_bytes * 2;
+    let mut regular_slots = min_regular;
+    rem = rem.saturating_sub(per_regular.saturating_mul(regular_slots as u64));
+    let mut jumbo_slots = if has_jumbo && per_jumbo > 0 {
+        let cap = ARENA_MAX_JUMBO_SLOTS.min(RING.saturating_sub(regular_slots + fb_slots));
+        let fit = (rem / per_jumbo) as usize;
+        let j = fit.min(cap).max(min_jumbo);
+        rem = rem.saturating_sub(per_jumbo.saturating_mul(j as u64));
+        j
+    } else {
+        0
+    };
+    let max_extra_reg = ARENA_MAX_REGULAR_SLOTS
+        .saturating_sub(regular_slots)
+        .min(RING.saturating_sub(regular_slots + jumbo_slots + fb_slots));
+    let extra_reg = ((rem / per_regular) as usize).min(max_extra_reg);
+    regular_slots += extra_reg;
+    rem = rem.saturating_sub(per_regular.saturating_mul(extra_reg as u64));
+    if custom_bank_bytes.is_none() && bank_bytes < ARENA_AUTO_MAX_BANK_BYTES && rem >= (8 << 20) {
+        let extra_bank = ((rem / 2) & !((4 << 20) - 1)).min(ARENA_AUTO_MAX_BANK_BYTES - bank_bytes);
+        bank_bytes += extra_bank;
+    }
+    // Keep invariant consistent even if `jumbo_slots` was capped.
+    if !has_jumbo {
+        jumbo_slots = 0;
+    }
+    Some(ArenaPoolPlan {
+        regular_slots,
+        jumbo_slots,
+        arena_bank_bytes: bank_bytes,
+        fb_large_slots: fb_large,
+        fb_small_slots: fb_small,
+    })
+}
+
+/// Whether the memory the arena frees is given back (`LARP_MESH_POOL_SAVE`, default on)
+/// instead of spent on more slow-path slots, as `arena_pool_plan` alone does.
+fn pool_save_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| arena_enabled_for(std::env::var("LARP_MESH_POOL_SAVE").ok().as_deref()))
+}
+
+/// Jumbo slots kept under `LARP_MESH_POOL_SAVE` (`LARP_MESH_ARENA_JUMBO`): they take nearly
+/// every slow-path draw, so their number bounds a batch.
+fn saved_jumbo_slots() -> usize {
+    std::env::var("LARP_MESH_ARENA_JUMBO")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| (JUMBO_SLOTS..=ARENA_MAX_JUMBO_SLOTS).contains(n))
+        .unwrap_or(ARENA_SAVED_JUMBO_SLOTS)
+}
+
+impl ArenaPoolPlan {
+    /// The same plan without the slots and bank bytes that only spend the freed memory.
+    fn saved(self, jumbo: usize, custom_bank_bytes: Option<u64>) -> Self {
+        Self {
+            regular_slots: self.regular_slots.min(MIN_FULL_SLOTS_SPLIT),
+            jumbo_slots: self.jumbo_slots.min(jumbo),
+            arena_bank_bytes: self.arena_bank_bytes.min(custom_bank_bytes.unwrap_or(ARENA_TARGET_BANK_BYTES)),
+            ..self
+        }
+    }
+}
+
+/// Plans the double-buffered linear arena bank size (in bytes) and fallback static
+/// `fast_ib_pool` slot counts within the exact `fast_budget` VRAM budget of the
+/// static split pool (`0` bank bytes when disabled or budget is too small).
+fn arena_plan(
+    fast_budget: u64,
+    compact_size: u64,
+    max_fast_slots: usize,
+    enabled: bool,
+) -> (u64, usize, usize) {
+    if !enabled || fast_budget < ARENA_MIN_BANK_BYTES * 2 || compact_size == 0 {
+        return (0, 0, 0);
+    }
+    let want_small = if compact_size >= (2 << 20) {
+        ARENA_FALLBACK_SMALL_SLOTS.min(max_fast_slots)
+    } else {
+        0
+    };
+    let want_large = ARENA_FALLBACK_LARGE_SLOTS.min(max_fast_slots.saturating_sub(want_small));
+    let fallback_bytes = FAST_SMALL_BYTES
+        .saturating_mul(want_small as u64)
+        .saturating_add(compact_size.saturating_mul(want_large as u64));
+    let (fb_small, fb_large, rem) = if fast_budget >= fallback_bytes + ARENA_MIN_BANK_BYTES * 2 {
+        (want_small, want_large, fast_budget - fallback_bytes)
+    } else {
+        (0, 0, fast_budget)
+    };
+    let bank_bytes = ((rem / 2) & !((4 << 20) - 1)).min(ARENA_MAX_BANK_BYTES);
+    if bank_bytes < ARENA_MIN_BANK_BYTES {
+        return (0, 0, 0);
+    }
+    (bank_bytes, fb_large, fb_small)
+}
+
+/// Trades unused `output` buffers on `indices_only` fast draws for a 2-tier
+/// fast-only pool (`fast_small` 512 KiB slots for direct draws + `fast_large`
+/// full-size slots for indirect draws) within the exact same VRAM budget
+/// (`<= RING` total slots, each tier `<= 64` for single-mask header init).
+/// Returns `(full_regular_slots, fast_large_slots, fast_small_slots)`.
 fn split_pool_counts(
     baseline_regular: usize,
     jumbo_slots: usize,
     output_bytes: u64,
     compact_size: u64,
     enabled: bool,
-) -> (usize, usize) {
+) -> (usize, usize, usize) {
     if !enabled
         || baseline_regular <= MIN_FULL_SLOTS_SPLIT
         || output_bytes == 0
         || compact_size == 0
     {
-        return (baseline_regular, 0);
+        return (baseline_regular, 0, 0);
     }
     let full = MIN_FULL_SLOTS_SPLIT;
-    let max_fast = RING.saturating_sub(full.saturating_add(jumbo_slots));
+    let max_fast_total = RING.saturating_sub(full.saturating_add(jumbo_slots));
     let baseline_bytes = mesh_pool_bytes(output_bytes, compact_size, baseline_regular);
     let full_bytes = mesh_pool_bytes(output_bytes, compact_size, full);
-    let per_fast = mesh_pool_bytes(0, compact_size, 1);
-    if per_fast == 0 || baseline_bytes <= full_bytes {
-        return (baseline_regular, 0);
+    let per_large = mesh_pool_bytes(0, compact_size, 1);
+    if per_large == 0 || baseline_bytes <= full_bytes {
+        return (baseline_regular, 0, 0);
     }
-    let fast = (((baseline_bytes - full_bytes) / per_fast) as usize).min(max_fast);
-    if fast > baseline_regular {
-        (full, fast)
+    let budget = baseline_bytes - full_bytes;
+    let small = if compact_size >= (2 << 20) && max_fast_total > 32 {
+        let small_target = FAST_SMALL_SLOTS.min(max_fast_total.saturating_sub(32));
+        let max_small_by_budget = (budget / FAST_SMALL_BYTES) as usize;
+        small_target.min(max_small_by_budget)
     } else {
-        (baseline_regular, 0)
+        0
+    };
+    let rem_budget = budget.saturating_sub(FAST_SMALL_BYTES.saturating_mul(small as u64));
+    let max_large = max_fast_total.saturating_sub(small).min(64);
+    let large = ((rem_budget / per_large) as usize).min(max_large);
+    if large + small > baseline_regular && large >= 16 {
+        (full, large, small)
+    } else {
+        (baseline_regular, 0, 0)
     }
 }
 
@@ -264,6 +553,9 @@ pub(crate) struct Slot {
     pub(crate) slot_map_va: u64,
     pub(crate) compact: ID3D12Resource,
     pub(crate) compact_va: u64,
+    pub(crate) compact_offset: u64,
+    pub(crate) compact_bytes: u64,
+    pub(crate) in_fast_pool: bool,
 }
 
 /// Shared host-side resources for emulated mesh shader execution.
@@ -272,18 +564,41 @@ pub(crate) struct Buffers {
     pub(crate) regular_slots: usize,
     pub(crate) jumbo_slots: usize,
     pub(crate) fast_only_slots: usize,
+    pub(crate) fast_small_slots: usize,
+    pub(crate) fast_ib_pool: Option<ID3D12Resource>,
+    pub(crate) fast_ib_pool_va: u64,
+    pub(crate) fast_large_pool_offset: u64,
+    /// Double-buffered GPU-allocated linear index arena (`LARP_MESH_ARENA`):
+    /// two independent banks let Batch K's Phase 1/2 `PREP_ARENA_BATCH` + mesh CS
+    /// overlap Batch K-1's Phase 3 rasterization while packing up to `ARENA_MAX_DRAWS`
+    /// compacted fast draws per batch instead of stalling after 49 fixed 4 MiB slots.
+    pub(crate) fast_arena: Option<[ID3D12Resource; 2]>,
+    pub(crate) fast_arena_va: [u64; 2],
+    pub(crate) fast_arena_bytes: u64,
+    pub(crate) fast_hdr: Option<[ID3D12Resource; 2]>,
+    pub(crate) fast_hdr_va: [u64; 2],
+    pub(crate) arena_dispatch: Option<[ID3D12Resource; 2]>,
+    pub(crate) arena_dispatch_va: [u64; 2],
     pub(crate) next: AtomicUsize,
     pub(crate) next_jumbo: AtomicUsize,
     pub(crate) next_fast: AtomicUsize,
+    pub(crate) next_fast_small: AtomicUsize,
     pub(crate) output_bytes: u64,
     pub(crate) jumbo_output_bytes: u64,
     pub(crate) compact_bytes: u64,
+    pub(crate) regular_compact_bytes: u64,
     pub(crate) prep_root: ID3D12RootSignature,
     pub(crate) prep_pso: ID3D12PipelineState,
     pub(crate) prep_fast_root: ID3D12RootSignature,
     pub(crate) prep_fast_pso: ID3D12PipelineState,
     pub(crate) prep_fast_batch_root: ID3D12RootSignature,
     pub(crate) prep_fast_batch_pso: ID3D12PipelineState,
+    pub(crate) init_fast_compact_root: ID3D12RootSignature,
+    pub(crate) init_fast_compact_pso: ID3D12PipelineState,
+    pub(crate) init_arena_root: ID3D12RootSignature,
+    pub(crate) init_arena_pso: ID3D12PipelineState,
+    pub(crate) prep_arena_root: ID3D12RootSignature,
+    pub(crate) prep_arena_pso: ID3D12PipelineState,
     /// Double-buffered 4 KiB (`RING * 64`) indirect-argument buffers for batched
     /// `single_fast` draws: ping-ponging across consecutive flushes lets Batch K's
     /// `PREP_FAST_BATCH` overlap Batch K-1's Phase 3 `ExecuteIndirect`.
@@ -348,6 +663,16 @@ impl Buffers {
         self.next_fast.fetch_add(stride, Ordering::Relaxed) % n
     }
 
+    /// Reserves a starting offset within the dedicated small fast slot pool.
+    pub(crate) fn reserve_fast_small_start(&self) -> usize {
+        let n = self.fast_small_slot_count();
+        if n == 0 {
+            return 0;
+        }
+        let stride = (n / 3).max(1);
+        self.next_fast_small.fetch_add(stride, Ordering::Relaxed) % n
+    }
+
     pub(crate) fn slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -364,8 +689,38 @@ impl Buffers {
         self.fast_only_slots
     }
 
-    pub(crate) fn fast_only_slot_base(&self) -> usize {
+    pub(crate) fn fast_small_slot_count(&self) -> usize {
+        self.fast_small_slots
+    }
+
+    pub(crate) fn fast_small_slot_base(&self) -> usize {
         self.regular_slots + self.jumbo_slots
+    }
+
+    pub(crate) fn fast_only_slot_base(&self) -> usize {
+        self.regular_slots + self.jumbo_slots + self.fast_small_slots
+    }
+
+    pub(crate) fn has_fast_pool(&self) -> bool {
+        self.fast_ib_pool.is_some() && (self.fast_only_slots > 0 || self.fast_small_slots > 0)
+    }
+
+    pub(crate) fn has_fast_arena(&self) -> bool {
+        self.fast_arena.is_some()
+            && self.fast_hdr.is_some()
+            && self.arena_dispatch.is_some()
+            && self.fast_arena_bytes >= ARENA_MIN_BANK_BYTES
+    }
+
+    pub(crate) fn fast_arena_max_indices(&self) -> u32 {
+        (self.fast_arena_bytes / 4).min(u64::from(u32::MAX)) as u32
+    }
+
+    pub(crate) fn fast_small_group_cap(&self, max_primitives: u32) -> u32 {
+        if self.fast_small_slots == 0 {
+            return 0;
+        }
+        fast_index_capacity(FAST_SMALL_BYTES, max_primitives, MAX_GROUP_CAP)
     }
 
     pub(crate) fn slot(&self, i: usize) -> &Slot {
@@ -403,8 +758,13 @@ impl Buffers {
         regular_cap < JUMBO_MIN_GROUPS && self.jumbo_group_cap(group_bytes) > regular_cap
     }
 
-    pub(crate) fn fast_group_cap(&self, info: &larp_shader::emit::MeshEmu) -> u32 {
-        fast_index_capacity(self.compact_bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
+    pub(crate) fn fast_group_cap_for(&self, info: &larp_shader::emit::MeshEmu, indices_only: bool) -> u32 {
+        let bytes = if indices_only {
+            self.compact_bytes
+        } else {
+            self.regular_compact_bytes
+        };
+        fast_index_capacity(bytes, info.max_primitives, self.group_cap(info.fast_group_bytes()))
     }
 
 }
@@ -574,6 +934,13 @@ fn apply_om(list: &crate::host::HostList, changes: &[OmChange]) {
 
 pub(crate) struct PendingMeshDraw {
     pub(crate) slot_index: usize,
+    /// When `Some(draw_idx)` (`0..ARENA_MAX_DRAWS`), this compacted `indices_only`
+    /// fast draw uses the double-buffered GPU-allocated linear index arena instead
+    /// of a fixed 4 MiB slot in `fast_ib_pool`.
+    pub(crate) arena_draw: Option<u16>,
+    /// Deterministic starting index in `fast_arena` for direct arena draws
+    /// (`direct_groups > 0`); indirect arena draws allocate dynamically in GPU `PREP_ARENA_BATCH`.
+    pub(crate) arena_direct_start: u32,
     /// Non-zero for direct `DispatchMesh` (skips `PREP_FAST` and `slot.indirect`);
     /// 0 for `single_fast` indirect mesh dispatches.
     pub(crate) direct_groups: u32,
@@ -596,6 +963,8 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) pre_om: Vec<OmChange>,
     /// Pipeline name recorded only when `LARP_D3D12_DRED=1` (`None` during normal play).
     pub(crate) dred_label: Option<String>,
+    /// Recorded only with `LARP_MESH_RASTER_PROBE=1`.
+    pub(crate) probe: Option<crate::mesh_probe::Draw>,
     /// A fast mesh draw (`LARP_MESH_FAST`): `cs_*` and `gfx_*` are the fast pipeline's, the
     /// compute pass also writes the index buffer at `slot.compact`, and the vertex shader runs
     /// the mesh program.
@@ -612,12 +981,18 @@ pub(crate) struct FastDraw {
     pub(crate) gfx_map_param: u32,
     pub(crate) indexed: bool,
     pub(crate) indices_only: bool,
+    pub(crate) compacted: bool,
 }
 
 impl PendingMeshDraw {
     #[inline]
     fn indices_only(&self) -> bool {
         self.fast.is_some_and(|f| f.indices_only)
+    }
+
+    #[inline]
+    fn compacted(&self) -> bool {
+        self.fast.is_some_and(|f| f.compacted)
     }
 }
 
@@ -762,7 +1137,8 @@ pub(crate) fn fast_index_capacity(bytes: u64, max_primitives: u32, cap: u32) -> 
     if stride == 0 {
         return 0;
     }
-    cap.min((bytes / stride).min(u64::from(u32::MAX) / stride) as u32)
+    let usable = bytes.saturating_sub(COMPACT_IB_OFFSET);
+    cap.min((usable / stride).min(u64::from(u32::MAX) / stride) as u32)
 }
 
 fn compact_fits(bytes: u64, groups: u32, max_primitives: u32) -> bool {
@@ -802,15 +1178,53 @@ pub(crate) fn flush_batch(
     let has_indirect = items.iter().any(|item| item.direct_groups == 0);
     let has_fast = items.iter().any(|item| item.fast.is_some());
     let has_multi = items.iter().any(|item| item.multi.is_some());
+    let has_arena = bufs.has_fast_arena() && items.iter().any(|item| item.arena_draw.is_some());
+    let has_arena_indirect = has_arena && items.iter().any(|item| item.arena_draw.is_some() && item.direct_groups == 0);
+    let mut arena_direct_total_indices = 0u32;
+    if has_arena {
+        for item in items {
+            if item.arena_draw.is_some() && item.direct_groups != 0 {
+                let end = item
+                    .arena_direct_start
+                    .saturating_add(item.direct_groups.saturating_mul(item.max_primitives).saturating_mul(3));
+                arena_direct_total_indices = arena_direct_total_indices.max(end);
+            }
+        }
+    }
+    let arena_bank = if has_arena { list.mesh_emu_next_arena_bank() } else { 0 };
     let use_compact = compact_enabled() && !has_fast && !has_multi && items.iter().all(|item| {
         let groups = if item.direct_groups == 0 { item.cap } else { item.direct_groups };
         compact_fits(bufs.compact_bytes, groups, item.max_primitives)
     });
+    let has_fast_pool_items = bufs.fast_ib_pool.is_some()
+        && items.iter().any(|item| item.arena_draw.is_none() && bufs.slot(item.slot_index).in_fast_pool);
+    let mut fast_small_init_mask = 0u64;
+    let mut fast_large_init_mask = 0u64;
+    let small_base = bufs.fast_small_slot_base();
+    let large_base = bufs.fast_only_slot_base();
+    if bufs.fast_ib_pool.is_some() {
+        for item in items {
+            if item.arena_draw.is_none() && item.compacted() && bufs.slot(item.slot_index).in_fast_pool {
+                if item.slot_index >= large_base {
+                    let bit = item.slot_index - large_base;
+                    if bit < 64 {
+                        fast_large_init_mask |= 1u64 << bit;
+                    }
+                } else if item.slot_index >= small_base {
+                    let bit = item.slot_index - small_base;
+                    if bit < 64 {
+                        fast_small_init_mask |= 1u64 << bit;
+                    }
+                }
+            }
+        }
+    }
+    let has_fast_compacted = (fast_small_init_mask | fast_large_init_mask) != 0;
 
-    // Phase 0 + 1: Transition `indirect` (and `slot_map` / `compact` when enabled) to UAV so Phase 1
-    // overlaps with the previous batch's graphics draws draining from `output`.
-    let mut pre_cs_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 4] =
-        [None; RING * 4];
+    // Phase 0 + 1: Transition `indirect` (and `slot_map` / `compact` / `fast_ib_pool` / arena headers)
+    // to UAV so Phase 1 overlaps with the previous batch's graphics draws draining from `output` / the other arena bank.
+    let mut pre_cs_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; BARRIER_CAP] =
+        [None; BARRIER_CAP];
     let mut n_pre_cs = 0usize;
     crate::cardzones::own(list, "mesh emulation prepare");
 
@@ -886,21 +1300,60 @@ pub(crate) fn flush_batch(
                 n_pre_cs += 1;
             }
         }
-    } else if has_indirect {
-        let mut to_ind_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2 + 1] =
-            [None; RING * 2 + 1];
+    } else if has_indirect || has_fast_compacted || has_arena {
+        let mut to_ind_uav: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; BARRIER_CAP] =
+            [None; BARRIER_CAP];
         let mut n_ind_uav = 0usize;
         let mut has_batch_single = false;
         let mut has_fallback_single = false;
         let can_batch_single = |item: &PendingMeshDraw| -> bool {
-            item.direct_groups == 0
+            item.arena_draw.is_none()
+                && item.direct_groups == 0
                 && item.multi.is_none()
                 && item.cap <= 0xFFFF
-                && item.max_primitives <= 0x3FF
+                && item.max_primitives <= 0x1FF
                 && item.slot_index < RING
         };
+        if has_arena {
+            if let Some(hdrs) = bufs.fast_hdr.as_ref() {
+                let hdr_before = list.mesh_emu_take_arena_hdr(arena_bank);
+                if hdr_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
+                    to_ind_uav[n_ind_uav] = Some((
+                        &hdrs[arena_bank],
+                        hdr_before,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                    n_ind_uav += 1;
+                }
+            }
+            if has_arena_indirect && let Some(disps) = bufs.arena_dispatch.as_ref() {
+                let disp_before = list.mesh_emu_take_arena_dispatch(arena_bank);
+                if disp_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
+                    to_ind_uav[n_ind_uav] = Some((
+                        &disps[arena_bank],
+                        disp_before,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                    n_ind_uav += 1;
+                }
+            }
+        }
+        if has_fast_compacted && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+            let pool_before = list.mesh_emu_take_fast_pool(true);
+            if pool_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_ind_uav < to_ind_uav.len() {
+                to_ind_uav[n_ind_uav] = Some((
+                    pool,
+                    pool_before,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                n_ind_uav += 1;
+            }
+        }
         for item in items {
-            if item.direct_groups != 0 {
+            if item.arena_draw.is_some() || item.direct_groups != 0 {
+                if item.direct_groups != 0 && (item.arena_draw.is_some() || item.slot_index >= small_base) {
+                    crate::mesh_meter::note_direct(item.direct_groups, item.max_primitives);
+                }
                 continue;
             }
             if can_batch_single(item) {
@@ -947,7 +1400,7 @@ pub(crate) fn flush_batch(
         // Flush any prior title compute/copy UAV writes into indirect args before
         // PREP reads `item.args_base` via root SRV, skipping the global UAV flush
         // on back-to-back ring-full mesh flushes where no title compute/copy ran.
-        let wait_title = if list.mesh_emu_take_title_args_dirty() {
+        let wait_title = if has_indirect && list.mesh_emu_take_title_args_dirty() {
             Wait::TitleArgs
         } else {
             Wait::None
@@ -955,12 +1408,163 @@ pub(crate) fn flush_batch(
         sync_point(list, &to_ind_uav[..n_ind_uav], wait_title, !use_compact);
 
         unsafe {
+            if has_arena {
+                const MAX_ARENA_CHUNK: usize = 26;
+                l.SetComputeRootSignature(&bufs.init_arena_root);
+                l.SetPipelineState(&bufs.init_arena_pso);
+                l.SetComputeRootUnorderedAccessView(1, bufs.fast_hdr_va[arena_bank]);
+                let mut init_consts = [0u32; 4 + MAX_ARENA_CHUNK * 2];
+                let mut direct_in_chunk = 0usize;
+                let mut wrote_cursor = false;
+                let flush_init = |l: &ID3D12GraphicsCommandList,
+                                  n: usize,
+                                  write_cursor: bool,
+                                  c: &mut [u32; 4 + MAX_ARENA_CHUNK * 2]| {
+                    c[0] = n as u32;
+                    c[1] = if write_cursor { bufs.fast_arena_max_indices() } else { 0 };
+                    c[2] = arena_direct_total_indices;
+                    c[3] = ARENA_CURSOR_OFFSET as u32;
+                    l.SetComputeRoot32BitConstants(0, (4 + n * 2) as u32, c.as_ptr().cast(), 0);
+                    l.Dispatch(1, 1, 1);
+                };
+                for item in items {
+                    let Some(draw_idx) = item.arena_draw else {
+                        continue;
+                    };
+                    if item.direct_groups == 0 {
+                        continue;
+                    }
+                    if direct_in_chunk == MAX_ARENA_CHUNK {
+                        let wc = has_arena_indirect && !wrote_cursor;
+                        flush_init(l, direct_in_chunk, wc, &mut init_consts);
+                        if wc {
+                            wrote_cursor = true;
+                        }
+                        direct_in_chunk = 0;
+                    }
+                    let init_tris = if item.compacted() {
+                        0u32
+                    } else {
+                        item.direct_groups.saturating_mul(item.max_primitives)
+                    };
+                    init_consts[4 + direct_in_chunk * 2] =
+                        (u32::from(draw_idx) & 0x1FF) | ((init_tris & 0x7F_FFFF) << 9);
+                    init_consts[4 + direct_in_chunk * 2 + 1] = item.arena_direct_start;
+                    direct_in_chunk += 1;
+                }
+                if direct_in_chunk > 0 || (has_arena_indirect && !wrote_cursor) {
+                    let wc = has_arena_indirect && !wrote_cursor;
+                    flush_init(l, direct_in_chunk, wc, &mut init_consts);
+                }
+
+                if has_arena_indirect {
+                    // Order `INIT_ARENA`'s cursor store before `PREP_ARENA_BATCH` atomics on `fast_hdr[arena_bank]`.
+                    if let Some(hdrs) = bufs.fast_hdr.as_ref() {
+                        sync_point(
+                            list,
+                            &[Some((
+                                &hdrs[arena_bank],
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            ))],
+                            Wait::None,
+                            true,
+                        );
+                    }
+                    l.SetComputeRootSignature(&bufs.prep_arena_root);
+                    l.SetPipelineState(&bufs.prep_arena_pso);
+                    l.SetComputeRootUnorderedAccessView(2, bufs.arena_dispatch_va[arena_bank]);
+                    l.SetComputeRootUnorderedAccessView(3, bufs.fast_hdr_va[arena_bank]);
+                    let mut prep_consts = [0u32; 4 + MAX_ARENA_CHUNK * 2];
+                    let max_arena_indices = bufs.fast_arena_max_indices();
+                    let mut prep_order = [0usize; ARENA_MAX_DRAWS];
+                    let mut n_prep_items = 0usize;
+                    for (i, item) in items.iter().enumerate() {
+                        if item.arena_draw.is_some()
+                            && item.direct_groups == 0
+                            && n_prep_items < ARENA_MAX_DRAWS
+                        {
+                            prep_order[n_prep_items] = i;
+                            n_prep_items += 1;
+                        }
+                    }
+                    if prep_group_enabled() {
+                        prep_order[..n_prep_items].sort_by_key(|&i| items[i].args_base);
+                    }
+                    let mut cur_base = 0u64;
+                    let mut count = 0usize;
+                    let flush_prep_arena = |l: &ID3D12GraphicsCommandList,
+                                            base: u64,
+                                            n: usize,
+                                            c: &mut [u32; 4 + MAX_ARENA_CHUNK * 2]| {
+                        if n == 0 {
+                            return;
+                        }
+                        c[0] = n as u32;
+                        c[1] = max_arena_indices;
+                        c[2] = ARENA_CURSOR_OFFSET as u32;
+                        c[3] = 0;
+                        l.SetComputeRoot32BitConstants(0, (4 + n * 2) as u32, c.as_ptr().cast(), 0);
+                        l.SetComputeRootShaderResourceView(1, base);
+                        l.Dispatch(1, 1, 1);
+                    };
+                    for &idx in &prep_order[..n_prep_items] {
+                        let item = &items[idx];
+                        let draw_idx = item.arena_draw.unwrap_or(0);
+                        if count > 0 && (item.args_base != cur_base || count == MAX_ARENA_CHUNK) {
+                            flush_prep_arena(l, cur_base, count, &mut prep_consts);
+                            count = 0;
+                        }
+                        cur_base = item.args_base;
+                        let order_preserving = u32::from(!item.compacted()) << 31;
+                        let packed = (u32::from(draw_idx) & 0x1FF)
+                            | ((item.max_primitives & 0x1FF) << 9)
+                            | ((item.cap.min(0x1FFF) & 0x1FFF) << 18)
+                            | order_preserving;
+                        prep_consts[4 + count * 2] = packed;
+                        prep_consts[4 + count * 2 + 1] = item.args_off;
+                        count += 1;
+                    }
+                    flush_prep_arena(l, cur_base, count, &mut prep_consts);
+                }
+            }
+            if has_fast_compacted {
+                l.SetComputeRootSignature(&bufs.init_fast_compact_root);
+                l.SetPipelineState(&bufs.init_fast_compact_pso);
+                l.SetComputeRootUnorderedAccessView(1, bufs.fast_ib_pool_va);
+                if fast_small_init_mask != 0 {
+                    let c: [u32; 4] = [
+                        fast_small_init_mask as u32,
+                        (fast_small_init_mask >> 32) as u32,
+                        0,
+                        FAST_SMALL_BYTES as u32,
+                    ];
+                    l.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    l.Dispatch(1, 1, 1);
+                }
+                if fast_large_init_mask != 0 {
+                    let c: [u32; 4] = [
+                        fast_large_init_mask as u32,
+                        (fast_large_init_mask >> 32) as u32,
+                        bufs.fast_large_pool_offset as u32,
+                        bufs.compact_bytes as u32,
+                    ];
+                    l.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+                    l.Dispatch(1, 1, 1);
+                }
+            }
             if has_batch_single {
                 l.SetComputeRootSignature(&bufs.prep_fast_batch_root);
                 l.SetPipelineState(&bufs.prep_fast_batch_pso);
                 l.SetComputeRootUnorderedAccessView(2, bufs.indirect_batch_va[batch_ind_bank]);
                 const MAX_BATCH: usize = 26;
                 let mut consts = [0u32; 4 + MAX_BATCH * 2];
+                let meter = crate::mesh_meter::meter();
+                if let Some(meter) = meter {
+                    l.SetComputeRootUnorderedAccessView(3, meter.counts_va);
+                    consts[1] = bufs.regular_slot_count() as u32;
+                    consts[2] = small_base as u32;
+                }
                 let mut prep_order = [0usize; RING];
                 let mut n_prep_items = 0usize;
                 for (i, item) in items.iter().enumerate() {
@@ -990,20 +1594,27 @@ pub(crate) fn flush_batch(
                         count = 0;
                     }
                     cur_base = item.args_base;
-                    let packed = (item.slot_index as u32 & 0x3F)
-                        | ((item.max_primitives & 0x3FF) << 6)
+                    let packed = (item.slot_index as u32 & 0x7F)
+                        | ((item.max_primitives & 0x1FF) << 7)
                         | ((item.cap & 0xFFFF) << 16);
                     consts[4 + count * 2] = packed;
                     consts[4 + count * 2 + 1] = item.args_off;
                     count += 1;
                 }
                 flush_prep(l, cur_base, count, &mut consts);
+                if let Some(meter) = meter {
+                    meter.copy_out(l);
+                }
             }
             if has_fallback_single {
                 l.SetComputeRootSignature(&bufs.prep_fast_root);
                 l.SetPipelineState(&bufs.prep_fast_pso);
                 for item in items {
-                    if item.direct_groups != 0 || item.multi.is_some() || can_batch_single(item) {
+                    if item.arena_draw.is_some()
+                        || item.direct_groups != 0
+                        || item.multi.is_some()
+                        || can_batch_single(item)
+                    {
                         continue;
                     }
                     let slot = bufs.slot(item.slot_index);
@@ -1061,6 +1672,45 @@ pub(crate) fn flush_batch(
             }
         }
 
+        if has_arena {
+            if let Some(hdrs) = bufs.fast_hdr.as_ref() && n_pre_cs < pre_cs_buf.len() {
+                // Order Phase 1 `INIT_ARENA`/`PREP_ARENA_BATCH` header writes before Phase 2 mesh CS atomics.
+                pre_cs_buf[n_pre_cs] = Some((
+                    &hdrs[arena_bank],
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ));
+                n_pre_cs += 1;
+            }
+            if has_arena_indirect && let Some(disps) = bufs.arena_dispatch.as_ref() && n_pre_cs < pre_cs_buf.len() {
+                pre_cs_buf[n_pre_cs] = Some((
+                    &disps[arena_bank],
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                ));
+                n_pre_cs += 1;
+            }
+            if let Some(arenas) = bufs.fast_arena.as_ref() {
+                let arena_before = list.mesh_emu_take_arena(arena_bank);
+                if arena_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
+                    pre_cs_buf[n_pre_cs] = Some((
+                        &arenas[arena_bank],
+                        arena_before,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    ));
+                    n_pre_cs += 1;
+                }
+            }
+        }
+        if has_fast_compacted && let Some(pool) = bufs.fast_ib_pool.as_ref() && n_pre_cs < pre_cs_buf.len() {
+            // Order Phase 1 `INIT_FAST_COMPACT` header writes before Phase 2 mesh CS atomics.
+            pre_cs_buf[n_pre_cs] = Some((
+                pool,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ));
+            n_pre_cs += 1;
+        }
         if has_batch_single && n_pre_cs < pre_cs_buf.len() {
             pre_cs_buf[n_pre_cs] = Some((
                 &bufs.indirect_batch[batch_ind_bank],
@@ -1070,11 +1720,11 @@ pub(crate) fn flush_batch(
             n_pre_cs += 1;
         }
         for item in items {
-            if item.direct_groups != 0 || can_batch_single(item) {
+            if item.arena_draw.is_some() || item.direct_groups != 0 || can_batch_single(item) {
                 continue;
             }
             let slot = bufs.slot(item.slot_index);
-            if n_pre_cs < RING * 4 {
+            if n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.indirect,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1082,7 +1732,7 @@ pub(crate) fn flush_batch(
                 ));
                 n_pre_cs += 1;
             }
-            if item.multi.is_some() && n_pre_cs < RING * 4 {
+            if item.multi.is_some() && n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.slot_map,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1095,11 +1745,22 @@ pub(crate) fn flush_batch(
 
     // Queue all batch slots' `output` (-> UAV) and emit ONE combined barrier before Phase 2.
     // `indices_only` fast draws never touch `slot.output` in CS or VS, so skip its barrier!
+    // Contiguous `fast_ib_pool` slots share ONE barrier instead of up to 116 per-slot barriers.
+    if has_fast_pool_items && !has_fast_compacted && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+        let pool_before = list.mesh_emu_take_fast_pool(false);
+        if pool_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
+            pre_cs_buf[n_pre_cs] = Some((pool, pool_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
+            n_pre_cs += 1;
+        }
+    }
     for item in items {
+        if item.arena_draw.is_some() {
+            continue;
+        }
         let slot = bufs.slot(item.slot_index);
         if !item.indices_only() {
             let out_before = list.mesh_emu_take_output(item.slot_index);
-            if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
+            if out_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((
                     &slot.output,
                     out_before,
@@ -1108,9 +1769,9 @@ pub(crate) fn flush_batch(
                 n_pre_cs += 1;
             }
         }
-        if item.fast.is_some() {
+        if item.fast.is_some() && !slot.in_fast_pool {
             let ib_before = list.mesh_emu_take_compact(item.slot_index, true);
-            if ib_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < RING * 4 {
+            if ib_before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS && n_pre_cs < pre_cs_buf.len() {
                 pre_cs_buf[n_pre_cs] = Some((&slot.compact, ib_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
                 n_pre_cs += 1;
             }
@@ -1126,8 +1787,8 @@ pub(crate) fn flush_batch(
     // dispatches in the batch are read-only on title memory and write disjoint
     // scratch slots; Phase 3 raster remains in exact title draw order).
     crate::cardzones::own(list, "mesh emulation compute");
-    let mut cs_order = [0usize; RING];
-    let n_cs_items = items.len().min(RING);
+    let mut cs_order = [0usize; MAX_BATCH_ITEMS];
+    let n_cs_items = items.len().min(MAX_BATCH_ITEMS);
     for i in 0..n_cs_items {
         cs_order[i] = i;
     }
@@ -1145,7 +1806,6 @@ pub(crate) fn flush_batch(
     unsafe {
         for &idx in &cs_order[..n_cs_items] {
             let item = &items[idx];
-            let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
             let same_pipeline = cur_cs_root == root_raw && cur_cs_pso == pso_raw;
@@ -1176,13 +1836,76 @@ pub(crate) fn flush_batch(
                     _ => l.SetComputeRootShaderResourceView(param, va),
                 }
             }
-            let out_uav_va = if item.indices_only() { bufs.dummy_uav_va } else { slot.output_va };
+            if let Some(draw_idx) = item.arena_draw {
+                let out_uav_va = bufs.fast_arena_va[arena_bank];
+                let output = (item.cs_uav_param, out_uav_va);
+                if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
+                    l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
+                }
+                if let Some(fast) = item.fast {
+                    let hdr_va = bufs.fast_hdr_va[arena_bank] + u64::from(draw_idx) * ARENA_HDR_STRIDE;
+                    l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, hdr_va);
+                }
+                let address = (item.cs_base_param, item.direct_base, item.cs_map_param, bufs.dummy_srv_va);
+                if update_mesh_root(&mut prev_cs_address, address, delta && same_pipeline) {
+                    if let Some(base_param) = item.cs_base_param {
+                        l.SetComputeRoot32BitConstant(base_param, item.direct_base, 0);
+                    }
+                    if let Some(map_param) = item.cs_map_param {
+                        l.SetComputeRootShaderResourceView(map_param, bufs.dummy_srv_va);
+                    }
+                }
+                prev_cs = Some(item);
+                if item.direct_groups != 0 {
+                    note_dred(list, || {
+                        format!(
+                            "mesh_emu cs arena direct draw={} bank={} g={} {}",
+                            draw_idx,
+                            arena_bank,
+                            item.direct_groups,
+                            item.dred_label.as_deref().unwrap_or("")
+                        )
+                    });
+                    l.Dispatch(item.direct_groups, 1, 1);
+                } else if let Some(disps) = bufs.arena_dispatch.as_ref() {
+                    note_dred(list, || {
+                        format!(
+                            "mesh_emu cs arena indirect draw={} bank={} {}",
+                            draw_idx,
+                            arena_bank,
+                            item.dred_label.as_deref().unwrap_or("")
+                        )
+                    });
+                    l.ExecuteIndirect(
+                        &bufs.dispatch_sig,
+                        1,
+                        &disps[arena_bank],
+                        u64::from(draw_idx) * ARENA_DISPATCH_STRIDE,
+                        None,
+                        0,
+                    );
+                }
+                continue;
+            }
+            let slot = bufs.slot(item.slot_index);
+            let out_uav_va = if item.compacted() {
+                slot.compact_va + COMPACT_IB_OFFSET
+            } else if item.indices_only() {
+                slot.compact_va
+            } else {
+                slot.output_va
+            };
             let output = (item.cs_uav_param, out_uav_va);
             if update_mesh_root(&mut prev_cs_output, output, delta && same_pipeline) {
                 l.SetComputeRootUnorderedAccessView(item.cs_uav_param, out_uav_va);
             }
             if let Some(fast) = item.fast {
-                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, slot.compact_va);
+                let ib_uav_va = if item.indices_only() && !item.compacted() {
+                    bufs.dummy_uav_va
+                } else {
+                    slot.compact_va
+                };
+                l.SetComputeRootUnorderedAccessView(fast.cs_ib_param, ib_uav_va);
             }
             let (cs_base, cs_map) = if item.multi.is_some() {
                 (larp_shader::emit::INDIRECT_SLOT_MAP_FLAG, slot.slot_map_va)
@@ -1223,7 +1946,7 @@ pub(crate) fn flush_batch(
                 let use_batch_ind = !use_compact
                     && item.multi.is_none()
                     && item.cap <= 0xFFFF
-                    && item.max_primitives <= 0x3FF
+                    && item.max_primitives <= 0x1FF
                     && item.slot_index < RING;
                 let (ind_res, ind_off) = if use_batch_ind {
                     (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DISPATCH_OFFSET)
@@ -1242,14 +1965,45 @@ pub(crate) fn flush_batch(
         }
     }
 
-    // Transition touched `output` slots from UAV -> NON_PIXEL_SHADER_RESOURCE and
-    // fast `compact` slots from UAV -> INDEX_BUFFER (no INDIRECT_ARGUMENT stall!) in ONE call.
-    let mut to_srv_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; RING * 2] =
-        [None; RING * 2];
+    // Transition touched `output` slots from UAV -> NON_PIXEL_SHADER_RESOURCE,
+    // double-buffered arena from UAV -> INDEX_BUFFER + header UAV -> INDIRECT_ARGUMENT,
+    // and fast `compact` slots / `fast_ib_pool` to read state in ONE call.
+    let mut to_srv_buf: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES)>; BARRIER_CAP] =
+        [None; BARRIER_CAP];
     let mut n_srv = 0usize;
+    if has_arena {
+        if let Some(arenas) = bufs.fast_arena.as_ref() && n_srv < to_srv_buf.len() {
+            to_srv_buf[n_srv] = Some((
+                &arenas[arena_bank],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            ));
+            n_srv += 1;
+        }
+        if let Some(hdrs) = bufs.fast_hdr.as_ref() && n_srv < to_srv_buf.len() {
+            to_srv_buf[n_srv] = Some((
+                &hdrs[arena_bank],
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ));
+            n_srv += 1;
+        }
+    }
+    if has_fast_pool_items && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+        let read_state = if has_fast_compacted {
+            COMPACT_READ_STATE
+        } else {
+            D3D12_RESOURCE_STATE_INDEX_BUFFER
+        };
+        to_srv_buf[n_srv] = Some((pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read_state));
+        n_srv += 1;
+    }
     for item in items {
+        if item.arena_draw.is_some() {
+            continue;
+        }
         let slot = bufs.slot(item.slot_index);
-        if !item.indices_only() && n_srv < RING * 2 {
+        if !item.indices_only() && n_srv < to_srv_buf.len() {
             to_srv_buf[n_srv] = Some((
                 &slot.output,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1257,7 +2011,7 @@ pub(crate) fn flush_batch(
             ));
             n_srv += 1;
         }
-        if item.fast.is_some() && n_srv < RING * 2 {
+        if item.fast.is_some() && !slot.in_fast_pool && n_srv < to_srv_buf.len() {
             to_srv_buf[n_srv] = Some((
                 &slot.compact,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -1331,11 +2085,13 @@ pub(crate) fn flush_batch(
 
     // Phase 3: All unpack-VS + PS graphics draws back-to-back.
     crate::cardzones::own(list, "mesh emulation raster");
+    let probe = crate::mesh_probe::Batch::begin(list, items.first().and_then(|item| item.probe.as_ref()));
     let mut cur_gfx_root = 0usize;
     let mut cur_gfx_pso = 0usize;
     let mut prev_gfx: Option<&PendingMeshDraw> = None;
     let mut prev_gfx_output = None;
     let mut prev_gfx_address = None;
+    let mut arena_ib_bound = false;
     let ib_bytes = (bufs.compact_bytes - COMPACT_IB_OFFSET) as u32;
     unsafe {
         l.IASetPrimitiveTopology(
@@ -1345,7 +2101,6 @@ pub(crate) fn flush_batch(
             if !item.pre_om.is_empty() {
                 apply_om(list, &item.pre_om);
             }
-            let slot = bufs.slot(item.slot_index);
             let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
             let pso_raw = windows::core::Interface::as_raw(&item.gfx_pso) as usize;
             let same_pipeline = cur_gfx_root == root_raw && cur_gfx_pso == pso_raw;
@@ -1381,6 +2136,48 @@ pub(crate) fn flush_batch(
                     }
                 }
             }
+            if let Some(draw_idx) = item.arena_draw {
+                let output = (item.gfx_srv_param, bufs.dummy_srv_va);
+                if update_mesh_root(&mut prev_gfx_output, output, delta && same_pipeline) {
+                    l.SetGraphicsRootShaderResourceView(item.gfx_srv_param, bufs.dummy_srv_va);
+                }
+                if let Some(fast) = item.fast {
+                    let address = (fast.gfx_base_param, item.direct_base, fast.gfx_map_param, bufs.dummy_srv_va);
+                    if update_mesh_root(&mut prev_gfx_address, address, delta && same_pipeline) {
+                        l.SetGraphicsRoot32BitConstant(fast.gfx_base_param, item.direct_base, 0);
+                        l.SetGraphicsRootShaderResourceView(fast.gfx_map_param, bufs.dummy_srv_va);
+                    }
+                }
+                prev_gfx = Some(item);
+                if skip_draw() || probe.as_ref().is_some_and(|probe| !probe.draw(list, item.probe.as_ref())) {
+                    continue;
+                }
+                if !arena_ib_bound {
+                    l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                        BufferLocation: bufs.fast_arena_va[arena_bank],
+                        SizeInBytes: bufs.fast_arena_bytes as u32,
+                        Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                    }));
+                    arena_ib_bound = true;
+                }
+                if let Some(hdrs) = bufs.fast_hdr.as_ref() {
+                    note_dred(list, || format!(
+                        "mesh fast arena draw={} bank={} {}",
+                        draw_idx, arena_bank,
+                        item.dred_label.as_deref().unwrap_or("")
+                    ));
+                    l.ExecuteIndirect(
+                        &bufs.draw_indexed_sig,
+                        1,
+                        &hdrs[arena_bank],
+                        u64::from(draw_idx) * ARENA_HDR_STRIDE,
+                        None,
+                        0,
+                    );
+                }
+                continue;
+            }
+            let slot = bufs.slot(item.slot_index);
             let out_srv_va = if item.indices_only() { bufs.dummy_srv_va } else { slot.output_va };
             let output = (item.gfx_srv_param, out_srv_va);
             if update_mesh_root(&mut prev_gfx_output, output, delta && same_pipeline) {
@@ -1401,41 +2198,65 @@ pub(crate) fn flush_batch(
                 prev_gfx_address = None;
             }
             prev_gfx = Some(item);
-            if skip_draw() {
+            if skip_draw() || probe.as_ref().is_some_and(|probe| !probe.draw(list, item.probe.as_ref())) {
                 continue;
             }
             if let Some(fast) = item.fast {
-                let groups = if item.direct_groups != 0 { item.direct_groups } else { item.cap };
-                if fast.indexed {
+                if fast.compacted {
+                    arena_ib_bound = false;
                     l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
-                        BufferLocation: slot.compact_va,
-                        SizeInBytes: groups * item.max_primitives * 12,
+                        BufferLocation: slot.compact_va + COMPACT_IB_OFFSET,
+                        SizeInBytes: slot.compact_bytes.saturating_sub(COMPACT_IB_OFFSET) as u32,
                         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
                     }));
-                }
-                note_dred(list, || format!(
-                    "mesh fast draw batched slot={} out={:#x} ib={:#x} groups={} indexed={} {}",
-                    item.slot_index, slot.output_va, slot.compact_va, item.direct_groups, fast.indexed,
-                    item.dred_label.as_deref().unwrap_or("")
-                ));
-                let use_batch_ind = !use_compact
-                    && item.direct_groups == 0
-                    && item.multi.is_none()
-                    && item.cap <= 0xFFFF
-                    && item.max_primitives <= 0x3FF
-                    && item.slot_index < RING;
-                let (ind_res, ind_draw_off) = if use_batch_ind {
-                    (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                    note_dred(list, || format!(
+                        "mesh fast compacted draw slot={} ib={:#x} off={} {}",
+                        item.slot_index, slot.compact_va, slot.compact_offset,
+                        item.dred_label.as_deref().unwrap_or("")
+                    ));
+                    l.ExecuteIndirect(
+                        &bufs.draw_indexed_sig,
+                        1,
+                        &slot.compact,
+                        slot.compact_offset,
+                        None,
+                        0,
+                    );
                 } else {
-                    (&slot.indirect, INDIRECT_DRAW_OFFSET)
-                };
-                match (item.direct_groups != 0, fast.indexed) {
-                    (true, true) => l.DrawIndexedInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0, 0),
-                    (true, false) => l.DrawInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0),
-                    (false, true) => l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, ind_res, ind_draw_off, None, 0),
-                    (false, false) => l.ExecuteIndirect(&bufs.draw_sig, 1, ind_res, ind_draw_off, None, 0),
+                    let groups = if item.direct_groups != 0 { item.direct_groups } else { item.cap };
+                    if fast.indexed {
+                        arena_ib_bound = false;
+                        l.IASetIndexBuffer(Some(&D3D12_INDEX_BUFFER_VIEW {
+                            BufferLocation: slot.compact_va,
+                            SizeInBytes: groups * item.max_primitives * 12,
+                            Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT,
+                        }));
+                    }
+                    note_dred(list, || format!(
+                        "mesh fast draw batched slot={} out={:#x} ib={:#x} groups={} indexed={} {}",
+                        item.slot_index, slot.output_va, slot.compact_va, item.direct_groups, fast.indexed,
+                        item.dred_label.as_deref().unwrap_or("")
+                    ));
+                    let use_batch_ind = !use_compact
+                        && item.direct_groups == 0
+                        && item.multi.is_none()
+                        && item.cap <= 0xFFFF
+                        && item.max_primitives <= 0x1FF
+                        && item.slot_index < RING;
+                    let (ind_res, ind_draw_off) = if use_batch_ind {
+                        (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
+                    } else {
+                        (&slot.indirect, INDIRECT_DRAW_OFFSET)
+                    };
+                    match (item.direct_groups != 0, fast.indexed) {
+                        (true, true) => l.DrawIndexedInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0, 0),
+                        (true, false) => l.DrawInstanced(item.direct_groups * item.max_primitives * 3, 1, 0, 0),
+                        (false, true) => l.ExecuteIndirect(&bufs.draw_indexed_sig, 1, ind_res, ind_draw_off, None, 0),
+                        (false, false) => l.ExecuteIndirect(&bufs.draw_sig, 1, ind_res, ind_draw_off, None, 0),
+                    }
                 }
             } else if use_compact {
+                arena_ib_bound = false;
                 note_dred(list, || {
                     format!(
                         "mesh_emu draw compact slot={} out={:#x} comp={:#x} {}",
@@ -1487,7 +2308,7 @@ pub(crate) fn flush_batch(
                 let use_batch_ind = !use_compact
                     && item.multi.is_none()
                     && item.cap <= 0xFFFF
-                    && item.max_primitives <= 0x3FF
+                    && item.max_primitives <= 0x1FF
                     && item.slot_index < RING;
                 let (ind_res, ind_draw_off) = if use_batch_ind {
                     (&bufs.indirect_batch[batch_ind_bank], (item.slot_index as u64) * 64 + INDIRECT_DRAW_OFFSET)
@@ -1504,6 +2325,12 @@ pub(crate) fn flush_batch(
                 );
             }
         }
+    }
+    if let Some(probe) = probe {
+        probe.end(list, items.last().and_then(|item| item.probe.as_ref()));
+    }
+    if has_arena_indirect && let Some(hdrs) = bufs.fast_hdr.as_ref() {
+        crate::mesh_guard::after_flush(l, &hdrs[arena_bank], arena_bank);
     }
     if !tail_om.is_empty() {
         apply_om(list, tail_om);
@@ -1598,8 +2425,8 @@ pub(crate) fn sync_release_to_compute(
     if items.is_empty() {
         return true;
     }
-    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 2] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 2];
+    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; BARRIER_CAP] =
+        [const { std::mem::MaybeUninit::uninit() }; BARRIER_CAP];
     let mut n = 0usize;
     for &(res, before) in items.iter().flatten() {
         let Some((sync_before, access_before)) = enhanced_state_mode(before, true, true) else {
@@ -1676,11 +2503,11 @@ fn enhanced_state_mode(
 /// [`sync_point`] as one enhanced `Barrier` (zero heap allocation); false if a state has no
 /// enhanced form here, for the legacy path to record instead.
 fn precise_barriers(list: &crate::host::HostList, items: &[SlotTransition], wait: Wait, vs_only: bool) -> bool {
-    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; RING * 4 + 2] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4 + 2];
+    let mut buffers: [std::mem::MaybeUninit<D3D12_BUFFER_BARRIER>; BARRIER_CAP] =
+        [const { std::mem::MaybeUninit::uninit() }; BARRIER_CAP];
     let mut n_buf = 0usize;
     for &(res, before, after) in items.iter().flatten() {
-        if before == after {
+        if before == after && before != D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
             continue;
         }
         let (Some((sync_before, access_before)), Some((sync_after, access_after))) =
@@ -1758,8 +2585,8 @@ fn transitions_opt(
     if items.is_empty() {
         return;
     }
-    let mut stack: [std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>; RING * 4] =
-        [const { std::mem::MaybeUninit::uninit() }; RING * 4];
+    let mut stack: [std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>; BARRIER_CAP] =
+        [const { std::mem::MaybeUninit::uninit() }; BARRIER_CAP];
     let mut count = 0usize;
     let flush = |stack: &[std::mem::MaybeUninit<D3D12_RESOURCE_BARRIER>], count: &mut usize| {
         if *count == 0 {
@@ -1777,6 +2604,21 @@ fn transitions_opt(
             continue;
         };
         if before == after {
+            if before == D3D12_RESOURCE_STATE_UNORDERED_ACCESS {
+                if count == RING * 4 {
+                    flush(&stack, &mut count);
+                }
+                stack[count].write(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(unsafe { std::mem::transmute_copy(res) }),
+                        }),
+                    },
+                });
+                count += 1;
+            }
             continue;
         }
         if count == RING * 4 {
@@ -1995,6 +2837,9 @@ cbuffer PrepFastBatchArgs : register(b0) {
 
 ByteAddressBuffer args_buf  : register(t0);
 RWByteAddressBuffer out_ind : register(u0);
+#ifdef METER
+RWByteAddressBuffer meter   : register(u1);
+#endif
 
 [numthreads(32, 1, 1)]
 void main(uint3 dtid : SV_DispatchThreadID) {
@@ -2007,8 +2852,8 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     }
     uint packed = ((i & 1u) == 0u) ? v.x : v.z;
     uint args_offset = ((i & 1u) == 0u) ? v.y : v.w;
-    uint slot_index = packed & 63u;
-    uint max_primitives = (packed >> 6u) & 1023u;
+    uint slot_index = packed & 127u;
+    uint max_primitives = (packed >> 7u) & 511u;
     uint group_cap = (packed >> 16u) & 65535u;
     uint gx = args_buf.Load(args_offset);
     uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
@@ -2016,6 +2861,218 @@ void main(uint3 dtid : SV_DispatchThreadID) {
     out_ind.Store3(base, uint3(emitted, 1u, 1u));
     out_ind.Store4(base + 16u, uint4(emitted * max_primitives * 3u, 1u, 0u, 0u));
     out_ind.Store(base + 32u, 0u);
+#ifdef METER
+    // `crate::mesh_meter`: header.y = first jumbo slot, header.z = first fast slot.
+    uint cls = (slot_index >= header.z) ? 0u : ((slot_index >= header.y) ? 2u : 1u);
+    uint at = cls * 80u;
+    uint seen;
+    if (gx == 0u) {
+        meter.InterlockedAdd(at + 76u, 1u, seen);
+        return;
+    }
+    uint need = (cls == 0u) ? min(gx, 65535u) * max_primitives * 12u : gx;
+    uint bucket = (cls == 0u)
+        ? ((need <= 1024u) ? 0u : min(firstbithigh(need - 1u) - 9u, 15u))
+        : min((min(gx, 65535u) * 16u - 1u) / max(group_cap, 1u), 15u);
+    meter.InterlockedAdd(at + bucket * 4u, 1u, seen);
+    meter.InterlockedAdd(at + 64u, 1u, seen);
+    meter.InterlockedMax(at + 68u, need, seen);
+    if (gx > group_cap) meter.InterlockedAdd(at + 72u, 1u, seen);
+#endif
+}
+"#;
+
+/// Single-dispatch Phase-1 initializer for up to 64 compacted `fast_ib_pool`
+/// slots: writes `D3D12_DRAW_INDEXED_ARGUMENTS {0, 1, 0, 0, 0}` at byte 0 of
+/// every slot whose bit is set in `(mask_lo, mask_hi)`. Uses only scalar bit
+/// shifts (zero dynamic root-constant array indexing) for RX 5500 XT safety.
+const INIT_FAST_COMPACT_SOURCE: &str = r#"
+cbuffer InitFastCompactArgs : register(b0) {
+    uint mask_lo;
+    uint mask_hi;
+    uint base_offset;
+    uint stride_bytes;
+};
+
+RWByteAddressBuffer pool : register(u0);
+
+[numthreads(64, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    uint i = dtid.x;
+    uint word = (i < 32u) ? mask_lo : mask_hi;
+    if (((word >> (i & 31u)) & 1u) == 0u) return;
+    uint off = base_offset + i * stride_bytes;
+    pool.Store4(off, uint4(0u, 1u, 0u, 0u));
+    pool.Store(off + 16u, 0u);
+}
+"#;
+
+/// Phase-1 initializer for the double-buffered linear arena (`fast_hdr[bank]`):
+/// optionally resets the 32-bit linear allocator cursor at `header.w` to `header.z`
+/// (`direct_total_indices`) and writes up to 26 direct compacted draw headers
+/// `D3D12_DRAW_INDEXED_ARGUMENTS {0, 1, start_idx, 0, 0}` at `draw_idx * 32`.
+/// Uses unrolled constant `items[k]` selection for RX 5500 XT driver safety.
+const INIT_ARENA_SOURCE: &str = r#"
+cbuffer InitArenaArgs : register(b0) {
+    uint4 header;
+    uint4 items[13];
+};
+
+RWByteAddressBuffer out_hdr : register(u0);
+
+[numthreads(32, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    uint i = dtid.x;
+    if (i == 0u && header.y != 0u) {
+        // `crate::mesh_guard`: what the bank's last batch asked for, of `header.y` indices.
+        uint asked = out_hdr.Load(header.w);
+        uint2 seen = out_hdr.Load2(header.w + 4u);
+        out_hdr.Store3(header.w, uint3(header.z, max(seen.x, asked), seen.y + (asked > header.y ? 1u : 0u)));
+    }
+    if (i >= header.x) return;
+    uint pair = i >> 1u;
+    uint4 v = items[0];
+    [unroll] for (uint k = 1u; k < 13u; ++k) {
+        v = (pair == k) ? items[k] : v;
+    }
+    uint packed_d  = ((i & 1u) == 0u) ? v.x : v.z;
+    uint start_idx = ((i & 1u) == 0u) ? v.y : v.w;
+    uint draw_idx  = packed_d & 511u;
+    uint init_idx  = (packed_d >> 9u) * 3u;
+    uint off = draw_idx * 32u;
+    out_hdr.Store4(off, uint4(init_idx, 1u, start_idx, 0u));
+    out_hdr.Store(off + 16u, 0u);
+}
+"#;
+
+/// Phase-1 GPU linear index allocator for up to 26 indirect compacted FastMesh draws
+/// sharing one `args_buf`: reads each draw's real `gx`, reserves its exact worst-case
+/// index slice `[start_idx, start_idx + emitted * max_primitives * 3)` from the
+/// shared linear arena cursor at `out_hdr[cursor_off]` via one atomic per dispatch
+/// (5-step `groupshared` prefix sum for `count > 1`, direct thread-0 fast path for
+/// `count == 1`), clamps `emitted` safely if the arena fills, and writes both
+/// `out_dispatch[draw_idx * 16]` (`DispatchArguments`) and `out_hdr[draw_idx * 32]`
+/// (`DrawIndexedArguments`).
+const PREP_ARENA_BATCH_SOURCE: &str = r#"
+cbuffer PrepArenaBatchArgs : register(b0) {
+    uint4 header;
+    uint4 items[13];
+};
+
+ByteAddressBuffer   args_buf     : register(t0);
+RWByteAddressBuffer out_dispatch : register(u0);
+RWByteAddressBuffer out_hdr      : register(u1);
+
+groupshared uint gs_need[32];
+groupshared uint gs_base;
+
+[numthreads(32, 1, 1)]
+void main(uint3 dtid : SV_DispatchThreadID) {
+    uint i = dtid.x;
+    uint count = header.x;
+    uint max_indices = header.y;
+    uint cursor_off = header.z;
+
+    if (count == 1u) {
+        if (i == 0u) {
+            uint packed = items[0].x;
+            uint args_offset = items[0].y;
+            uint draw_idx = packed & 511u;
+            uint max_primitives = (packed >> 9u) & 511u;
+            uint group_cap = (packed >> 18u) & 8191u;
+            uint order_preserving = packed >> 31u;
+            uint gx = args_buf.Load(args_offset);
+            uint emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+            uint stride = max_primitives * 3u;
+            uint need = emitted * stride;
+            uint start_idx = 0u;
+            if (need > 0u) {
+                if (out_hdr.Load(cursor_off) < max_indices) {
+                    uint old_val = 0u;
+                    out_hdr.InterlockedAdd(cursor_off, need, old_val);
+                    start_idx = old_val;
+                    if (start_idx >= max_indices) {
+                        emitted = 0u;
+                        start_idx = 0u;
+                    } else if (need > max_indices - start_idx) {
+                        emitted = (stride > 0u) ? ((max_indices - start_idx) / stride) : 0u;
+                        if (emitted == 0u) start_idx = 0u;
+                    }
+                } else {
+                    emitted = 0u;
+                }
+            }
+            uint init_count = (order_preserving != 0u) ? (emitted * stride) : 0u;
+            out_dispatch.Store3(draw_idx * 16u, uint3(emitted, 1u, 1u));
+            uint hoff = draw_idx * 32u;
+            out_hdr.Store4(hoff, uint4(init_count, 1u, start_idx, 0u));
+            out_hdr.Store(hoff + 16u, 0u);
+        }
+    } else {
+        uint draw_idx = 0u;
+        uint emitted = 0u;
+        uint stride = 0u;
+        uint need = 0u;
+        uint order_preserving = 0u;
+        if (i < count) {
+            uint pair = i >> 1u;
+            uint4 v = items[0];
+            [unroll] for (uint k = 1u; k < 13u; ++k) {
+                v = (pair == k) ? items[k] : v;
+            }
+            uint packed = ((i & 1u) == 0u) ? v.x : v.z;
+            uint args_offset = ((i & 1u) == 0u) ? v.y : v.w;
+            draw_idx = packed & 511u;
+            uint max_primitives = (packed >> 9u) & 511u;
+            uint group_cap = (packed >> 18u) & 8191u;
+            order_preserving = packed >> 31u;
+            uint gx = args_buf.Load(args_offset);
+            emitted = (gx > 0u && gx <= 65535u) ? min(gx, group_cap) : 0u;
+            stride = max_primitives * 3u;
+            need = emitted * stride;
+        }
+        gs_need[i] = need;
+        GroupMemoryBarrierWithGroupSync();
+
+        uint val = gs_need[i];
+        [unroll] for (uint s = 1u; s < 32u; s <<= 1u) {
+            uint add = (i >= s) ? gs_need[i - s] : 0u;
+            GroupMemoryBarrierWithGroupSync();
+            val += add;
+            gs_need[i] = val;
+            GroupMemoryBarrierWithGroupSync();
+        }
+        if (i == 0u) {
+            uint total = gs_need[31];
+            uint old_val = max_indices;
+            if (total > 0u && out_hdr.Load(cursor_off) < max_indices) {
+                out_hdr.InterlockedAdd(cursor_off, total, old_val);
+            }
+            gs_base = old_val;
+        }
+        GroupMemoryBarrierWithGroupSync();
+
+        if (i < count) {
+            uint rel = val - need;
+            uint start_idx = 0u;
+            if (need > 0u) {
+                if (gs_base >= max_indices || rel >= max_indices - gs_base) {
+                    emitted = 0u;
+                } else {
+                    start_idx = gs_base + rel;
+                    if (need > max_indices - start_idx) {
+                        emitted = (stride > 0u) ? ((max_indices - start_idx) / stride) : 0u;
+                        if (emitted == 0u) start_idx = 0u;
+                    }
+                }
+            }
+            uint init_count = (order_preserving != 0u) ? (emitted * stride) : 0u;
+            out_dispatch.Store3(draw_idx * 16u, uint3(emitted, 1u, 1u));
+            uint hoff = draw_idx * 32u;
+            out_hdr.Store4(hoff, uint4(init_count, 1u, start_idx, 0u));
+            out_hdr.Store(hoff + 16u, 0u);
+        }
+    }
 }
 "#;
 
@@ -2138,7 +3195,7 @@ fn mesh_ring_size(memory: u64) -> usize {
     {
         return custom;
     }
-    if memory != 0 && memory <= 8 << 30 { 32 } else { RING }
+    if memory != 0 && memory <= 8 << 30 { 32 } else { 64 }
 }
 
 fn mesh_pool_bytes(size: u64, compact_size: u64, slots: usize) -> u64 {
@@ -2156,6 +3213,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let custom_bytes = mesh_output_size_for(std::env::var("LARP_MESH_EMU_MB").ok().as_deref());
     let custom_compact = mesh_compact_size_for(std::env::var("LARP_MESH_COMPACT_MB").ok().as_deref());
     let wanted_jumbo = mesh_jumbo_size_for(std::env::var("LARP_MESH_EMU_JUMBO_MB").ok().as_deref());
+    let custom_arena_bank = arena_bank_size_for(std::env::var("LARP_MESH_ARENA_MB").ok().as_deref());
 
     let memory = mesh_memory_limit(h.adapter_memory(), h.video_memory_groups().map_or(0, |groups| groups[0][0]));
     let preferred_ring = mesh_ring_size(memory);
@@ -2170,11 +3228,16 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let fast = fast_enabled(h);
     let compact_on = compact_enabled();
     let split_on = fast && !compact_on && split_pool_enabled();
+    let want_arena = fast && !compact_on && fast_compact_enabled() && arena_enabled();
     let dummy_uav = h.uav_buffer_now(256)?;
     // SAFETY: live D3D12 buffer.
     let dummy_uav_va = unsafe { dummy_uav.GetGPUVirtualAddress() };
     let mut compact_size = preferred_compact_size_for(OUTPUT_FALLBACK_SIZES[0], compact_on, fast, memory, custom_compact);
+    let mut regular_compact_size = compact_size;
+    let mut planned_jumbo_slots = 0usize;
     let mut planned_fast_only = 0usize;
+    let mut planned_fast_small = 0usize;
+    let mut planned_arena_plan: Option<ArenaPoolPlan> = None;
     'sizes: for size in candidates {
         let preferred_compact = preferred_compact_size_for(size, compact_on, fast, memory, custom_compact);
         let compact_candidates: [u64; 2] = if fast && preferred_compact > COMPACT_FALLBACK_SIZES[0] {
@@ -2187,6 +3250,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         for &csize in &compact_candidates[..compact_n] {
             compact_size = csize;
             let has_jumbo_plan = wanted_jumbo.is_some_and(|j| j > size);
+            let jumbo_bytes_plan = wanted_jumbo.unwrap_or(size);
             let regular_target = match wanted_jumbo {
                 Some(j) if j > size => regular_slots_for_jumbo(
                     preferred_ring,
@@ -2202,18 +3266,70 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                 .into_iter()
                 .take(if regular_target == fallback_count { 1 } else { 2 })
             {
-                let (count, fast_count) = split_pool_counts(
-                    baseline_count,
-                    if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
-                    size,
-                    compact_size,
-                    split_on,
-                );
-                let planned_bytes = mesh_pool_bytes(size, compact_size, count)
-                    .saturating_add(mesh_pool_bytes(0, compact_size, fast_count));
+                let baseline_total_bytes = mesh_pool_bytes(size, compact_size, baseline_count)
+                    .saturating_add(if has_jumbo_plan {
+                        mesh_pool_bytes(jumbo_bytes_plan, jumbo_compact_size, JUMBO_SLOTS)
+                    } else {
+                        0
+                    });
+                let arena_rebalance = if split_on && want_arena {
+                    arena_pool_plan(
+                        baseline_total_bytes,
+                        size,
+                        64 << 10,
+                        compact_size,
+                        jumbo_bytes_plan,
+                        jumbo_compact_size,
+                        has_jumbo_plan,
+                        custom_arena_bank,
+                        true,
+                    )
+                    .map(|plan| if pool_save_enabled() { plan.saved(saved_jumbo_slots(), custom_arena_bank) } else { plan })
+                } else {
+                    None
+                };
+                let (count, jumbo_target, reg_csize, fast_count, small_count, planned_bytes) =
+                    if let Some(plan) = arena_rebalance {
+                        let bytes = mesh_pool_bytes(size, 64 << 10, plan.regular_slots)
+                            .saturating_add(mesh_pool_bytes(
+                                jumbo_bytes_plan,
+                                jumbo_compact_size,
+                                plan.jumbo_slots,
+                            ))
+                            .saturating_add(plan.arena_bank_bytes.saturating_mul(2))
+                            .saturating_add(mesh_pool_bytes(0, compact_size, plan.fb_large_slots))
+                            .saturating_add(FAST_SMALL_BYTES.saturating_mul(plan.fb_small_slots as u64));
+                        (
+                            plan.regular_slots,
+                            plan.jumbo_slots,
+                            64 << 10,
+                            plan.fb_large_slots,
+                            plan.fb_small_slots,
+                            bytes,
+                        )
+                    } else {
+                        let (count, fast_count, small_count) = split_pool_counts(
+                            baseline_count,
+                            if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
+                            size,
+                            compact_size,
+                            split_on,
+                        );
+                        let bytes = mesh_pool_bytes(size, compact_size, count)
+                            .saturating_add(mesh_pool_bytes(0, compact_size, fast_count))
+                            .saturating_add(FAST_SMALL_BYTES.saturating_mul(small_count as u64));
+                        (
+                            count,
+                            if has_jumbo_plan { JUMBO_SLOTS } else { 0 },
+                            compact_size,
+                            fast_count,
+                            small_count,
+                            bytes,
+                        )
+                    };
                 let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
                 if planned_bytes > allowance {
-                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, fast_only = fast_count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
+                    tracing::warn!(output_mb = size >> 20, compact_mb = compact_size >> 20, ring = count, jumbo = jumbo_target, fast_only = fast_count, fast_small = small_count, "mesh emulation scratch exceeds memory allowance; trying a smaller pool");
                     continue;
                 }
                 let mut made = Vec::with_capacity(count);
@@ -2231,7 +3347,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                         ok = false;
                         break;
                     };
-                    let Some(compact) = h.uav_buffer_now(compact_size) else {
+                    let Some(compact) = h.uav_buffer_now(reg_csize) else {
                         ok = false;
                         break;
                     };
@@ -2254,10 +3370,17 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                         slot_map_va,
                         compact,
                         compact_va,
+                        compact_offset: 0,
+                        compact_bytes: reg_csize,
+                        in_fast_pool: false,
                     });
                 }
                 if ok && made.len() == count {
+                    regular_compact_size = reg_csize;
+                    planned_jumbo_slots = jumbo_target;
                     planned_fast_only = fast_count;
+                    planned_fast_small = small_count;
+                    planned_arena_plan = arena_rebalance;
                     chosen = Some((size, made));
                     break 'sizes;
                 }
@@ -2274,16 +3397,18 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let jumbo_compact_size = if compact_on { compact_size } else { 64 << 10 };
     if let Some(jbytes) = wanted_jumbo
         && jbytes > output_bytes
-        && regular_slots + JUMBO_SLOTS <= RING
+        && planned_jumbo_slots > 0
+        && regular_slots + planned_jumbo_slots <= RING
     {
         let allowance = if memory == 0 { 2 << 30 } else { memory / 4 };
-        let total_with_jumbo = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+        let total_with_jumbo = mesh_pool_bytes(output_bytes, regular_compact_size, regular_slots)
             .saturating_add(mesh_pool_bytes(0, compact_size, planned_fast_only))
-            .saturating_add(mesh_pool_bytes(jbytes, jumbo_compact_size, JUMBO_SLOTS));
+            .saturating_add(FAST_SMALL_BYTES.saturating_mul(planned_fast_small as u64))
+            .saturating_add(planned_arena_plan.map_or(0, |p| p.arena_bank_bytes.saturating_mul(2)))
+            .saturating_add(mesh_pool_bytes(jbytes, jumbo_compact_size, planned_jumbo_slots));
         if total_with_jumbo <= allowance {
-            let mut jumbo = Vec::with_capacity(JUMBO_SLOTS);
-            let mut ok = true;
-            for offset in 0..JUMBO_SLOTS {
+            let mut jumbo = Vec::with_capacity(planned_jumbo_slots);
+            for offset in 0..planned_jumbo_slots {
                 let idx = regular_slots + offset;
                 let (Some(output), Some(indirect), Some(slot_map), Some(compact)) = (
                     h.uav_buffer_now(jbytes),
@@ -2291,7 +3416,6 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4),
                     h.uav_buffer_now(jumbo_compact_size),
                 ) else {
-                    ok = false;
                     break;
                 };
                 // SAFETY: valid GPU buffers.
@@ -2313,51 +3437,133 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
                     slot_map_va,
                     compact,
                     compact_va,
+                    compact_offset: 0,
+                    compact_bytes: jumbo_compact_size,
+                    in_fast_pool: false,
                 });
             }
-            if ok && jumbo.len() == JUMBO_SLOTS {
+            if !jumbo.is_empty() {
                 slots.extend(jumbo);
                 jumbo_output_bytes = jbytes;
             }
         }
     }
     let jumbo_slots = slots.len() - regular_slots;
-    let fast_only_target = planned_fast_only.min(RING.saturating_sub(slots.len()));
-    let mut fast_only_slots = 0usize;
-    if fast_only_target > 0 {
-        let base_idx = slots.len();
-        let mut fast_pool = Vec::with_capacity(fast_only_target);
-        for offset in 0..fast_only_target {
-            let idx = base_idx + offset;
-            let (Some(indirect), Some(slot_map), Some(compact)) = (
-                h.uav_buffer_now(64),
-                h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4),
-                h.uav_buffer_now(compact_size),
-            ) else {
-                break;
-            };
-            // SAFETY: valid GPU buffers.
-            let (indirect_va, slot_map_va, compact_va) = unsafe {
-                (
-                    indirect.GetGPUVirtualAddress(),
-                    slot_map.GetGPUVirtualAddress(),
-                    compact.GetGPUVirtualAddress(),
-                )
-            };
-            fast_pool.push(Slot {
-                index: idx,
-                output: dummy_uav.clone(),
-                output_va: dummy_uav_va,
-                indirect,
-                indirect_va,
-                slot_map,
-                slot_map_va,
-                compact,
-                compact_va,
-            });
+    let avail_fast = RING.saturating_sub(slots.len());
+    let mut fast_small_target = planned_fast_small.min(avail_fast).min(64);
+    let mut fast_only_target = planned_fast_only
+        .min(avail_fast.saturating_sub(fast_small_target))
+        .min(64);
+    let (planned_arena_bank, arena_fb_large, arena_fb_small) = if let Some(plan) = planned_arena_plan {
+        (plan.arena_bank_bytes, plan.fb_large_slots.min(avail_fast), plan.fb_small_slots.min(avail_fast))
+    } else {
+        let fast_budget = FAST_SMALL_BYTES
+            .saturating_mul(fast_small_target as u64)
+            .saturating_add(compact_size.saturating_mul(fast_only_target as u64));
+        arena_plan(fast_budget, compact_size, avail_fast, want_arena)
+    };
+    let mut fast_arena: Option<[ID3D12Resource; 2]> = None;
+    let mut fast_arena_va = [0u64; 2];
+    let mut fast_arena_bytes = 0u64;
+    let mut fast_hdr: Option<[ID3D12Resource; 2]> = None;
+    let mut fast_hdr_va = [0u64; 2];
+    let mut arena_dispatch: Option<[ID3D12Resource; 2]> = None;
+    let mut arena_dispatch_va = [0u64; 2];
+    if planned_arena_bank >= ARENA_MIN_BANK_BYTES {
+        if let (Some(a0), Some(a1), Some(h0), Some(h1), Some(d0), Some(d1)) = (
+            h.uav_buffer_now(planned_arena_bank),
+            h.uav_buffer_now(planned_arena_bank),
+            h.uav_buffer_now(ARENA_HDR_BYTES),
+            h.uav_buffer_now(ARENA_HDR_BYTES),
+            h.uav_buffer_now(ARENA_DISPATCH_BYTES),
+            h.uav_buffer_now(ARENA_DISPATCH_BYTES),
+        ) {
+            // SAFETY: live D3D12 buffers.
+            unsafe {
+                fast_arena_va = [a0.GetGPUVirtualAddress(), a1.GetGPUVirtualAddress()];
+                fast_hdr_va = [h0.GetGPUVirtualAddress(), h1.GetGPUVirtualAddress()];
+                arena_dispatch_va = [d0.GetGPUVirtualAddress(), d1.GetGPUVirtualAddress()];
+            }
+            fast_arena = Some([a0, a1]);
+            fast_hdr = Some([h0, h1]);
+            arena_dispatch = Some([d0, d1]);
+            fast_arena_bytes = planned_arena_bank;
+            crate::mesh_guard::create(h, (planned_arena_bank / 4) as u32);
+            fast_small_target = arena_fb_small;
+            fast_only_target = arena_fb_large;
         }
-        fast_only_slots = fast_pool.len();
-        slots.extend(fast_pool);
+    }
+    let mut fast_small_slots = 0usize;
+    let mut fast_only_slots = 0usize;
+    let mut fast_ib_pool: Option<ID3D12Resource> = None;
+    let mut fast_ib_pool_va = 0u64;
+    let mut fast_large_pool_offset = 0u64;
+    if fast_small_target + fast_only_target > 0 {
+        let small_bytes = FAST_SMALL_BYTES.saturating_mul(fast_small_target as u64);
+        let large_bytes = compact_size.saturating_mul(fast_only_target as u64);
+        let pool_bytes = small_bytes.saturating_add(large_bytes);
+        if let Some(pool) = h.uav_buffer_now(pool_bytes) {
+            // SAFETY: live D3D12 buffer.
+            let pool_va = unsafe { pool.GetGPUVirtualAddress() };
+            let base_idx = slots.len();
+            let mut small_pool = Vec::with_capacity(fast_small_target);
+            for offset in 0..fast_small_target {
+                let idx = base_idx + offset;
+                let byte_off = FAST_SMALL_BYTES.saturating_mul(offset as u64);
+                small_pool.push(Slot {
+                    index: idx,
+                    output: dummy_uav.clone(),
+                    output_va: dummy_uav_va,
+                    indirect: dummy_uav.clone(),
+                    indirect_va: dummy_uav_va,
+                    slot_map: dummy_uav.clone(),
+                    slot_map_va: dummy_uav_va,
+                    compact: pool.clone(),
+                    compact_va: pool_va + byte_off,
+                    compact_offset: byte_off,
+                    compact_bytes: FAST_SMALL_BYTES,
+                    in_fast_pool: true,
+                });
+            }
+            fast_small_slots = small_pool.len();
+            slots.extend(small_pool);
+
+            let large_base_idx = slots.len();
+            let mut large_pool = Vec::with_capacity(fast_only_target);
+            for offset in 0..fast_only_target {
+                let idx = large_base_idx + offset;
+                let (Some(indirect), Some(slot_map)) = (
+                    h.uav_buffer_now(64),
+                    h.uav_buffer_now(u64::from(MAX_GROUP_CAP) * 4),
+                ) else {
+                    break;
+                };
+                // SAFETY: valid GPU buffers.
+                let (indirect_va, slot_map_va) = unsafe {
+                    (indirect.GetGPUVirtualAddress(), slot_map.GetGPUVirtualAddress())
+                };
+                let byte_off = small_bytes + compact_size.saturating_mul(offset as u64);
+                large_pool.push(Slot {
+                    index: idx,
+                    output: dummy_uav.clone(),
+                    output_va: dummy_uav_va,
+                    indirect,
+                    indirect_va,
+                    slot_map,
+                    slot_map_va,
+                    compact: pool.clone(),
+                    compact_va: pool_va + byte_off,
+                    compact_offset: byte_off,
+                    compact_bytes: compact_size,
+                    in_fast_pool: true,
+                });
+            }
+            fast_only_slots = large_pool.len();
+            slots.extend(large_pool);
+            fast_ib_pool = Some(pool);
+            fast_ib_pool_va = pool_va;
+            fast_large_pool_offset = small_bytes;
+        }
     }
     if output_bytes < custom_bytes.unwrap_or(8 << 20) && jumbo_slots == 0 {
         tracing::warn!(output_mb = output_bytes >> 20, "mesh emulation scratch capacity reduced; large draws may be clipped");
@@ -2365,7 +3571,10 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
 
     let (prep_root, prep_pso) = create_prep_pipeline(&h.device)?;
     let (prep_fast_root, prep_fast_pso) = create_prep_fast_pipeline(&h.device)?;
-    let (prep_fast_batch_root, prep_fast_batch_pso) = create_prep_fast_batch_pipeline(&h.device)?;
+    let (prep_fast_batch_root, prep_fast_batch_pso) = create_prep_fast_batch_pipeline(&h.device, crate::mesh_meter::create(h))?;
+    let (init_fast_compact_root, init_fast_compact_pso) = create_init_fast_compact_pipeline(&h.device)?;
+    let (init_arena_root, init_arena_pso) = create_init_arena_pipeline(&h.device)?;
+    let (prep_arena_root, prep_arena_pso) = create_prep_arena_batch_pipeline(&h.device)?;
     let indirect_batch_0 = h.uav_buffer_now((RING as u64) * 64)?;
     let indirect_batch_1 = h.uav_buffer_now((RING as u64) * 64)?;
     // SAFETY: live D3D12 buffers.
@@ -2389,14 +3598,19 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         .map(|(i, s)| s.output_va.saturating_add(if i < regular_slots { output_bytes } else { jumbo_output_bytes }))
         .max()
         .unwrap_or(0);
-    let total_pool_bytes = mesh_pool_bytes(output_bytes, compact_size, regular_slots)
+    let total_pool_bytes = mesh_pool_bytes(output_bytes, regular_compact_size, regular_slots)
         .saturating_add(mesh_pool_bytes(jumbo_output_bytes, jumbo_compact_size, jumbo_slots))
-        .saturating_add(mesh_pool_bytes(0, compact_size, fast_only_slots));
+        .saturating_add(mesh_pool_bytes(0, compact_size, fast_only_slots))
+        .saturating_add(FAST_SMALL_BYTES.saturating_mul(fast_small_slots as u64))
+        .saturating_add(fast_arena_bytes.saturating_mul(2));
     tracing::info!(
         output_mb = output_bytes >> 20,
         jumbo_mb = if jumbo_slots > 0 { jumbo_output_bytes >> 20 } else { 0 },
         jumbo_slots,
         fast_only_slots,
+        fast_small_slots,
+        arena_bank_mb = fast_arena_bytes >> 20,
+        arena_max_draws = if fast_arena_bytes > 0 { ARENA_MAX_DRAWS } else { 0 },
         compact_kb = compact_size >> 10,
         ring = regular_slots,
         total_slots = slots.len(),
@@ -2405,6 +3619,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         batch = batch_enabled(),
         batch_limit = batch_limit(),
         compact = compact_enabled(),
+        fast_compact = fast_compact_enabled(),
         root_delta = root_delta_enabled(),
         fast,
         out_va_range = format_args!("{out_va_min:#x}..{out_va_max:#x}"),
@@ -2416,18 +3631,37 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         regular_slots,
         jumbo_slots,
         fast_only_slots,
+        fast_small_slots,
+        fast_ib_pool,
+        fast_ib_pool_va,
+        fast_large_pool_offset,
+        fast_arena,
+        fast_arena_va,
+        fast_arena_bytes,
+        fast_hdr,
+        fast_hdr_va,
+        arena_dispatch,
+        arena_dispatch_va,
         next: AtomicUsize::new(0),
         next_jumbo: AtomicUsize::new(0),
         next_fast: AtomicUsize::new(0),
+        next_fast_small: AtomicUsize::new(0),
         output_bytes,
         jumbo_output_bytes,
         compact_bytes: compact_size,
+        regular_compact_bytes: regular_compact_size,
         prep_root,
         prep_pso,
         prep_fast_root,
         prep_fast_pso,
         prep_fast_batch_root,
         prep_fast_batch_pso,
+        init_fast_compact_root,
+        init_fast_compact_pso,
+        init_arena_root,
+        init_arena_pso,
+        prep_arena_root,
+        prep_arena_pso,
         indirect_batch,
         indirect_batch_va,
         prep_compact_root,
@@ -2582,6 +3816,7 @@ fn create_prep_fast_pipeline(
 
 fn create_prep_fast_batch_pipeline(
     device: &ID3D12Device,
+    meter: bool,
 ) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
     let params = [
         D3D12_ROOT_PARAMETER {
@@ -2615,9 +3850,20 @@ fn create_prep_fast_batch_pipeline(
             },
             ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
         },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 1,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
     ];
     let root_desc = D3D12_ROOT_SIGNATURE_DESC {
-        NumParameters: params.len() as u32,
+        // The meter's buffer is the last parameter, there only when it is on.
+        NumParameters: params.len() as u32 - u32::from(!meter),
         pParameters: params.as_ptr(),
         ..Default::default()
     };
@@ -2640,6 +3886,10 @@ fn create_prep_fast_batch_pipeline(
         )
     };
     let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let defines = [
+        D3D_SHADER_MACRO { Name: s!("METER"), Definition: s!("1") },
+        D3D_SHADER_MACRO::default(),
+    ];
     let mut code = None;
     let mut compile_err = None;
     unsafe {
@@ -2647,7 +3897,7 @@ fn create_prep_fast_batch_pipeline(
             PREP_FAST_BATCH_SOURCE.as_ptr().cast(),
             PREP_FAST_BATCH_SOURCE.len(),
             s!("mesh_emu_prep_fast_batch"),
-            None,
+            meter.then_some(defines.as_ptr()),
             None,
             s!("main"),
             s!("cs_5_1"),
@@ -2997,6 +4247,272 @@ fn create_prep_pipeline(
     Some((root, pso))
 }
 
+fn create_init_fast_compact_pipeline(
+    device: &ID3D12Device,
+) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 4,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut sig_blob = None;
+    let mut err_blob = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut err_blob),
+        )
+        .ok()?;
+    }
+    let sig_blob = sig_blob?;
+    let sig_slice = unsafe {
+        std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        )
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut code = None;
+    let mut compile_err = None;
+    unsafe {
+        D3DCompile(
+            INIT_FAST_COMPACT_SOURCE.as_ptr().cast(),
+            INIT_FAST_COMPACT_SOURCE.len(),
+            s!("mesh_emu_init_fast_compact"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut compile_err),
+        )
+        .ok()?;
+    }
+    let code = code?;
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { code.GetBufferPointer() },
+            BytecodeLength: unsafe { code.GetBufferSize() },
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.ok()?;
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    Some((root, pso))
+}
+
+fn create_init_arena_pipeline(
+    device: &ID3D12Device,
+) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 56,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut sig_blob = None;
+    let mut err_blob = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut err_blob),
+        )
+        .ok()?;
+    }
+    let sig_blob = sig_blob?;
+    let sig_slice = unsafe {
+        std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        )
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut code = None;
+    let mut compile_err = None;
+    unsafe {
+        D3DCompile(
+            INIT_ARENA_SOURCE.as_ptr().cast(),
+            INIT_ARENA_SOURCE.len(),
+            s!("mesh_emu_init_arena"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut compile_err),
+        )
+        .ok()?;
+    }
+    let code = code?;
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { code.GetBufferPointer() },
+            BytecodeLength: unsafe { code.GetBufferSize() },
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.ok()?;
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    Some((root, pso))
+}
+
+fn create_prep_arena_batch_pipeline(
+    device: &ID3D12Device,
+) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let params = [
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Constants: D3D12_ROOT_CONSTANTS {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                    Num32BitValues: 56,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_SRV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 0,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+        D3D12_ROOT_PARAMETER {
+            ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+            Anonymous: D3D12_ROOT_PARAMETER_0 {
+                Descriptor: D3D12_ROOT_DESCRIPTOR {
+                    ShaderRegister: 1,
+                    RegisterSpace: 0,
+                },
+            },
+            ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+        },
+    ];
+    let root_desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: params.len() as u32,
+        pParameters: params.as_ptr(),
+        ..Default::default()
+    };
+    let mut sig_blob = None;
+    let mut err_blob = None;
+    unsafe {
+        D3D12SerializeRootSignature(
+            &root_desc,
+            D3D_ROOT_SIGNATURE_VERSION_1_0,
+            &mut sig_blob,
+            Some(&mut err_blob),
+        )
+        .ok()?;
+    }
+    let sig_blob = sig_blob?;
+    let sig_slice = unsafe {
+        std::slice::from_raw_parts(
+            sig_blob.GetBufferPointer().cast::<u8>(),
+            sig_blob.GetBufferSize(),
+        )
+    };
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, sig_slice) }.ok()?;
+    let mut code = None;
+    let mut compile_err = None;
+    unsafe {
+        D3DCompile(
+            PREP_ARENA_BATCH_SOURCE.as_ptr().cast(),
+            PREP_ARENA_BATCH_SOURCE.len(),
+            s!("mesh_emu_prep_arena_batch"),
+            None,
+            None,
+            s!("main"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut code,
+            Some(&mut compile_err),
+        )
+        .ok()?;
+    }
+    let code = code?;
+    let pso_desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+        pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+        CS: D3D12_SHADER_BYTECODE {
+            pShaderBytecode: unsafe { code.GetBufferPointer() },
+            BytecodeLength: unsafe { code.GetBufferSize() },
+        },
+        ..Default::default()
+    };
+    let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&pso_desc) }.ok()?;
+    let _ = std::mem::ManuallyDrop::into_inner(pso_desc.pRootSignature);
+    Some((root, pso))
+}
+
 fn create_command_signature(
     device: &ID3D12Device,
     arg_type: D3D12_INDIRECT_ARGUMENT_TYPE,
@@ -3130,7 +4646,7 @@ mod tests {
         unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
             .expect("D3D12CreateDevice failed");
         let device = device.expect("D3D12 device");
-        let (root, pso) = create_prep_fast_batch_pipeline(&device).expect("PREP_FAST_BATCH pipeline");
+        let (root, pso) = create_prep_fast_batch_pipeline(&device, false).expect("PREP_FAST_BATCH pipeline");
         const ARGS_BYTES: u64 = 8 << 20;
         const OUT_BYTES: u64 = 64 * 64;
         const ITEMS: usize = 26;
@@ -3182,7 +4698,7 @@ mod tests {
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
         let list: ID3D12GraphicsCommandList =
             unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap() };
-        let packed = |k: usize| (k as u32 & 0x3F) | ((MAX_PRIMS & 0x3FF) << 6) | ((CAP & 0xFFFF) << 16);
+        let packed = |k: usize| (k as u32 & 0x7F) | ((MAX_PRIMS & 0x1FF) << 7) | ((CAP & 0xFFFF) << 16);
         unsafe {
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
@@ -3230,11 +4746,17 @@ mod tests {
     #[test]
     #[ignore = "requires a D3D12 device"]
     fn prep_fast_batch_writes_every_item_of_a_full_dispatch() {
+        check_prep_fast_batch(false);
+        check_prep_fast_batch(true);
+    }
+
+    /// With `meter`, also what `crate::mesh_meter` counts.
+    fn check_prep_fast_batch(meter: bool) {
         let mut device: Option<ID3D12Device> = None;
         unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
             .expect("D3D12CreateDevice failed");
         let device = device.expect("D3D12 device");
-        let (root, pso) = create_prep_fast_batch_pipeline(&device).expect("PREP_FAST_BATCH pipeline");
+        let (root, pso) = create_prep_fast_batch_pipeline(&device, meter).expect("PREP_FAST_BATCH pipeline");
         const MAX_BATCH: usize = 26;
         const ARGS_BYTES: u64 = 8 << 20;
         const OUT_BYTES: u64 = 64 * 64;
@@ -3319,7 +4841,10 @@ mod tests {
             .iter()
             .map(|_| buffer(D3D12_HEAP_TYPE_DEFAULT, OUT_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST))
             .collect();
-        let readback = buffer(D3D12_HEAP_TYPE_READBACK, cases.len() as u64 * OUT_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let counts = buffer(D3D12_HEAP_TYPE_DEFAULT, crate::mesh_meter::BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
+        const FIRST_JUMBO: u32 = 8;
+        const FIRST_FAST: u32 = 12;
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, (cases.len() as u64 + 1) * OUT_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
         let alloc: ID3D12CommandAllocator =
             unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
         let list: ID3D12GraphicsCommandList =
@@ -3332,14 +4857,19 @@ mod tests {
         unsafe {
             list.SetComputeRootSignature(&root);
             list.SetPipelineState(&pso);
+            if meter {
+                list.SetComputeRootUnorderedAccessView(3, counts.GetGPUVirtualAddress());
+            }
             for (case, out) in cases.iter().zip(&outs) {
                 list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
                 list.SetComputeRootShaderResourceView(1, case.base);
                 for chunk in (0..case.slots.len()).collect::<Vec<_>>().chunks(MAX_BATCH) {
                     let mut c = [0u32; 4 + MAX_BATCH * 2];
                     c[0] = chunk.len() as u32;
+                    c[1] = FIRST_JUMBO;
+                    c[2] = FIRST_FAST;
                     for (n, &k) in chunk.iter().enumerate() {
-                        c[4 + n * 2] = (case.slots[k] & 0x3F) | ((MAX_PRIMS & 0x3FF) << 6) | ((CAP & 0xFFFF) << 16);
+                        c[4 + n * 2] = (case.slots[k] & 0x7F) | ((MAX_PRIMS & 0x1FF) << 7) | ((CAP & 0xFFFF) << 16);
                         c[4 + n * 2 + 1] = case.offsets[k];
                     }
                     list.SetComputeRoot32BitConstants(0, (4 + chunk.len() * 2) as u32, c.as_ptr().cast(), 0);
@@ -3352,6 +4882,10 @@ mod tests {
         for (i, out) in outs.iter().enumerate() {
             transition(&list, out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
             unsafe { list.CopyBufferRegion(&readback, i as u64 * OUT_BYTES, out, 0, OUT_BYTES) };
+        }
+        if meter {
+            transition(&list, &counts, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            unsafe { list.CopyBufferRegion(&readback, cases.len() as u64 * OUT_BYTES, &counts, 0, crate::mesh_meter::BYTES) };
         }
         unsafe { list.Close().unwrap() };
         let queue: ID3D12CommandQueue = unsafe {
@@ -3373,7 +4907,7 @@ mod tests {
         }
         let mut data = std::ptr::null_mut();
         unsafe { readback.Map(0, None, Some(&mut data)).unwrap() };
-        let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), (cases.len() as u64 * OUT_BYTES / 4) as usize) };
+        let words = unsafe { std::slice::from_raw_parts(data.cast::<u32>(), ((cases.len() as u64 + 1) * OUT_BYTES / 4) as usize) };
         let mut wrong = Vec::new();
         for (i, case) in cases.iter().enumerate() {
             for slot in 0..64u32 {
@@ -3391,6 +4925,28 @@ mod tests {
                     wrong.push(format!("case {i} slot {slot}: got {got:?}, want {want:?}"));
                 }
             }
+        }
+        if meter {
+            let mut want = [0u32; crate::mesh_meter::BYTES as usize / 4];
+            for case in &cases {
+                for (&slot, &off) in case.slots.iter().zip(&case.offsets) {
+                    let g = groups_at((case.base - args_va) as u32 + off);
+                    let class = if slot >= FIRST_FAST { 0 } else if slot >= FIRST_JUMBO { 2 } else { 1 };
+                    let (need, bucket) = if class == 0 {
+                        let bytes = g.min(65535) * MAX_PRIMS * 12;
+                        (bytes, crate::mesh_meter::bucket(u64::from(bytes)))
+                    } else {
+                        (g, (((g.min(65535) * 16 - 1) / CAP) as usize).min(15))
+                    };
+                    let w = &mut want[class * 20..][..20];
+                    w[bucket] += 1;
+                    w[16] += 1;
+                    w[17] = w[17].max(need);
+                    w[18] += u32::from(g > CAP);
+                }
+            }
+            let at = cases.len() * OUT_BYTES as usize / 4;
+            assert_eq!(&words[at..at + want.len()], &want[..], "mesh_meter totals");
         }
         assert!(wrong.is_empty(), "{} PREP_FAST_BATCH slots wrong:\n{}", wrong.len(), wrong.join("\n"));
     }
@@ -3430,7 +4986,7 @@ mod tests {
                 }
             }
         }
-        for (value, expected) in [(None, 64), (Some("0"), 64), (Some("1"), 1), (Some("16"), 16), (Some("64"), 64), (Some("65"), 64)] {
+        for (value, expected) in [(None, RING), (Some("0"), RING), (Some("1"), 1), (Some("16"), 16), (Some("64"), 64), (Some("128"), 128), (Some("129"), RING)] {
             assert_eq!(batch_limit_for(value), expected);
         }
         for (value, expected) in [(None, None), (Some("1"), None), (Some("2"), Some(2 << 20)), (Some("4"), Some(4 << 20)), (Some("8"), Some(8 << 20)), (Some("1024"), Some(1024 << 20)), (Some("1025"), None)] {
@@ -3472,8 +5028,8 @@ mod tests {
         assert_eq!(fast_index_capacity(65536, 0, 4096), 0);
         assert_eq!(fast_index_capacity(65536, 64, 128), 85);
         assert_eq!(fast_index_capacity(2 << 20, 64, 128), 128);
-        assert_eq!(fast_index_capacity(128 * 12, 1, 128), 128);
-        assert_eq!(fast_index_capacity(128 * 12 - 1, 1, 128), 127);
+        assert_eq!(fast_index_capacity(COMPACT_IB_OFFSET + 128 * 12, 1, 128), 128);
+        assert_eq!(fast_index_capacity(COMPACT_IB_OFFSET + 128 * 12 - 1, 1, 128), 127);
     }
 
     #[test]
@@ -3543,36 +5099,60 @@ mod tests {
         assert!(!split_pool_enabled_for(Some("0")));
         assert!(!split_pool_enabled_for(Some("off")));
         assert!(!split_pool_enabled_for(Some("FALSE")));
+        assert!(fast_compact_enabled_for(None));
+        assert!(fast_compact_enabled_for(Some("1")));
+        assert!(!fast_compact_enabled_for(Some("0")));
+        assert!(!fast_compact_enabled_for(Some("off")));
 
         // 4/4/40 + 4x12 MiB jumbo on 8 GB RDNA 1:
         // unsplit = 34 regular + 4 jumbo = 38 slots (325 MiB)
-        // split   = 8 full + 4 jumbo + 51 fast-only = 63 slots (<= 64, <= 325 MiB)
+        // split   = 8 full + 4 jumbo + 24 small fast (256 KiB) + 49 large fast (4 MiB) = 85 slots (<= 128, <= 325 MiB)
         let baseline_40 = regular_slots_for_jumbo(40, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
-        let (full, fast) = split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
-        assert_eq!((full, fast), (8, 51));
-        assert!(full + JUMBO_SLOTS + fast <= RING);
+        let (full, large, small) = split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
+        assert_eq!((full, large, small), (8, 49, 24));
+        assert!(full + JUMBO_SLOTS + large + small <= RING);
         let unsplit_bytes = mesh_pool_bytes(4 << 20, 4 << 20, baseline_40)
             + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
         let split_bytes = mesh_pool_bytes(4 << 20, 4 << 20, full)
             + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS)
-            + mesh_pool_bytes(0, 4 << 20, fast);
+            + mesh_pool_bytes(0, 4 << 20, large)
+            + FAST_SMALL_BYTES * small as u64;
         assert!(split_bytes <= unsplit_bytes, "split {split_bytes} > unsplit {unsplit_bytes}");
 
-        // 4/4/32 + 4x12 MiB jumbo default 8 GB config: 8 full + 4 jumbo + 39 fast-only = 51 slots.
+        // 4/4/32 + 4x12 MiB jumbo default 8 GB config: 8 full + 4 jumbo + 24 small + 37 large = 73 slots.
         let baseline_32 = regular_slots_for_jumbo(32, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
-        let (full32, fast32) = split_pool_counts(baseline_32, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
-        assert_eq!((full32, fast32), (8, 39));
-        assert!(full32 + JUMBO_SLOTS + fast32 <= RING);
+        let (full32, large32, small32) = split_pool_counts(baseline_32, JUMBO_SLOTS, 4 << 20, 4 << 20, true);
+        assert_eq!((full32, large32, small32), (8, 37, 24));
+        assert!(full32 + JUMBO_SLOTS + large32 + small32 <= RING);
         assert!(
-            mesh_pool_bytes(4 << 20, 4 << 20, full32) + mesh_pool_bytes(0, 4 << 20, fast32)
+            mesh_pool_bytes(4 << 20, 4 << 20, full32)
+                + mesh_pool_bytes(0, 4 << 20, large32)
+                + FAST_SMALL_BYTES * small32 as u64
                 <= mesh_pool_bytes(4 << 20, 4 << 20, baseline_32)
         );
 
-        // 16 GB card already at 60 regular + 4 jumbo = 64: stays unsplit so pure-fast keeps 60 slots.
-        assert_eq!(split_pool_counts(60, JUMBO_SLOTS, 8 << 20, 6 << 20, true), (60, 0));
-
         // Disabled split pool leaves baseline untouched.
-        assert_eq!(split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, false), (baseline_40, 0));
+        assert_eq!(split_pool_counts(baseline_40, JUMBO_SLOTS, 4 << 20, 4 << 20, false), (baseline_40, 0, 0));
+
+        // Verify INIT_FAST_COMPACT_SOURCE compiles cleanly with FXC cs_5_1.
+        let mut code = None;
+        let mut err = None;
+        let hr = unsafe {
+            D3DCompile(
+                INIT_FAST_COMPACT_SOURCE.as_ptr().cast(),
+                INIT_FAST_COMPACT_SOURCE.len(),
+                s!("mesh_emu_init_fast_compact"),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut err),
+            )
+        };
+        assert!(hr.is_ok() && code.is_some(), "INIT_FAST_COMPACT HLSL failed to compile: {hr:?}");
     }
 
     /// End-to-end V100 GPU test with `LARP_D3D12_DEBUG=1`:
@@ -3942,5 +5522,501 @@ mod tests {
         unsafe { readback.Unmap(0, None) };
         eprintln!("mesh E2E: 128 nonempty draws, indirect argument/readback assertions, compact={compact}: PASSED!");
 
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn init_fast_compact_initializes_masked_slots_only_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let (root, pso) = create_init_fast_compact_pipeline(&device).expect("INIT_FAST_COMPACT pipeline");
+        const SLOTS: usize = 64;
+        const STRIDE: u64 = 64;
+        const POOL_BYTES: u64 = SLOTS as u64 * STRIDE;
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        let buffer = |kind: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let mut buf: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut buf,
+                    )
+                    .expect("CreateCommittedResource failed");
+            }
+            buf.unwrap()
+        };
+        let fill = buffer(D3D12_HEAP_TYPE_UPLOAD, POOL_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            fill.Map(0, None, Some(&mut p)).unwrap();
+            std::slice::from_raw_parts_mut(p.cast::<u32>(), (POOL_BYTES / 4) as usize).fill(SENTINEL);
+            fill.Unmap(0, None);
+        }
+        let pool = buffer(D3D12_HEAP_TYPE_DEFAULT, POOL_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        let readback = buffer(D3D12_HEAP_TYPE_READBACK, POOL_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let alloc: ID3D12CommandAllocator =
+            unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
+        let list: ID3D12GraphicsCommandList =
+            unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap() };
+        let mask: u64 = (1u64 << 0) | (1u64 << 17) | (1u64 << 31) | (1u64 << 32) | (1u64 << 47) | (1u64 << 63);
+        unsafe {
+            list.CopyBufferRegion(&pool, 0, &fill, 0, POOL_BYTES);
+            transition(&list, &pool, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(1, pool.GetGPUVirtualAddress());
+            let c: [u32; 4] = [mask as u32, (mask >> 32) as u32, 0, STRIDE as u32];
+            list.SetComputeRoot32BitConstants(0, 4, c.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            transition(&list, &pool, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(&readback, 0, &pool, 0, POOL_BYTES);
+            list.Close().unwrap();
+        }
+        let queue: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap()
+        };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&fence, 1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().expect("INIT_FAST_COMPACT device removed");
+                assert!(std::time::Instant::now() < deadline, "INIT_FAST_COMPACT GPU timeout");
+                std::thread::yield_now();
+            }
+        }
+        let mut p = std::ptr::null_mut();
+        unsafe { readback.Map(0, None, Some(&mut p)).unwrap() };
+        let words = unsafe { std::slice::from_raw_parts(p.cast::<u32>(), (POOL_BYTES / 4) as usize) };
+        for i in 0..SLOTS {
+            let base = i * (STRIDE as usize / 4);
+            if (mask & (1u64 << i)) != 0 {
+                assert_eq!(&words[base..base + 5], &[0, 1, 0, 0, 0], "masked slot {i} header mismatch");
+                assert_eq!(words[base + 5], SENTINEL, "masked slot {i} overwrote past header");
+            } else {
+                assert_eq!(&words[base..base + 5], &[SENTINEL; 5], "unmasked slot {i} was modified");
+            }
+        }
+        unsafe { readback.Unmap(0, None) };
+    }
+
+    #[test]
+    fn arena_plan_matches_vram_budget_and_disables_cleanly() {
+        // RX 5500 XT 8 GB baseline fast budget: 24 * 256 KiB + 49 * 4 MiB = 202 MiB.
+        let rx5500_budget = 24 * (256 << 10) + 49 * (4 << 20);
+        let (bank, fb_large, fb_small) = arena_plan(rx5500_budget, 4 << 20, 116, true);
+        assert_eq!(bank, 96 << 20, "expected 2x96 MiB double-buffered arena on 8 GB card");
+        assert_eq!(fb_large, ARENA_FALLBACK_LARGE_SLOTS);
+        assert_eq!(fb_small, ARENA_FALLBACK_SMALL_SLOTS);
+        let used = bank * 2 + fb_large as u64 * (4 << 20) + fb_small as u64 * FAST_SMALL_BYTES;
+        assert!(used <= rx5500_budget, "arena + fallback must not exceed baseline VRAM budget");
+
+        // Disabled switch or tiny budget returns 0.
+        assert_eq!(arena_plan(rx5500_budget, 4 << 20, 116, false), (0, 0, 0));
+        assert_eq!(arena_plan(24 << 20, 4 << 20, 116, true), (0, 0, 0));
+        assert!(arena_enabled_for(None));
+        assert!(arena_enabled_for(Some("1")));
+        assert!(!arena_enabled_for(Some("0")));
+        assert!(!arena_enabled_for(Some("off")));
+    }
+
+    #[test]
+    fn arena_pool_plan_expands_jumbo_and_regular_within_vram_budget() {
+        // RX 5500 XT 8 GB (4/4/40 + 12 MiB jumbo): baseline budget is 34 regular (8 MiB) + 4 jumbo (12 MiB) = ~321 MiB.
+        let baseline_40 = regular_slots_for_jumbo(40, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        let budget_40 = mesh_pool_bytes(4 << 20, 4 << 20, baseline_40)
+            + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
+        let plan = arena_pool_plan(
+            budget_40,
+            4 << 20,
+            64 << 10,
+            4 << 20,
+            12 << 20,
+            64 << 10,
+            true,
+            None,
+            true,
+        )
+        .expect("expected arena pool rebalance on 8 GB 4/4/40");
+        assert_eq!(plan.arena_bank_bytes, ARENA_TARGET_BANK_BYTES);
+        assert!(plan.regular_slots >= ARENA_MIN_REGULAR_SLOTS);
+        assert_eq!(plan.jumbo_slots, 16, "expected 4x jumbo slot expansion (4 -> 16)");
+        assert_eq!(plan.fb_large_slots, ARENA_FALLBACK_LARGE_SLOTS);
+        assert!(plan.regular_slots + plan.jumbo_slots + plan.fb_large_slots + plan.fb_small_slots <= RING);
+        let used_40 = mesh_pool_bytes(4 << 20, 64 << 10, plan.regular_slots)
+            + mesh_pool_bytes(12 << 20, 64 << 10, plan.jumbo_slots)
+            + plan.arena_bank_bytes * 2
+            + mesh_pool_bytes(0, 4 << 20, plan.fb_large_slots);
+        assert!(used_40 <= budget_40, "rebalanced pool {used_40} exceeds baseline budget {budget_40}");
+
+        // Default 8 GB (4/4/32 + 12 MiB jumbo): expands jumbo from 4 -> >=12 within budget.
+        let baseline_32 = regular_slots_for_jumbo(32, 4 << 20, 4 << 20, 12 << 20, 64 << 10);
+        let budget_32 = mesh_pool_bytes(4 << 20, 4 << 20, baseline_32)
+            + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
+        let plan_32 = arena_pool_plan(
+            budget_32,
+            4 << 20,
+            64 << 10,
+            4 << 20,
+            12 << 20,
+            64 << 10,
+            true,
+            None,
+            true,
+        )
+        .expect("expected arena pool rebalance on 8 GB 4/4/32");
+        assert!(plan_32.jumbo_slots >= 12);
+        assert!(plan_32.regular_slots >= ARENA_MIN_REGULAR_SLOTS);
+
+        // No-jumbo mode expands regular_slots cleanly.
+        let plan_no_jumbo = arena_pool_plan(
+            budget_40,
+            4 << 20,
+            64 << 10,
+            4 << 20,
+            4 << 20,
+            64 << 10,
+            false,
+            None,
+            true,
+        )
+        .expect("expected arena pool rebalance without jumbo");
+        assert_eq!(plan_no_jumbo.jumbo_slots, 0);
+        assert_eq!(plan_no_jumbo.regular_slots, ARENA_MAX_REGULAR_SLOTS);
+
+        // Disabled returns None; custom arena bank size parses cleanly.
+        assert!(arena_pool_plan(budget_40, 4 << 20, 64 << 10, 4 << 20, 12 << 20, 64 << 10, true, None, false).is_none());
+        assert_eq!(arena_bank_size_for(Some("48")), Some(48 << 20));
+        assert_eq!(arena_bank_size_for(Some("8")), None);
+        assert_eq!(arena_bank_size_for(Some("256")), None);
+    }
+
+    #[test]
+    fn saved_pool_gives_the_freed_memory_back() {
+        let plan = |jumbo: u64| {
+            let budget = mesh_pool_bytes(4 << 20, 4 << 20, 34) + mesh_pool_bytes(12 << 20, 64 << 10, JUMBO_SLOTS);
+            arena_pool_plan(budget, 4 << 20, 64 << 10, 4 << 20, jumbo, 64 << 10, true, None, true).unwrap()
+        };
+        let full = plan(8 << 20);
+        let saved = full.saved(ARENA_SAVED_JUMBO_SLOTS, None);
+        assert_eq!((saved.regular_slots, saved.jumbo_slots, saved.arena_bank_bytes), (8, 8, 32 << 20));
+        assert_eq!(saved.fb_large_slots, full.fb_large_slots);
+        let bytes = mesh_pool_bytes(4 << 20, 64 << 10, saved.regular_slots)
+            + mesh_pool_bytes(8 << 20, 64 << 10, saved.jumbo_slots)
+            + saved.arena_bank_bytes * 2
+            + mesh_pool_bytes(0, 4 << 20, saved.fb_large_slots);
+        assert!(bytes < 175 << 20, "{} MiB", bytes >> 20);
+        // The largest slow-path draw measured is 133 groups of 25,088 bytes.
+        assert!(bounded_group_cap(8 << 20, 25_088, MAX_GROUP_CAP) >= 2 * 133);
+    }
+
+    #[test]
+    fn init_and_prep_arena_hlsl_compile() {
+        for (name, src) in [
+            ("mesh_emu_init_arena", INIT_ARENA_SOURCE),
+            ("mesh_emu_prep_arena_batch", PREP_ARENA_BATCH_SOURCE),
+        ] {
+            let mut code = None;
+            let mut err = None;
+            let cname = std::ffi::CString::new(name).unwrap();
+            let hr = unsafe {
+                D3DCompile(
+                    src.as_ptr().cast(),
+                    src.len(),
+                    windows::core::PCSTR(cname.as_ptr().cast()),
+                    None,
+                    None,
+                    s!("main"),
+                    s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    Some(&mut err),
+                )
+            };
+            if hr.is_err() {
+                let msg = err.map(|b| unsafe {
+                    std::str::from_utf8(std::slice::from_raw_parts(
+                        b.GetBufferPointer().cast::<u8>(),
+                        b.GetBufferSize(),
+                    ))
+                    .unwrap_or("")
+                    .to_string()
+                });
+                panic!("{name} FXC compile failed: {hr:?} {msg:?}");
+            }
+            assert!(code.is_some());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn init_and_prep_arena_batch_runs_on_hardware() {
+        let mut device: Option<ID3D12Device> = None;
+        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }
+            .expect("D3D12CreateDevice failed");
+        let device = device.expect("D3D12 device");
+        let (init_root, init_pso) = create_init_arena_pipeline(&device).expect("INIT_ARENA pipeline");
+        let (prep_root, prep_pso) = create_prep_arena_batch_pipeline(&device).expect("PREP_ARENA_BATCH pipeline");
+
+        let buffer = |kind: D3D12_HEAP_TYPE, bytes: u64, flags: D3D12_RESOURCE_FLAGS, state: D3D12_RESOURCE_STATES| {
+            let mut buf: Option<ID3D12Resource> = None;
+            unsafe {
+                device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES { Type: kind, ..Default::default() },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: bytes,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            Flags: flags,
+                            ..Default::default()
+                        },
+                        state,
+                        None,
+                        &mut buf,
+                    )
+                    .expect("CreateCommittedResource failed");
+            }
+            buf.unwrap()
+        };
+
+        // Upload args buffer holding `gx` values for:
+        // - 1 single-item fast-path indirect draw (draw_idx=4, gx=7, prims=64, cap=100 -> 1344 indices)
+        // - 26 multi-item prefix-sum indirect draws (draw_idx=10..35, varying gx & prims)
+        // - 2 overflow-clamping draws (draw_idx=510 partial clamp, draw_idx=511 full clamp -> 0)
+        const ARGS_BYTES: u64 = 1024;
+        let args_buf = buffer(D3D12_HEAP_TYPE_UPLOAD, ARGS_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let mut expected_emitted = vec![0u32; ARENA_MAX_DRAWS];
+        let mut expected_start = vec![0u32; ARENA_MAX_DRAWS];
+        let mut expected_init_count = vec![0u32; ARENA_MAX_DRAWS];
+        // Direct draws: 0,1 compacted (init_tris=0); 2,3 order-preserving blended (init_tris=128, 256).
+        let direct_draws: [(u32, u32, u32); 4] = [
+            (0, 0, 0),
+            (1, 384, 0),
+            (2, 1152, 128),
+            (3, 1536, 256),
+        ];
+        let direct_total_indices = 2304u32;
+        for &(d, st, tris) in &direct_draws {
+            expected_start[d as usize] = st;
+            expected_init_count[d as usize] = tris * 3;
+        }
+        let mut cursor = direct_total_indices;
+
+        // Fill args buffer:
+        // word 0 = 7 (single-item order-preserving draw 4, gx=7, prims=64 -> init_count=1344)
+        // words 1..27 = multi-item 26 draws (draw 10..35, alternating compacted/order-preserving)
+        // word 27 = 20 (partial clamp order-preserving draw 510 -> 5 groups, init_count=1920)
+        // word 28 = 10 (full clamp order-preserving draw 511 -> 0 groups, init_count=0)
+        let mut gx_words = [0u32; 64];
+        gx_words[0] = 7;
+        let mut multi_specs: Vec<(u32, u32, u32, u32, bool)> = Vec::new();
+        for k in 0..26u32 {
+            let draw_idx = 10 + k;
+            let gx = if k == 5 { 0 } else if k == 13 { 99999 } else { (k % 9) + 1 };
+            let cap = if k == 7 { 3 } else { 4096 };
+            let prims = if k % 2 == 0 { 128 } else { 64 };
+            let order_preserving = k % 3 == 0;
+            gx_words[1 + k as usize] = gx;
+            multi_specs.push((draw_idx, prims, cap, (1 + k) * 4, order_preserving));
+        }
+        gx_words[27] = 20;
+        gx_words[28] = 10;
+
+        let em4 = 7u32;
+        let need4 = em4 * 64 * 3;
+        expected_emitted[4] = em4;
+        expected_start[4] = cursor;
+        expected_init_count[4] = need4;
+        cursor += need4;
+        for &(draw_idx, prims, cap, off, order_preserving) in &multi_specs {
+            let gx = gx_words[(off / 4) as usize];
+            let em = if gx > 0 && gx <= 65535 { gx.min(cap) } else { 0 };
+            let need = em * prims * 3;
+            expected_emitted[draw_idx as usize] = em;
+            expected_start[draw_idx as usize] = if need > 0 { cursor } else { 0 };
+            expected_init_count[draw_idx as usize] = if order_preserving { need } else { 0 };
+            cursor += need;
+        }
+        let max_indices = cursor + 5 * 128 * 3 + 100;
+        expected_emitted[510] = 5;
+        expected_start[510] = cursor;
+        expected_init_count[510] = 5 * 128 * 3;
+        expected_emitted[511] = 0;
+        expected_start[511] = 0;
+        expected_init_count[511] = 0;
+
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            args_buf.Map(0, None, Some(&mut p)).unwrap();
+            std::ptr::copy_nonoverlapping(gx_words.as_ptr(), p.cast::<u32>(), gx_words.len());
+            args_buf.Unmap(0, None);
+        }
+
+        let hdr_buf = buffer(D3D12_HEAP_TYPE_DEFAULT, ARENA_HDR_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let disp_buf = buffer(D3D12_HEAP_TYPE_DEFAULT, ARENA_DISPATCH_BYTES, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        let rb_hdr = buffer(D3D12_HEAP_TYPE_READBACK, ARENA_HDR_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+        let rb_disp = buffer(D3D12_HEAP_TYPE_READBACK, ARENA_DISPATCH_BYTES, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        let alloc: ID3D12CommandAllocator = unsafe { device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap() };
+        let list: ID3D12GraphicsCommandList = unsafe { device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap() };
+        let pack = |draw_idx: u32, prims: u32, cap: u32, order_preserving: bool| -> u32 {
+            (draw_idx & 0x1FF)
+                | ((prims & 0x1FF) << 9)
+                | ((cap.min(0x1FFF) & 0x1FFF) << 18)
+                | (u32::from(order_preserving) << 31)
+        };
+        unsafe {
+            let args_va = args_buf.GetGPUVirtualAddress();
+            let hdr_va = hdr_buf.GetGPUVirtualAddress();
+            let disp_va = disp_buf.GetGPUVirtualAddress();
+
+            // 1. INIT_ARENA: direct draws 0..4 (mixed compacted + order-preserving) + cursor.
+            list.SetComputeRootSignature(&init_root);
+            list.SetPipelineState(&init_pso);
+            list.SetComputeRootUnorderedAccessView(1, hdr_va);
+            let mut ic = [0u32; 56];
+            ic[0] = direct_draws.len() as u32;
+            ic[1] = 1;
+            ic[2] = direct_total_indices;
+            ic[3] = ARENA_CURSOR_OFFSET as u32;
+            for (k, &(d, st, tris)) in direct_draws.iter().enumerate() {
+                ic[4 + k * 2] = (d & 0x1FF) | ((tris & 0x7F_FFFF) << 9);
+                ic[4 + k * 2 + 1] = st;
+            }
+            list.SetComputeRoot32BitConstants(0, (4 + direct_draws.len() * 2) as u32, ic.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            uav_barrier_if_uav(&list, &hdr_buf);
+
+            // 2. PREP_ARENA_BATCH: single-item fast path (order-preserving draw 4).
+            list.SetComputeRootSignature(&prep_root);
+            list.SetPipelineState(&prep_pso);
+            list.SetComputeRootShaderResourceView(1, args_va);
+            list.SetComputeRootUnorderedAccessView(2, disp_va);
+            list.SetComputeRootUnorderedAccessView(3, hdr_va);
+            let mut pc = [0u32; 56];
+            pc[0] = 1;
+            pc[1] = max_indices;
+            pc[2] = ARENA_CURSOR_OFFSET as u32;
+            pc[3] = 0;
+            pc[4] = pack(4, 64, 100, true);
+            pc[5] = 0;
+            list.SetComputeRoot32BitConstants(0, 6, pc.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            uav_barrier_if_uav(&list, &hdr_buf);
+
+            // 3. PREP_ARENA_BATCH: full 26-item multi-item prefix sum (draws 10..35).
+            pc[0] = 26;
+            for (k, &(d, prims, cap, off, op)) in multi_specs.iter().enumerate() {
+                pc[4 + k * 2] = pack(d, prims, cap, op);
+                pc[4 + k * 2 + 1] = off;
+            }
+            list.SetComputeRoot32BitConstants(0, 56, pc.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            uav_barrier_if_uav(&list, &hdr_buf);
+
+            // 4. PREP_ARENA_BATCH: overflow clamping (order-preserving draws 510 & 511).
+            pc[0] = 2;
+            pc[4] = pack(510, 128, 4096, true);
+            pc[5] = 27 * 4;
+            pc[6] = pack(511, 128, 4096, true);
+            pc[7] = 28 * 4;
+            list.SetComputeRoot32BitConstants(0, 8, pc.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+            uav_barrier_if_uav(&list, &hdr_buf);
+
+            // 5. The bank's next batch: `INIT_ARENA` keeps what this one asked for.
+            list.SetComputeRootSignature(&init_root);
+            list.SetPipelineState(&init_pso);
+            list.SetComputeRootUnorderedAccessView(1, hdr_va);
+            let next = [0u32, max_indices, 0, ARENA_CURSOR_OFFSET as u32];
+            list.SetComputeRoot32BitConstants(0, 4, next.as_ptr().cast(), 0);
+            list.Dispatch(1, 1, 1);
+
+            transition(&list, &hdr_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(&list, &disp_buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            list.CopyBufferRegion(&rb_hdr, 0, &hdr_buf, 0, ARENA_HDR_BYTES);
+            list.CopyBufferRegion(&rb_disp, 0, &disp_buf, 0, ARENA_DISPATCH_BYTES);
+            list.Close().unwrap();
+        }
+
+        let queue: ID3D12CommandQueue = unsafe {
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .unwrap()
+        };
+        let fence: ID3D12Fence = unsafe { device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap() };
+        let cmd: ID3D12CommandList = windows::core::Interface::cast(&list).unwrap();
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(cmd)]);
+            queue.Signal(&fence, 1).unwrap();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while fence.GetCompletedValue() < 1 {
+                device.GetDeviceRemovedReason().expect("PREP_ARENA device removed");
+                assert!(std::time::Instant::now() < deadline, "PREP_ARENA GPU timeout");
+                std::thread::yield_now();
+            }
+        }
+
+        let mut ph = std::ptr::null_mut();
+        let mut pd = std::ptr::null_mut();
+        unsafe {
+            rb_hdr.Map(0, None, Some(&mut ph)).unwrap();
+            rb_disp.Map(0, None, Some(&mut pd)).unwrap();
+        }
+        let hdrs = unsafe { std::slice::from_raw_parts(ph.cast::<u32>(), (ARENA_HDR_BYTES / 4) as usize) };
+        let disps = unsafe { std::slice::from_raw_parts(pd.cast::<u32>(), (ARENA_DISPATCH_BYTES / 4) as usize) };
+
+        for &(d, st, tris) in &direct_draws {
+            let hb = (d as usize) * 8;
+            assert_eq!(&hdrs[hb..hb + 5], &[tris * 3, 1, st, 0, 0], "direct arena draw {d} header mismatch");
+        }
+        let check_indirect = |d: usize| {
+            let hb = d * 8;
+            let db = d * 4;
+            assert_eq!(&disps[db..db + 3], &[expected_emitted[d], 1, 1], "indirect draw {d} dispatch mismatch");
+            assert_eq!(&hdrs[hb..hb + 5], &[expected_init_count[d], 1, expected_start[d], 0, 0], "indirect draw {d} header mismatch");
+        };
+        check_indirect(4);
+        for &(d, ..) in &multi_specs {
+            check_indirect(d as usize);
+        }
+        check_indirect(510);
+        check_indirect(511);
+        let at = (ARENA_CURSOR_OFFSET / 4) as usize;
+        let asked = cursor + (20 + 10) * 128 * 3;
+        assert_eq!(&hdrs[at..at + 3], &[0, asked, 1], "mesh_guard: cursor, most asked for, batches over");
+
+        unsafe {
+            rb_hdr.Unmap(0, None);
+            rb_disp.Unmap(0, None);
+        }
     }
 }

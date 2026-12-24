@@ -57,7 +57,7 @@ static class Seletor
             inicial = new Escolha(
                 inicial.Preset, inicial.UpscalerEngine, inicial.UpscalerScale,
                 inicial.Fg, inicial.Resolution, true,
-                inicial.SkipUntouchedLists, inicial.OneQueue, inicial.CardTimes);
+                inicial.SkipUntouchedLists, inicial.OneQueue, inicial.CardTimes) { DetalhePareado = inicial.DetalhePareado };
         }
 
         var app = new Application();
@@ -113,7 +113,7 @@ static class Seletor
         en = LarpCore.IdiomaPadraoIngles();
         int preset = 2, legacyUpscaler = 4, fg = 1;
         string engine = null, scale = null, res = "1920x1080";
-        bool semMouse = false, skipUntouched = true, oneQueue = false, cardTimes = false;
+        bool semMouse = false, skipUntouched = true, oneQueue = false, cardTimes = false, detalhe = false;
         try
         {
             if (File.Exists(path))
@@ -138,6 +138,7 @@ static class Seletor
                         case "mouse": if (int.TryParse(s, out v) && (v == 0 || v == 1)) semMouse = v == 0; break;
                         case "skip_untouched": if (int.TryParse(s, out v)) skipUntouched = v != 0; break;
                         case "one_queue": if (int.TryParse(s, out v)) oneQueue = v != 0; break;
+                        case "detail_match": if (int.TryParse(s, out v)) detalhe = v != 0; break;
                         case "card_times": break;
                         case "lang": en = string.Equals(s, "en", StringComparison.OrdinalIgnoreCase); break;
                     }
@@ -147,10 +148,27 @@ static class Seletor
         catch { }
 
         if (!string.IsNullOrEmpty(engine))
-            return new Escolha(preset, engine, scale ?? "quality", fg, res, semMouse, skipUntouched, oneQueue, cardTimes);
+            return new Escolha(preset, engine, scale ?? "quality", fg, res, semMouse, skipUntouched, oneQueue, cardTimes) { DetalhePareado = detalhe };
         Escolha leg = Escolha.FromLegacy(preset, legacyUpscaler, fg, semMouse, res, skipUntouched);
         return new Escolha(leg.Preset, leg.UpscalerEngine, leg.UpscalerScale, leg.Fg, leg.Resolution,
-            leg.SemMouse, skipUntouched, oneQueue, cardTimes);
+            leg.SemMouse, skipUntouched, oneQueue, cardTimes) { DetalhePareado = detalhe };
+    }
+
+    // Guarda o idioma na hora da troca, mesmo que a janela feche sem jogar; o resto do arquivo fica.
+    public static void SalvarIdioma(string root, bool en)
+    {
+        try
+        {
+            string path = Path.Combine(root, ArquivoUltima), antigo = Path.Combine(root, ArquivoAntigo);
+            string de = File.Exists(path) ? path : antigo;
+            var linhas = new System.Collections.Generic.List<string>(File.Exists(de) ? File.ReadAllLines(de, Encoding.UTF8) : new[] { "; Ultima escolha do Larp Pascal.exe" });
+            linhas.RemoveAll(delegate(string l) { return l.TrimStart().StartsWith("lang=", StringComparison.OrdinalIgnoreCase); });
+            int em = 0;
+            while (em < linhas.Count && linhas[em].TrimStart().StartsWith(";")) em++;
+            linhas.Insert(em, "lang=" + (en ? "en" : "pt"));
+            File.WriteAllLines(path, linhas.ToArray(), new UTF8Encoding(true));
+        }
+        catch { }
     }
 
     static void SalvarUltima(string path, Escolha e, bool en)
@@ -168,6 +186,7 @@ static class Seletor
             sb.AppendLine("fg=" + e.Fg);
             sb.AppendLine("mouse=" + (e.SemMouse ? 0 : 1));
             sb.AppendLine("skip_untouched=" + (e.SkipUntouchedLists ? 1 : 0));
+            sb.AppendLine("detail_match=" + (e.DetalhePareado ? 1 : 0));
             sb.AppendLine("one_queue=" + (e.OneQueue ? 1 : 0));
             File.WriteAllText(path, sb.ToString(), Encoding.ASCII);
         }
@@ -903,7 +922,7 @@ sealed class LauncherWindow : Window
     readonly DispatcherTimer padTimer = new DispatcherTimer();
 
     bool en;
-    bool skipUntouched, oneQueue, cardTimes;
+    bool skipUntouched, oneQueue, cardTimes, detalhe;
 
     // Textos dinamicos
     readonly TextBlock txtSub, txtPresetSec, txtCompareLink, txtInfoTitle, txtInfoTag, txtInfoBody;
@@ -927,6 +946,7 @@ sealed class LauncherWindow : Window
         this.root = root;
         this.en = ingles;
         this.skipUntouched = inicial.SkipUntouchedLists;
+        this.detalhe = inicial.DetalhePareado;
         this.oneQueue = inicial.OneQueue;
         this.cardTimes = inicial.CardTimes;
 
@@ -1035,9 +1055,10 @@ sealed class LauncherWindow : Window
         hGrid.Children.Add(brandStack);
 
         var topActions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-        btnLang = new ModernButton(en ? "EN / PT" : "PT / EN", false, 32, 12);
+        btnLang = new ModernButton(RotuloIdioma(en), false, 32, 12);
+        btnLang.ToolTip = "Change language \u00b7 Mudar idioma";
         btnLang.Margin = new Thickness(0, 0, 8, 0);
-        btnLang.Clicked += delegate { en = !en; ApplyLanguage(); };
+        btnLang.Clicked += delegate { en = !en; ApplyLanguage(); Seletor.SalvarIdioma(root, en); };
 
         btnAdv = new ModernButton("", false, 32, 12);
         btnAdv.Clicked += delegate { OpenAdvanced(); };
@@ -1338,12 +1359,18 @@ sealed class LauncherWindow : Window
             fgIdx);
     }
 
+    // O botao mostra o idioma para o qual troca, escrito nele mesmo: quem nao le o atual o acha.
+    static string RotuloIdioma(bool en)
+    {
+        return "\U0001F310 " + (en ? "Portugu\u00eas" : "English");
+    }
+
     void ApplyLanguage()
     {
         int sIdx = ddScale.Selected;
         int fIdx = ddFg.Selected;
 
-        btnLang.ButtonText = en ? "EN / PT" : "PT / EN";
+        btnLang.ButtonText = RotuloIdioma(en);
         btnAdv.ButtonText = en ? "\u2699 Advanced" : "\u2699 Avan\u00e7ado";
 
         txtSub.Text = en
@@ -1392,7 +1419,7 @@ sealed class LauncherWindow : Window
         string scale = engine == "off" ? "default" : Escolha.EscalasValidas[ddScale.Selected];
         int fg = engine == "off" ? 0 : FgIds[ddFg.Selected];
         bool semMouse = segInput.Selected == 1;
-        return new Escolha(preset, engine, scale, fg, res, semMouse, skipUntouched, oneQueue, cardTimes);
+        return new Escolha(preset, engine, scale, fg, res, semMouse, skipUntouched, oneQueue, cardTimes) { DetalhePareado = detalhe };
     }
 
     void UpdateStateUi(bool animateInfo)
@@ -1458,7 +1485,8 @@ sealed class LauncherWindow : Window
         string rShort = segRes.Selected == 0 ? "720p" : (segRes.Selected == 1 ? "936p" : (segRes.Selected == 2 ? "1080p" : "1440p"));
         string upShort = segUpscaler.Selected == 0 ? "XeSS" : (segUpscaler.Selected == 1 ? "FSR 3.1" : "TAAU");
         string scShort = Escolha.LabelEscala(Escolha.EscalasValidas[ddScale.Selected]).Split('-')[0].Trim();
-        string fgShort = taau ? "FG Off" : EscolhaAtual().FgLabel.Split(new[] { " - " }, StringSplitOptions.None)[0].Replace(" + XeLL", "");
+        if (en) scShort = scShort.Replace("Balanceado", "Balanced").Replace("Qualidade", "Quality").Replace("Nativo", "Native");
+        string fgShort = taau ? "FG Off" : EscolhaAtual().FgLabel.Split(new[] { " - " }, StringSplitOptions.None)[0].Replace(" + XeLL", "").Replace("Desligado", en ? "FG off" : "FG desligado");
         txtSummary.Text = taau
             ? (pName + " \u00b7 " + rShort + " \u00b7 " + upShort)
             : (pName + " \u00b7 " + rShort + " \u00b7 " + upShort + " " + scShort + " \u00b7 " + fgShort);
@@ -1473,12 +1501,13 @@ sealed class LauncherWindow : Window
 
     void OpenAdvanced()
     {
-        var w = new AdvancedWindow(root, en, skipUntouched, oneQueue, cardTimes) { Owner = this };
+        var w = new AdvancedWindow(root, en, skipUntouched, oneQueue, cardTimes, detalhe) { Owner = this };
         if (w.ShowDialog() == true)
         {
             skipUntouched = w.SkipUntouched;
             oneQueue = w.OneQueue;
             cardTimes = w.CardTimes;
+            detalhe = w.Detalhe;
             if (w.ResetDefaults)
             {
                 segPreset.Selected = 1;
@@ -1490,6 +1519,7 @@ sealed class LauncherWindow : Window
                 skipUntouched = true;
                 oneQueue = false;
                 cardTimes = false;
+                detalhe = false;
             }
             UpdateStateUi(true);
         }
@@ -1592,7 +1622,7 @@ sealed class CompareWindow : Window
         string[][] cols = en
             ? new[] {
                 new[] { "Light", "Lighter · With cuts",
-                    "\u2022 Base: Series S + settings.rdna1.ini\n\n\u2022 Shadows: 3 near cascades kept; distant & dynamic RT off\n\n\u2022 Effects: GI, reflections, water (no SSR), volumetrics Low\n\n\u2022 World: grass 25%, crowds 15%, traffic 20%, dynamic LOD" },
+                    "\u2022 Base: Xbox Series S, with lighter settings\n\n\u2022 Shadows: 3 near cascades kept; distant & dynamic RT off\n\n\u2022 Effects: GI, reflections, water (no SSR), volumetrics Low\n\n\u2022 World: grass 25%, crowds 15%, traffic 20%, dynamic LOD" },
                 new[] { "Series S Native \u2605", "Recommended · 6 GB VRAM",
                     "\u2022 Base: stock Xbox Series S (clean settings.ini)\n\n\u2022 Zero visual cuts: full shadows, GI, water & reflections\n\n\u2022 Crowds & traffic: 100% original console density\n\n\u2022 Streaming pool (~1.3 GB): the best fit for 6 GB" },
                 new[] { "Series X Native", "Max fidelity · Heavier",
@@ -1600,7 +1630,7 @@ sealed class CompareWindow : Window
             }
             : new[] {
                 new[] { "Leve", "Mais leve · Com cortes",
-                    "\u2022 Base: Series S + settings.rdna1.ini\n\n\u2022 Sombras: mant\u00e9m 3 cascatas pr\u00f3ximas; corta distantes e RT\n\n\u2022 Efeitos: GI, reflexos, \u00e1gua (sem SSR) e volum\u00e9tricos Low\n\n\u2022 Mundo: grama 25%, NPCs 15%, tr\u00e1fego 20%, LOD din\u00e2mico" },
+                    "\u2022 Base: Xbox Series S, com ajustes mais leves\n\n\u2022 Sombras: mant\u00e9m 3 cascatas pr\u00f3ximas; corta distantes e RT\n\n\u2022 Efeitos: GI, reflexos, \u00e1gua (sem SSR) e volum\u00e9tricos Low\n\n\u2022 Mundo: grama 25%, NPCs 15%, tr\u00e1fego 20%, LOD din\u00e2mico" },
                 new[] { "Series S Nativo \u2605", "Recomendado · 6 GB VRAM",
                     "\u2022 Base: Xbox Series S original (settings.ini limpo)\n\n\u2022 Zero cortes: sombras, GI, \u00e1gua e reflexos intactos\n\n\u2022 Multid\u00e3o e tr\u00e1fego: 100% originais do jogo\n\n\u2022 Pool de streaming (~1,3 GB): o que melhor cabe em 6 GB" },
                 new[] { "Series X Nativo", "Fidelidade m\u00e1xima · Pesado",
@@ -1639,11 +1669,13 @@ sealed class AdvancedWindow : Window
     readonly TextBox txtUserPs1;
 
     public bool SkipUntouched { get { return chkUntouched.IsChecked == true; } }
+    public bool Detalhe { get { return chkDetalhe.IsChecked == true; } }
+    readonly CheckBox chkDetalhe;
     public bool OneQueue { get { return chkOneQueue.IsChecked == true; } }
     public bool CardTimes { get { return chkCardTimes.IsChecked == true; } }
     public bool ResetDefaults { get; private set; }
 
-    public AdvancedWindow(string rootDir, bool en, bool skipUntouched, bool oneQueue, bool cardTimes)
+    public AdvancedWindow(string rootDir, bool en, bool skipUntouched, bool oneQueue, bool cardTimes, bool detalhe)
     {
         userPs1Path = Path.Combine(rootDir, "user.ps1");
         Title = en ? "Advanced Options & Diagnostics" : "Op\u00e7\u00f5es Avan\u00e7adas & Diagn\u00f3stico";
@@ -1660,6 +1692,8 @@ sealed class AdvancedWindow : Window
         chkUntouched = MakeCheck(en ? "Skip untouched command lists (LARP_OPT_SKIP_UNTOUCHED_LISTS=1)" : "Pular listas intocadas (LARP_OPT_SKIP_UNTOUCHED_LISTS=1)", skipUntouched);
         chkOneQueue = MakeCheck(en ? "Single GPU queue mode (LARP_ONE_QUEUE=1, diagnostic)" : "Modo fila \u00fanica na GPU (LARP_ONE_QUEUE=1, diagn\u00f3stico)", oneQueue);
         chkCardTimes = MakeCheck(en ? "Measuring mode, next launch only (slower; saves to build\\measurements)" : "Modo medi\u00e7\u00e3o, s\u00f3 na pr\u00f3xima partida (mais lento; salva em build\\measurements)", cardTimes);
+        chkDetalhe = MakeCheck(en ? "Match object detail to the render resolution (0.75; faster)" : "Detalhe dos objetos conforme a resolu\u00e7\u00e3o interna (0,75; mais r\u00e1pido)", detalhe);
+        sp.Children.Add(chkDetalhe);
         sp.Children.Add(chkUntouched);
         sp.Children.Add(chkOneQueue);
         sp.Children.Add(chkCardTimes);
@@ -1678,8 +1712,8 @@ sealed class AdvancedWindow : Window
             CaretBrush = UiTheme.B(UiTheme.Accent),
             Padding = new Thickness(8)
         };
-        try { txtUserPs1.Text = File.Exists(userPs1Path) ? File.ReadAllText(userPs1Path, Encoding.UTF8) : "# Suas variaveis LARP_ extras (vazio = padroes)."; }
-        catch { txtUserPs1.Text = "# Suas variaveis LARP_ extras (vazio = padroes)."; }
+        try { txtUserPs1.Text = File.Exists(userPs1Path) ? File.ReadAllText(userPs1Path, Encoding.UTF8) : (en ? "# Your extra LARP_ variables (empty = defaults)." : "# Suas variaveis LARP_ extras (vazio = padroes)."); }
+        catch { txtUserPs1.Text = (en ? "# Your extra LARP_ variables (empty = defaults)." : "# Suas variaveis LARP_ extras (vazio = padroes)."); }
         sp.Children.Add(txtUserPs1);
 
         var tools = new Grid { Margin = new Thickness(0, 14, 0, 16) };
@@ -1701,6 +1735,7 @@ sealed class AdvancedWindow : Window
             chkUntouched.IsChecked = true;
             chkOneQueue.IsChecked = false;
             chkCardTimes.IsChecked = false;
+            chkDetalhe.IsChecked = false;
         };
         Grid.SetColumn(bFolder, 0); Grid.SetColumn(bLog, 1); Grid.SetColumn(bReset, 2);
         tools.Children.Add(bFolder); tools.Children.Add(bLog); tools.Children.Add(bReset);

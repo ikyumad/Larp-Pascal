@@ -3383,6 +3383,12 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        tracing::info!(
+            fast_tls = crate::tls::fast(),
+            packed_shifts = larp_shader::emit::packed_shifts_enabled(),
+            mesh_fast_compact = crate::mesh_emu::fast_compact_enabled(),
+            "round 11 switches (LARP_FAST_TLS, LARP_PACKED_SHIFTS, LARP_MESH_FAST_COMPACT)"
+        );
         let is_amd = vendor_id == Some(0x1002);
         let device_id = adapter_desc.as_ref().map(|d| d.DeviceId).unwrap_or(0);
         let rdna2 = is_amd && larp_shader::emit::rdna2_device(device_id);
@@ -3709,6 +3715,11 @@ pub(crate) struct HostList {
     /// via `CreateCommandList1` or after `HostList::close()`). Guards against
     /// double-`Close()` and post-`Close()` recording, which return `E_FAIL (0x80004005)`.
     closed: std::sync::atomic::AtomicBool,
+    /// True once close-time recording finalization (`flush_mesh_emu`,
+    /// `mesh_emu_common`, `query::close`, `card_budget_out`, `at_close.run(true)`)
+    /// has already run on the recording thread while deferring `ID3D12GraphicsCommandList::Close`
+    /// until submission-time list coalescing (`LARP_MERGE_LISTS`).
+    close_prepared: std::sync::atomic::AtomicBool,
     /// The twins of depth textures the list's commands name
     /// ([`HostList::holds_twin`]), by twin.
     twins: Mutex<FastMap<usize, std::sync::Arc<crate::resource::Twin>>>,
@@ -5292,24 +5303,32 @@ struct Deferred {
     /// for (`crate::list`'s cut at such a write): its submission signals
     /// the host queue's fence right behind it ([`Host::submit`]).
     ends_at_write: bool,
-    /// Bitmasks of `mesh_emu` ring slots (0..64) currently left in
+    /// Bitmasks of `mesh_emu` ring slots (0..128) currently left in
     /// `NON_PIXEL_SHADER_RESOURCE` (`output`, `slot_map`) or
     /// `INDIRECT_ARGUMENT` (`indirect`) on this command list so we never
     /// emit per-draw `-> COMMON` full-pipeline drains; transitioned back to
     /// `COMMON` once in `HostList::close()`.
-    mesh_emu_out_srv: u64,
-    mesh_emu_ind_arg: u64,
+    mesh_emu_out_srv: u128,
+    mesh_emu_ind_arg: u128,
     mesh_emu_batch_ind: u8,
     mesh_emu_batch_ind_idx: u8,
+    mesh_emu_fast_pool_state: u8,
+    mesh_emu_arena_idx: u8,
+    mesh_emu_arena_ib: u8,
+    mesh_emu_arena_hdr: u8,
+    mesh_emu_arena_disp: u8,
+    mesh_emu_arena_count: u16,
+    mesh_emu_arena_direct_indices: u32,
     mesh_emu_title_args_clean: bool,
-    mesh_emu_map_srv: u64,
-    mesh_emu_compact_read: u64,
-    mesh_emu_compact_ib: u64,
+    mesh_emu_map_srv: u128,
+    mesh_emu_compact_read: u128,
+    mesh_emu_compact_ib: u128,
     mesh_emu_batch: Vec<crate::mesh_emu::PendingMeshDraw>,
-    mesh_emu_batch_mask: u64,
+    mesh_emu_batch_mask: u128,
     mesh_emu_slot_cursor: Option<usize>,
     mesh_emu_jumbo_cursor: Option<usize>,
     mesh_emu_fast_cursor: Option<usize>,
+    mesh_emu_fast_small_cursor: Option<usize>,
     mesh_emu_om_tail: Vec<crate::mesh_emu::OmChange>,
 }
 
@@ -5358,6 +5377,13 @@ impl Deferred {
             mesh_emu_ind_arg,
             mesh_emu_batch_ind,
             mesh_emu_batch_ind_idx,
+            mesh_emu_fast_pool_state,
+            mesh_emu_arena_idx,
+            mesh_emu_arena_ib,
+            mesh_emu_arena_hdr,
+            mesh_emu_arena_disp,
+            mesh_emu_arena_count,
+            mesh_emu_arena_direct_indices,
             mesh_emu_title_args_clean,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
@@ -5367,6 +5393,7 @@ impl Deferred {
             mesh_emu_slot_cursor,
             mesh_emu_jumbo_cursor,
             mesh_emu_fast_cursor,
+            mesh_emu_fast_small_cursor,
             mesh_emu_om_tail,
         } = self;
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
@@ -5399,6 +5426,13 @@ impl Deferred {
         *mesh_emu_ind_arg = 0;
         *mesh_emu_batch_ind = 0;
         *mesh_emu_batch_ind_idx = 0;
+        *mesh_emu_fast_pool_state = 0;
+        *mesh_emu_arena_idx = 0;
+        *mesh_emu_arena_ib = 0;
+        *mesh_emu_arena_hdr = 0;
+        *mesh_emu_arena_disp = 0;
+        *mesh_emu_arena_count = 0;
+        *mesh_emu_arena_direct_indices = 0;
         *mesh_emu_title_args_clean = false;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
@@ -5408,6 +5442,7 @@ impl Deferred {
         *mesh_emu_slot_cursor = None;
         *mesh_emu_jumbo_cursor = None;
         *mesh_emu_fast_cursor = None;
+        *mesh_emu_fast_small_cursor = None;
         mesh_emu_om_tail.clear();
     }
 }
@@ -8432,6 +8467,7 @@ impl Host {
                 title: false,
                 dirty: std::sync::atomic::AtomicBool::new(lease.is_some()),
                 closed: std::sync::atomic::AtomicBool::new(!open),
+                close_prepared: std::sync::atomic::AtomicBool::new(!open),
                 twins: Mutex::default(),
                 twin_kept: Mutex::default(),
                 has_twin_kept: std::sync::atomic::AtomicBool::new(false),
@@ -11527,10 +11563,15 @@ impl Host {
         // Uploads into title texture objects at the title's events
         // (`crate::texevents`, the video planes): on the queue ahead of
         // every list of this submission. When submitting asynchronously on the
-        // graphics queue, coalesce layer upload lists into the same
-        // `ExecuteCommandLists` call to avoid extra WDDM submission bubbles.
+        // graphics queue without true async compute, coalesce layer upload
+        // lists directly into the same `ExecuteCommandLists` call to avoid
+        // extra WDDM submission bubbles. When true async compute is active,
+        // flush the batched `pre` upload lists ahead of `lists` and signal
+        // `sends_at` immediately behind them so `COMPUTE` overlaps with the
+        // graphics pass instead of stalling until the end of `lists`.
         let coalesce_layer = late
             && queue == crate::queues::GRAPHICS
+            && !crate::queues::async_compute()
             && crate::perf_flags::opt_coalesce_layer_lists();
         let mut pre_lists: Vec<Option<ID3D12CommandList>> = Vec::new();
         self.object_send(this_submission, coalesce_layer.then_some(&mut pre_lists));
@@ -11639,6 +11680,7 @@ impl Host {
         // the group its list is in.
         let mut ends: Vec<usize> = Vec::new();
         let mut groups_of: Vec<usize> = Vec::with_capacity(runs.len());
+        let mut last_pushed_to_lists = false;
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
@@ -11685,6 +11727,9 @@ impl Host {
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if list.released() {
+                if !list.is_closed() {
+                    list.close();
+                }
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
@@ -11697,6 +11742,9 @@ impl Host {
                 // lists such as present(), rt, capture, or passrec, which record
                 // directly onto the host list without touching `deferred`). Kept
                 // in `runs` for normal allocator reset.
+                if !list.is_closed() {
+                    list.close();
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
@@ -11706,6 +11754,9 @@ impl Host {
                 // leave are the textures' from here.
                 list.layouts_submitted();
                 lists.push(list.list.cast().ok());
+                if i + 1 == runs.len() {
+                    last_pushed_to_lists = true;
+                }
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
                 crate::hudless::submitted(list.take_hudless());
@@ -11722,8 +11773,23 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
-            if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
+            let inline_behind = last_pushed_to_lists
+                && runs.last().is_some_and(|last| {
+                    !last.is_closed()
+                        && !last.ends_at_write()
+                        && runs.iter().filter(|r| std::ptr::eq(**r, *last)).count() == 1
+                });
+            if let Some(behind) =
+                crate::copyback::behind(self, runs, this_submission, &mut noted.moves, inline_behind)
+            {
                 lists.push(Some(behind));
+            }
+        }
+        // Close any deferred-close host list that stayed open for `copyback::behind`
+        // before `ExecuteCommandLists` is reached.
+        for list in runs.iter() {
+            if !list.is_closed() {
+                list.close();
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
@@ -12583,6 +12649,26 @@ impl HostList {
         self.closed.load(Ordering::Acquire)
     }
 
+    /// Runs recording-thread close finalization (`mesh_emu` flush + return to
+    /// `COMMON`, occlusion queries, card budget, and `at_close` constant fills)
+    /// without calling `ID3D12GraphicsCommandList::Close()`, leaving the host
+    /// list open so submission-time coalescing (`list::merged`) can append
+    /// trailing lightweight barrier/clear/copy lists directly before closing.
+    pub(crate) fn prepare_close(&self) {
+        if self.close_prepared.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        // Flush any deferred emulated mesh draws and return their ring
+        // slots to `COMMON` in one batched barrier before the list's close.
+        self.flush_mesh_emu();
+        self.mesh_emu_common();
+        crate::query::close(self);
+        self.card_budget_out();
+        // The fills held for the close (`crate::fillclose`), on the thread
+        // that closes the list.
+        self.deferred().at_close.run(true);
+    }
+
     pub(crate) fn close(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             static DOUBLE_CLOSE: std::sync::Once = std::sync::Once::new();
@@ -12595,15 +12681,7 @@ impl HostList {
             });
             return;
         }
-        // Flush any deferred emulated mesh draws and return their ring
-        // slots to `COMMON` in one batched barrier before the list's close.
-        self.flush_mesh_emu();
-        self.mesh_emu_common();
-        crate::query::close(self);
-        self.card_budget_out();
-        // The fills held for the close (`crate::fillclose`), on the thread
-        // that closes the list.
-        self.deferred().at_close.run(true);
+        self.prepare_close();
         // After everything else the list records.
         self.own_back();
         crate::cardzones::close(self);
@@ -12709,17 +12787,71 @@ impl HostList {
         bufs.slot(base + cur)
     }
 
+    /// Allocates the next dedicated small compact-only fast slot (`512 KiB`),
+    /// falling back to a large fast slot if the small tier is unavailable.
+    pub(crate) fn mesh_emu_next_fast_small_slot<'a>(&self, bufs: &'a crate::mesh_emu::Buffers) -> &'a crate::mesh_emu::Slot {
+        let n = bufs.fast_small_slot_count();
+        if n == 0 {
+            return self.mesh_emu_next_fast_slot(bufs);
+        }
+        let base = bufs.fast_small_slot_base();
+        let mut d = self.deferred();
+        let cur = match d.mesh_emu_fast_small_cursor {
+            Some(c) => c % n,
+            None => bufs.reserve_fast_small_start(),
+        };
+        d.mesh_emu_fast_small_cursor = Some((cur + 1) % n);
+        bufs.slot(base + cur)
+    }
+
     /// Stash an emulated mesh draw for batched 3-phase processing on
     /// [`HostList::flush_mesh_emu`]. Automatically flushes first if the slot
-    /// would collide or the batch reached `RING` items.
+    /// would collide, the arena draw/direct budget is full, or the batch
+    /// reached its limit.
     pub(crate) fn mesh_emu_push(&self, mut item: crate::mesh_emu::PendingMeshDraw) {
-        let bit = 1u64 << item.slot_index;
+        let is_arena = item.arena_draw.is_some();
+        let direct_need = if is_arena && item.direct_groups != 0 {
+            item.direct_groups
+                .saturating_mul(item.max_primitives)
+                .saturating_mul(3)
+        } else {
+            0
+        };
+        let max_direct = if direct_need > 0 {
+            crate::mesh_emu::buffers().map_or(0, |b| b.fast_arena_max_indices() / 2)
+        } else {
+            0
+        };
+        let bit = if is_arena { 0 } else { 1u128 << item.slot_index };
         let mut d = self.deferred();
-        if (d.mesh_emu_batch_mask & bit) != 0 || d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit() {
+        let need_flush = if is_arena {
+            usize::from(d.mesh_emu_arena_count) >= crate::mesh_emu::arena_batch_limit()
+                || (direct_need > 0
+                    && d.mesh_emu_arena_direct_indices > 0
+                    && d.mesh_emu_arena_direct_indices.saturating_add(direct_need) > max_direct)
+                || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
+        } else {
+            (d.mesh_emu_batch_mask & bit) != 0
+                || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
+                || (d.mesh_emu_arena_count == 0 && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
+        };
+        if need_flush {
             crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
+            if is_arena {
+                crate::mesh_emu::STAT_FLUSH_COLLISION_ARENA.fetch_add(1, Ordering::Relaxed);
+            } else if crate::mesh_emu::buffers().is_some_and(|b| {
+                let reg = b.regular_slot_count();
+                item.slot_index >= reg && item.slot_index < reg + b.jumbo_slot_count()
+            }) {
+                crate::mesh_emu::STAT_FLUSH_COLLISION_JUMBO.fetch_add(1, Ordering::Relaxed);
+            } else {
+                crate::mesh_emu::STAT_FLUSH_COLLISION_REG.fetch_add(1, Ordering::Relaxed);
+            }
             let mut items = std::mem::take(&mut d.mesh_emu_batch);
             let mut tail = std::mem::take(&mut d.mesh_emu_om_tail);
             d.mesh_emu_batch_mask = 0;
+            d.mesh_emu_arena_count = 0;
+            d.mesh_emu_arena_direct_indices = 0;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
                 crate::mesh_emu::flush_batch(self, &items, &tail);
@@ -12738,7 +12870,16 @@ impl HostList {
         if !d.mesh_emu_om_tail.is_empty() {
             item.pre_om = std::mem::take(&mut d.mesh_emu_om_tail);
         }
-        d.mesh_emu_batch_mask |= bit;
+        if is_arena {
+            item.arena_draw = Some(d.mesh_emu_arena_count);
+            d.mesh_emu_arena_count += 1;
+            if direct_need > 0 {
+                item.arena_direct_start = d.mesh_emu_arena_direct_indices;
+                d.mesh_emu_arena_direct_indices = d.mesh_emu_arena_direct_indices.saturating_add(direct_need);
+            }
+        } else {
+            d.mesh_emu_batch_mask |= bit;
+        }
         d.mesh_emu_batch.push(item);
         self.mesh_emu_holding.store(true, Ordering::Relaxed);
         drop(d);
@@ -12762,6 +12903,8 @@ impl HostList {
         let (mut items, mut tail) = {
             let mut d = self.deferred();
             d.mesh_emu_batch_mask = 0;
+            d.mesh_emu_arena_count = 0;
+            d.mesh_emu_arena_direct_indices = 0;
             (
                 std::mem::take(&mut d.mesh_emu_batch),
                 std::mem::take(&mut d.mesh_emu_om_tail),
@@ -12804,6 +12947,49 @@ impl HostList {
         bank
     }
 
+    pub(crate) fn mesh_emu_next_arena_bank(&self) -> usize {
+        let mut d = self.deferred();
+        let bank = usize::from(d.mesh_emu_arena_idx & 1);
+        d.mesh_emu_arena_idx ^= 1;
+        bank
+    }
+
+    pub(crate) fn mesh_emu_take_arena(&self, bank: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u8 << (bank & 1);
+        let mut d = self.deferred();
+        if (d.mesh_emu_arena_ib & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDEX_BUFFER
+        } else {
+            d.mesh_emu_arena_ib |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    pub(crate) fn mesh_emu_take_arena_hdr(&self, bank: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u8 << (bank & 1);
+        let mut d = self.deferred();
+        if (d.mesh_emu_arena_hdr & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_arena_hdr |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
+    pub(crate) fn mesh_emu_take_arena_dispatch(&self, bank: usize) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let bit = 1u8 << (bank & 1);
+        let mut d = self.deferred();
+        if (d.mesh_emu_arena_disp & bit) != 0 {
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+        } else {
+            d.mesh_emu_arena_disp |= bit;
+            D3D12_RESOURCE_STATE_COMMON
+        }
+    }
+
     pub(crate) fn ambient_used(&self) {
         self.ambient_used.store(true, Ordering::Relaxed);
     }
@@ -12813,7 +12999,7 @@ impl HostList {
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_output(&self, idx: usize) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_out_srv & bit) != 0 {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -12828,7 +13014,7 @@ impl HostList {
     /// and marks it as `INDIRECT_ARGUMENT`.
     pub(crate) fn mesh_emu_take_indirect(&self, idx: usize) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_ind_arg & bit) != 0 {
             D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
@@ -12850,11 +13036,27 @@ impl HostList {
         }
     }
 
+    /// Returns the current D3D12 state of the contiguous `fast_ib_pool` buffer
+    /// on this list (`COMMON` on first use, else `INDEX_BUFFER` or
+    /// `INDEX_BUFFER | INDIRECT_ARGUMENT`) and records the next read state
+    /// (`compacted == true` -> `INDEX_BUFFER | INDIRECT_ARGUMENT`).
+    pub(crate) fn mesh_emu_take_fast_pool(&self, compacted: bool) -> D3D12_RESOURCE_STATES {
+        self.mesh_emu_used.store(true, Ordering::Relaxed);
+        let mut d = self.deferred();
+        let before = match d.mesh_emu_fast_pool_state {
+            2 => D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            1 => D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            _ => D3D12_RESOURCE_STATE_COMMON,
+        };
+        d.mesh_emu_fast_pool_state = if compacted { 2 } else { 1 };
+        before
+    }
+
     /// Returns the current D3D12 state of `mesh_emu` slot `idx`'s `slot_map`
     /// buffer on this list (`COMMON` on first use, else `NON_PIXEL_SHADER_RESOURCE`)
     /// and marks it as `NON_PIXEL_SHADER_RESOURCE`.
     pub(crate) fn mesh_emu_take_slot_map(&self, idx: usize) -> D3D12_RESOURCE_STATES {
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         if (d.mesh_emu_map_srv & bit) != 0 {
             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -12870,7 +13072,7 @@ impl HostList {
     /// (`ib_only == true` for fast mesh IB-only draws).
     pub(crate) fn mesh_emu_take_compact(&self, idx: usize, ib_only: bool) -> D3D12_RESOURCE_STATES {
         self.mesh_emu_used.store(true, Ordering::Relaxed);
-        let bit = 1u64 << idx;
+        let bit = 1u128 << idx;
         let mut d = self.deferred();
         let before = if (d.mesh_emu_compact_read & bit) != 0 {
             D3D12_RESOURCE_STATE_INDEX_BUFFER | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
@@ -12892,12 +13094,27 @@ impl HostList {
     /// Transitions all `mesh_emu` buffers touched by this recording back to
     /// `COMMON` in a single batched `ResourceBarrier` call at list close.
     fn mesh_emu_common(&self) {
-        let (out_mask, ind_mask, batch_ind, map_mask, compact_mask, compact_ib_mask) = {
+        let (
+            out_mask,
+            ind_mask,
+            batch_ind,
+            fast_pool_state,
+            arena_ib,
+            arena_hdr,
+            arena_disp,
+            map_mask,
+            compact_mask,
+            compact_ib_mask,
+        ) = {
             let mut d = self.deferred();
             let masks = (
                 d.mesh_emu_out_srv,
                 d.mesh_emu_ind_arg,
                 d.mesh_emu_batch_ind,
+                d.mesh_emu_fast_pool_state,
+                d.mesh_emu_arena_ib,
+                d.mesh_emu_arena_hdr,
+                d.mesh_emu_arena_disp,
                 d.mesh_emu_map_srv,
                 d.mesh_emu_compact_read,
                 d.mesh_emu_compact_ib,
@@ -12906,30 +13123,62 @@ impl HostList {
             d.mesh_emu_ind_arg = 0;
             d.mesh_emu_batch_ind = 0;
             d.mesh_emu_batch_ind_idx = 0;
+            d.mesh_emu_fast_pool_state = 0;
+            d.mesh_emu_arena_idx = 0;
+            d.mesh_emu_arena_ib = 0;
+            d.mesh_emu_arena_hdr = 0;
+            d.mesh_emu_arena_disp = 0;
+            d.mesh_emu_arena_count = 0;
+            d.mesh_emu_arena_direct_indices = 0;
             d.mesh_emu_title_args_clean = false;
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
             d.mesh_emu_compact_ib = 0;
             masks
         };
-        if (out_mask | ind_mask | map_mask | compact_mask | compact_ib_mask) == 0 && batch_ind == 0 {
+        if (out_mask | ind_mask | map_mask | compact_mask | compact_ib_mask) == 0
+            && batch_ind == 0
+            && fast_pool_state == 0
+            && (arena_ib | arena_hdr | arena_disp) == 0
+        {
             return;
         }
         let Some(bufs) = crate::mesh_emu::buffers() else {
             return;
         };
         if crate::mesh_emu::precise_sync() {
-            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::RING * 4 + 2] =
-                [None; crate::mesh_emu::RING * 4 + 2];
+            let mut rel: [Option<(&ID3D12Resource, D3D12_RESOURCE_STATES)>; crate::mesh_emu::BARRIER_CAP] =
+                [None; crate::mesh_emu::BARRIER_CAP];
             let mut n = 0usize;
             for bank in 0..2 {
                 if (batch_ind & (1u8 << bank)) != 0 {
                     rel[n] = Some((&bufs.indirect_batch[bank], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
                     n += 1;
                 }
+                if (arena_ib & (1u8 << bank)) != 0 && let Some(arena) = bufs.fast_arena.as_ref() {
+                    rel[n] = Some((&arena[bank], D3D12_RESOURCE_STATE_INDEX_BUFFER));
+                    n += 1;
+                }
+                if (arena_hdr & (1u8 << bank)) != 0 && let Some(hdr) = bufs.fast_hdr.as_ref() {
+                    rel[n] = Some((&hdr[bank], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                    n += 1;
+                }
+                if (arena_disp & (1u8 << bank)) != 0 && let Some(disp) = bufs.arena_dispatch.as_ref() {
+                    rel[n] = Some((&disp[bank], D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT));
+                    n += 1;
+                }
+            }
+            if fast_pool_state != 0 && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+                let st = if fast_pool_state == 2 {
+                    crate::mesh_emu::COMPACT_READ_STATE
+                } else {
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER
+                };
+                rel[n] = Some((pool, st));
+                n += 1;
             }
             for i in 0..bufs.slot_count() {
-                let bit = 1u64 << i;
+                let bit = 1u128 << i;
                 let slot = bufs.slot(i);
                 if (out_mask & bit) != 0 && n < rel.len() {
                     rel[n] = Some((&slot.output, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE));
@@ -12967,9 +13216,38 @@ impl HostList {
                     D3D12_RESOURCE_STATE_COMMON,
                 ));
             }
+            if (arena_ib & (1u8 << bank)) != 0 && let Some(arena) = bufs.fast_arena.as_ref() {
+                barriers.push((
+                    &arena[bank],
+                    D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (arena_hdr & (1u8 << bank)) != 0 && let Some(hdr) = bufs.fast_hdr.as_ref() {
+                barriers.push((
+                    &hdr[bank],
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+            if (arena_disp & (1u8 << bank)) != 0 && let Some(disp) = bufs.arena_dispatch.as_ref() {
+                barriers.push((
+                    &disp[bank],
+                    D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                    D3D12_RESOURCE_STATE_COMMON,
+                ));
+            }
+        }
+        if fast_pool_state != 0 && let Some(pool) = bufs.fast_ib_pool.as_ref() {
+            let st = if fast_pool_state == 2 {
+                crate::mesh_emu::COMPACT_READ_STATE
+            } else {
+                D3D12_RESOURCE_STATE_INDEX_BUFFER
+            };
+            barriers.push((pool, st, D3D12_RESOURCE_STATE_COMMON));
         }
         for i in 0..bufs.slot_count() {
-            let bit = 1u64 << i;
+            let bit = 1u128 << i;
             let slot = bufs.slot(i);
             if (out_mask & bit) != 0 {
                 barriers.push((
@@ -13040,6 +13318,9 @@ impl HostList {
     /// allocators back. It stays closed and holds nothing to run
     /// ([`HostList::released`]) until it is opened again.
     pub(crate) fn release(&self) {
+        if !self.is_closed() {
+            self.close();
+        }
         self.clear();
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
@@ -13064,6 +13345,7 @@ impl HostList {
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
             self.closed.store(false, Ordering::Release);
+            self.close_prepared.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -13092,11 +13374,13 @@ impl HostList {
             deferred.mesh_emu_slot_cursor = None;
             deferred.mesh_emu_jumbo_cursor = None;
             deferred.mesh_emu_fast_cursor = None;
+            deferred.mesh_emu_fast_small_cursor = None;
             deferred.mesh_emu_om_tail.clear();
             deferred.mesh_emu_out_srv = 0;
             deferred.mesh_emu_ind_arg = 0;
             deferred.mesh_emu_batch_ind = 0;
             deferred.mesh_emu_batch_ind_idx = 0;
+            deferred.mesh_emu_fast_pool_state = 0;
             deferred.mesh_emu_title_args_clean = false;
             deferred.mesh_emu_map_srv = 0;
             deferred.mesh_emu_compact_read = 0;
@@ -13817,6 +14101,12 @@ impl HostList {
     pub(crate) fn mark(&self, repeat: Repeat) {
         let bits = u8::from(repeat.syncs) | (u8::from(repeat.again) << 1) | (u8::from(repeat.worked) << 2);
         self.repeat.store(bits, Ordering::Relaxed);
+    }
+
+    /// Marks `Repeat::syncs` on this host list without overwriting `again` or `worked`
+    /// (used when submission-time coalescing absorbs a trailing `LightBuf` that recorded `sync_wait`).
+    pub(crate) fn mark_syncs(&self) {
+        self.repeat.fetch_or(1, Ordering::Relaxed);
     }
 
     /// What [`HostList::mark`] was told.
@@ -16436,7 +16726,9 @@ impl Meter {
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
-            crate::mesh_emu::report(frames);
+            crate::mesh_emu::report(line_frames);
+            crate::list::report_merge(line_frames);
+            crate::queues::report(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
                 report();
             }
@@ -20994,6 +21286,7 @@ pub(crate) mod pix_test_support {
             title: false,
             dirty: std::sync::atomic::AtomicBool::new(false),
             closed: std::sync::atomic::AtomicBool::new(false),
+            close_prepared: std::sync::atomic::AtomicBool::new(false),
             twins: Mutex::default(),
             twin_kept: Mutex::default(),
             has_twin_kept: std::sync::atomic::AtomicBool::new(false),
