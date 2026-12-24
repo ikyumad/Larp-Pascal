@@ -53,7 +53,7 @@ Primeira versão confirmada no jogo, numa GTX 1060 6 GB. A v1.0-beta1 continua d
 
 - **De 3 a 10% menos tempo por quadro que o código da v1.0-beta1**, na mesma rua, com a mesma resolução e o mesmo upscaler ([tabela](#desempenho-medido)).
 - Triângulos invisíveis saem antes do desenho, cerca de metade das listas de comandos por quadro, novo otimizador de shaders e menos espera entre threads do processador.
-- **Opcional:** detalhe dos objetos conforme a resolução interna (em *Avançado*). No nosso teste ficou até 7% mais rápido, sem diferença percebida na imagem. Vem desligado.
+- **Detalhe dos objetos conforme a resolução interna.** O jogo escolhe o detalhe para 1080p, mas o upscaler renderiza menos. No nosso teste ficou de 1 a 7% mais rápido, sem diferença percebida na imagem. Vem ligado; dá para desligar em *Avançado*.
 
 **Launcher**
 
@@ -91,11 +91,21 @@ As cenas são livres, não um benchmark fixo.
 | 4.500 a 6.000 desenhos por quadro | 74,0 ms (13,5 FPS) | **70,7 ms (14,1 FPS)** |
 | 6.000 a 7.500 desenhos por quadro | 80,1 ms (12,5 FPS) | **72,4 ms (13,8 FPS)** |
 
+**Com XeSS-FG 2x** (1080p, XeSS Qualidade, detalhe conforme a resolução):
+
+| Cena | FPS reais | FPS na tela |
+|---|---|---|
+| Parado na rua | cerca de 15 | **30** |
+| Dirigindo pela cidade | cerca de 13 | **26** |
+
+"Na tela" conta os quadros gerados. O jogo continua respondendo no ritmo dos reais.
+
 ### Limites atuais
 
 - **30 FPS nativos são a meta, não o estado atual.** Espere cerca de 13 a 16 FPS reais numa GTX 1060 6 GB em 1080p com XeSS Qualidade. A placa e o processador (Ryzen 5 3600) limitam quase por igual.
 - **Estas placas não têm ray tracing.** A luz indireta é um substituto: mais uniforme que a do console, e leva até uns 20 segundos para se ajustar ao entrar num lugar bem mais claro ou mais escuro.
 - O jogo ocupa quase toda a memória de vídeo de uma placa de 6 GB, e 16 GB de RAM ficam perto do limite.
+- Em alta velocidade, por ruas onde você ainda não passou, o asfalto pode ficar borrado por alguns segundos até a textura carregar.
 - O MVFG deixa rastro atrás do carro e do personagem em velocidade.
 - Um travamento da placa (`0x887A0006`) aconteceu uma vez no desenvolvimento, com o código da v1.0-beta1. Não foi reproduzido e a causa é desconhecida.
 - As outras placas da série GTX 10 não foram testadas.

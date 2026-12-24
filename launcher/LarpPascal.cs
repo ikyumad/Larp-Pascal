@@ -113,7 +113,7 @@ static class Seletor
         en = LarpCore.IdiomaPadraoIngles();
         int preset = 2, legacyUpscaler = 4, fg = 1;
         string engine = null, scale = null, res = "1920x1080";
-        bool semMouse = false, skipUntouched = true, oneQueue = false, cardTimes = false, detalhe = false;
+        bool semMouse = false, skipUntouched = true, oneQueue = false, cardTimes = false, detalhe = true;
         try
         {
             if (File.Exists(path))
@@ -1439,19 +1439,19 @@ sealed class LauncherWindow : Window
         }
         else if (p == 1)
         {
-            txtInfoTitle.Text = en ? "What Xbox Series S Native includes (ZERO cuts):" : "O que tem no Xbox Series S Nativo (ZERO cortes):";
+            txtInfoTitle.Text = en ? "What Xbox Series S Native includes (no effect cuts):" : "O que tem no Xbox Series S Nativo (sem cortar efeitos):";
             txtInfoTag.Text = en ? "Original look \u00b7 Recommended" : "Visual original \u00b7 Recomendado";
             txtInfoBody.Text = en
-                ? "100% stock Series S look: GI, lighting, shadows, water, particles, grass, crowds (100%), and traffic (100%) untouched. Uses the stock Series S streaming budget (~1.3 GB pool), the smallest one: the best fit for 6 GB."
-                : "100% fiel ao console Series S: GI, ilumina\u00e7\u00e3o, sombras, \u00e1gua, part\u00edculas, grama, multid\u00e3o (100%) e tr\u00e1fego (100%) intactos. Usa o or\u00e7amento nativo do Series S (pool ~1,3 GB), o menor deles: \u00e9 o que melhor cabe em 6 GB.";
+                ? "Series S look: GI, lighting, shadows, water, particles, grass, crowds and traffic (100%) untouched. Object detail follows the render resolution (Advanced). Smallest streaming budget (~1.3 GB): the best fit for 6 GB."
+                : "Visual do Series S: GI, ilumina\u00e7\u00e3o, sombras, \u00e1gua, part\u00edculas, grama, multid\u00e3o e tr\u00e1fego (100%) intactos. O detalhe dos objetos segue a resolu\u00e7\u00e3o interna (Avan\u00e7ado). Menor or\u00e7amento de streaming (~1,3 GB): o que melhor cabe em 6 GB.";
         }
         else
         {
-            txtInfoTitle.Text = en ? "What Xbox Series X Native includes (ZERO cuts):" : "O que tem no Xbox Series X Nativo (ZERO cortes):";
+            txtInfoTitle.Text = en ? "What Xbox Series X Native includes (no effect cuts):" : "O que tem no Xbox Series X Nativo (sem cortar efeitos):";
             txtInfoTag.Text = en ? "Max fidelity \u00b7 Heavier" : "Fidelidade m\u00e1xima \u00b7 Mais pesado";
             txtInfoBody.Text = en
-                ? "100% stock Series X look: higher LOD draw distances, textures, reflections, shadows, and larger streaming pool (~2.2 GB). Not recommended on a GTX 1060: it does not fit in 6 GB of VRAM."
-                : "100% fiel ao console Series X: maior dist\u00e2ncia de detalhes (LOD), texturas, reflexos, sombras e pool de streaming (~2,2 GB). N\u00e3o recomendado na GTX 1060: n\u00e3o cabe nos 6 GB de VRAM.";
+                ? "Series X look: higher LOD draw distances, textures, reflections, shadows, and larger streaming pool (~2.2 GB). Not recommended on a GTX 1060: it does not fit in 6 GB of VRAM."
+                : "Visual do Series X: maior dist\u00e2ncia de detalhes (LOD), texturas, reflexos, sombras e pool de streaming (~2,2 GB). N\u00e3o recomendado na GTX 1060: n\u00e3o cabe nos 6 GB de VRAM.";
         }
 
         if (animateInfo)
@@ -1519,7 +1519,7 @@ sealed class LauncherWindow : Window
                 skipUntouched = true;
                 oneQueue = false;
                 cardTimes = false;
-                detalhe = false;
+                detalhe = true;
             }
             UpdateStateUi(true);
         }
@@ -1735,7 +1735,7 @@ sealed class AdvancedWindow : Window
             chkUntouched.IsChecked = true;
             chkOneQueue.IsChecked = false;
             chkCardTimes.IsChecked = false;
-            chkDetalhe.IsChecked = false;
+            chkDetalhe.IsChecked = true;
         };
         Grid.SetColumn(bFolder, 0); Grid.SetColumn(bLog, 1); Grid.SetColumn(bReset, 2);
         tools.Children.Add(bFolder); tools.Children.Add(bLog); tools.Children.Add(bReset);

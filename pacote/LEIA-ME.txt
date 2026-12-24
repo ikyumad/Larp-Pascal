@@ -57,7 +57,8 @@ O log fica em logs\play.log e é reescrito a cada partida.
 --------
 - F10 abre o menu gráfico, F9 mostra o painel de desempenho. Nos presets nativos, o
   launcher volta as opções do F10 ao padrão a cada partida.
-- Avançado > Detalhe dos objetos conforme a resolução interna: um pouco mais rápido.
+- O detalhe dos objetos segue a resolução interna (mais rápido). Para o detalhe
+  original, desmarque em Avançado.
 - O botão com o globo troca o idioma do launcher.
 - Geração de quadros: prefira XeSS-FG 2x ou desligado. O MVFG deixa rastro atrás do
   carro e do personagem em velocidade.

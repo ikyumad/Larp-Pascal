@@ -31,7 +31,12 @@ sealed class Escolha
     public readonly string UpscalerEngine, UpscalerScale;
     public readonly bool SemMouse, SkipUntouchedLists, OneQueue, CardTimes;
     // Detalhe dos objetos em 0,75 nos presets nativos: o jogo o escolhe para 1080p, e com upscaler renderizamos menos.
-    public bool DetalhePareado;
+    public bool DetalhePareado = true;
+    // So quando o upscaler renderiza bem menos que a saida; em TAAU, Ultra Qualidade e Native AA nao ha o que parear.
+    public bool UsaDetalhePareado
+    {
+        get { return DetalhePareado && UpscalerEngine != "off" && UpscalerScale != "native" && UpscalerScale != "ultra quality"; }
+    }
 
     // Campos derivados para user.env / settings.ini / dry-run
     public readonly string PresetMode, PresetLabel, ConsoleArg;
@@ -488,7 +493,7 @@ static class LarpCore
             note(exeName + " (" + AppVersion + ") em " + root);
             note(e.Resumo);
             if (e.SemMouse) note("Mouse e teclado: desligados (LARP_KBM=0)");
-            ApplySettings(Path.Combine(root, "data", "7952987A"), e.PresetMode, e.DetalhePareado);
+            ApplySettings(Path.Combine(root, "data", "7952987A"), e.PresetMode, e.UsaDetalhePareado);
             WriteEnv(Path.Combine(root, "user.env"), EnvLines(e, envHeader));
             note("user.env e settings.ini escritos");
 

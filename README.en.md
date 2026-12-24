@@ -45,7 +45,7 @@ First version confirmed in the game, on a GTX 1060 6 GB. v1.0-beta1 stays availa
 
 - **3 to 10% less time per frame than the code of v1.0-beta1**, same street, resolution and upscaler ([table](#measured-performance)).
 - Culled triangles are dropped before drawing, about half as many command lists per frame, new shader optimizer and less waiting between CPU threads.
-- **Optional:** object detail matched to the render resolution (*Advanced*). It was up to 7% faster in our test, with no difference noticed in the picture. Off by default.
+- **Object detail matched to the render resolution.** The game picks it for 1080p while the upscaler renders less. It was 1 to 7% faster in our test, with no difference noticed in the picture. On by default; turn it off in *Advanced*.
 
 **Launcher**
 
@@ -81,11 +81,21 @@ Free play, not a fixed benchmark.
 | 4,500 to 6,000 draws per frame | 74.0 ms (13.5 fps) | **70.7 ms (14.1 fps)** |
 | 6,000 to 7,500 draws per frame | 80.1 ms (12.5 fps) | **72.4 ms (13.8 fps)** |
 
+**With XeSS-FG 2x** (1080p, XeSS Quality, matched object detail):
+
+| Scene | Real fps | Fps on screen |
+|---|---|---|
+| Standing in the street | about 15 | **30** |
+| Driving through the city | about 13 | **26** |
+
+"On screen" counts the generated frames. The game still responds at the real rate.
+
 ### Current limits
 
 - **30 native fps is the goal, not the current state.** Expect about 13 to 16 real fps on a GTX 1060 6 GB at 1080p with XeSS Quality. Card and CPU (Ryzen 5 3600) are now almost equally the limit.
 - **No ray tracing on these cards.** The indirect light is a stand-in: more uniform than the console's, and it takes up to about 20 seconds to settle when you enter a much brighter or darker place.
 - The game fills nearly all the video memory of a 6 GB card, and 16 GB of RAM is close to the limit.
+- At high speed through streets you have not visited yet, the road can look blurry for a few seconds until its texture loads.
 - MVFG leaves a trail behind the car and the character at speed.
 - One graphics card hang (`0x887A0006`) happened once during development, with the code of v1.0-beta1. It was not reproduced and its cause is unknown.
 - Other GTX 10 cards are untested. See [what to expect from the other cards](#i-have-a-gtx-10-card-will-it-work-on-mine).
