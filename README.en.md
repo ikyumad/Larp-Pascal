@@ -2,6 +2,11 @@
 
 🌐 [Português (BR)](README.md) | **English**
 
+> [!NOTE]
+> **Found a problem? Your help is essential.** If you downloaded Larp Pascal and something went wrong (it does not open, closes by itself, shows a broken image, freezes), [open a **New issue**](https://github.com/ikyumad/Larp-Pascal/issues/new) describing what happened and attach your **`play.log`**. That file is what we use to find the cause of the error, fix it and update the project.
+>
+> The file is at `logs\play.log`, inside the Larp Pascal folder. **Grab it before you open the game again:** it is rewritten on every launch. The log may show your Windows user name in the folder path; replace it before sending, if you prefer.
+
 **Larp Pascal** is a fork of [Larp-Navi](https://github.com/kazin1898/Larp-Navi) tuned for NVIDIA Pascal cards (GTX 10 series), which have no hardware Mesh Shaders or ray tracing. Larp-Navi itself builds on [LarpCity](https://github.com/larpcity/larp) with the **larp-nomesh-patch**.
 
 The package contains no game files. You need your own legal copy. The project is not affiliated with the game's developer or publisher.
