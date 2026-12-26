@@ -3561,7 +3561,15 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         buf.push(merged::LightOp::BarrierGroups(saved));
         return;
     }
-    if let Some(list) = host_list_for(this, crate::cpucensus::Cause::Barrier) {
+    // A call of which nothing is left leaves a batch of emulated mesh draws
+    // open; one that records flushes it first (`title_groups`). What the
+    // batch's indirect draws read is waited for at its flush all the same.
+    let list = if crate::recordthreads::keep_batch() {
+        host_list_raw(this).inspect(|list| list.mesh_emu_mark_title_args_dirty())
+    } else {
+        host_list_for(this, crate::cpucensus::Cause::Barrier)
+    };
+    if let Some(list) = list {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

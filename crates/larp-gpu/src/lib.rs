@@ -115,7 +115,7 @@ pub mod query;
 pub mod queue;
 mod queues;
 mod record_stats;
-mod recordthreads;
+pub mod recordthreads;
 mod recordtimes;
 mod cpucensus;
 pub mod reflex;

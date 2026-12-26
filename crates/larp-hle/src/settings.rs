@@ -999,7 +999,7 @@ pub fn lod_scale_once() {
     if let Some(bits) = dyn_lod::tick(LOD_WANT.load(Ordering::Relaxed)) {
         LOD_WANT.store(bits, Ordering::Relaxed);
     }
-    let want = LOD_WANT.load(Ordering::Relaxed);
+    let want = larp_gpu::recordthreads::turn_detail().map_or_else(|| LOD_WANT.load(Ordering::Relaxed), f32::to_bits);
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };

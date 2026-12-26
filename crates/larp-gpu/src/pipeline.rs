@@ -875,7 +875,7 @@ pub(crate) fn is_skipped(this: This) -> bool {
 /// Whether `this`, about to be dispatched, is a ray resolve left out
 /// ([`ray_resolve`]); counts it.
 pub(crate) fn is_ray_resolve(this: This) -> bool {
-    let out = left_out(this) == SKIP_RAYS && crate::recordthreads::rays_out();
+    let out = left_out(this) == SKIP_RAYS;
     if out {
         RAYS_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
@@ -940,8 +940,7 @@ fn never_made(shaders: &[Arc<Shader>]) -> bool {
     if skipped_shader(shaders).is_some() {
         return true;
     }
-    // The alternation runs them by turns.
-    let out = crate::recordthreads::alternate().is_none() && ray_resolve(shaders) == Some(true);
+    let out = ray_resolve(shaders) == Some(true);
     if out {
         RAYS_NOT_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }

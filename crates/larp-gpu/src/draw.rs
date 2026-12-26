@@ -3960,6 +3960,11 @@ impl State {
             once!(mesh, "draw: a draw or mesh dispatch with another kind of pipeline is dropped");
             return false;
         }
+        if mesh && p.mesh_emu.is_some() {
+            // Never a real mesh dispatch: see [`State::dispatch_mesh`].
+            once!("draw: an emulated mesh pipeline reached a real mesh dispatch, dropped");
+            return false;
+        }
         if p.rects && self.topology != RECTANGLES {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("rectangle pipeline: drawn with another topology");
@@ -6356,10 +6361,21 @@ impl State {
         } else {
             x
         };
+        // Asked for once: a pipeline made between two asks would be found
+        // missing by the first and, emulated, run by the second as a real
+        // mesh dispatch, which a card without mesh shaders answers with a
+        // list that does not close (Larp-Navi v17.4, e6e89fe).
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            list.flush_mesh_emu(crate::cpucensus::Cause::CommonDraw);
+            self.queried(list, false);
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
+            #[cfg(feature = "diagnostics")]
+            dropped(self.pipeline);
+            return;
+        };
         // Emulated mesh path (direct DispatchMesh / DispatchMeshX).
-        if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
-            && p.mesh_emu.is_some()
-        {
+        if p.mesh_emu.is_some() {
             let p = self.quad_pipeline(p);
             if p.mesh_emu.is_some() {
                 if self.is_shadow_mesh_pass() {

@@ -13095,6 +13095,7 @@ impl HostList {
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
                 crate::cpucensus::flushed(cause, items.len());
+                crate::recordthreads::mesh_flushed();
                 crate::mesh_emu::flush_batch(self, &items, &tail);
                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
             }
@@ -13154,6 +13155,7 @@ impl HostList {
         };
         if !items.is_empty() || !tail.is_empty() {
             crate::cpucensus::flushed(cause, items.len());
+            crate::recordthreads::mesh_flushed();
             crate::recordtimes::timed(crate::recordtimes::MESH_FLUSH, || crate::mesh_emu::flush_batch(self, &items, &tail));
             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
         }

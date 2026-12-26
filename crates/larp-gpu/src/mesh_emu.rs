@@ -255,7 +255,7 @@ pub(crate) fn arena_batch_limit() -> usize {
             .filter(|&v| (1..=ARENA_MAX_DRAWS).contains(&v))
             .unwrap_or(ARENA_DEFAULT_DRAWS)
     });
-    crate::mesh_guard::limit(limit)
+    crate::mesh_guard::limit(crate::recordthreads::turn_batch_limit().unwrap_or(limit))
 }
 
 fn arena_bank_size_for(value: Option<&str>) -> Option<u64> {

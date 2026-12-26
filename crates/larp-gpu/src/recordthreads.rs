@@ -1,6 +1,6 @@
 //! The priority of the threads that record the title's lists
-//! (`LARP_RECORD_PRIORITY`), and the measuring aid that turns it and
-//! `LARP_RAY_RESOLVE` on and off by turns within one run
+//! (`LARP_RECORD_PRIORITY`), and the measuring aid that turns three things
+//! about the emulated geometry on and off by turns within one run
 //! (`LARP_ALTERNATE_S`).
 //!
 //! The title's recording threads run at the priority the title gives them,
@@ -10,7 +10,7 @@
 //! measured it on a processor of six cores.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -48,7 +48,7 @@ fn asked() -> i32 {
 /// The steps of now, read from the environment the first time.
 #[cold]
 fn wanted() -> i32 {
-    let steps = if alternate().is_some() { 0 } else { asked() };
+    let steps = asked();
     match WANTED.compare_exchange(UNREAD, steps, Relaxed, Relaxed) {
         Ok(_) => steps,
         Err(set) => set,
@@ -99,14 +99,14 @@ fn change(have: i32, own: i32) -> (i32, i32) {
 }
 
 /// `LARP_ALTERNATE_S=<seconds>` (5 to 60; off unless set), a measuring aid,
-/// never for play: the two optimizations go off and on by turns, so that one
-/// run at one place compares them.
+/// never for play: the three things of [`TURNS`] go off and on by turns, so
+/// that one run at one place compares them.
 pub(crate) fn alternate() -> Option<Duration> {
     static EVERY: OnceLock<Option<Duration>> = OnceLock::new();
     *EVERY.get_or_init(|| {
         let every = parse_alternate(std::env::var("LARP_ALTERNATE_S").ok().as_deref());
         if let Some(every) = every {
-            tracing::info!(seconds = every.as_secs(), "alternate: ray resolve and recording priority go off and on by turns (LARP_ALTERNATE_S)");
+            tracing::info!(seconds = every.as_secs(), "alternate: batches kept over empty barriers, batches of 512 and object detail 0.5 go off and on by turns (LARP_ALTERNATE_S)");
         }
         every
     })
@@ -117,26 +117,66 @@ fn parse_alternate(value: Option<&str>) -> Option<Duration> {
     (5..=60).contains(&n).then(|| Duration::from_secs(n))
 }
 
-/// Whether the ray resolves are left out now ([`alternate`] only).
-static RAYS_OUT: AtomicBool = AtomicBool::new(false);
+/// What the turn of now has on ([`alternate`] only): [`TURNS`]' three.
+static KEEP: AtomicBool = AtomicBool::new(false);
+static BIG: AtomicBool = AtomicBool::new(false);
+static NEAR: AtomicBool = AtomicBool::new(false);
 
-/// Whether the programs that shade what rays hit are left out at this moment.
-pub(crate) fn rays_out() -> bool {
-    alternate().is_none() || RAYS_OUT.load(Relaxed)
+/// Batches of emulated mesh draws put on the title's lists so far
+/// (counted with [`alternate`] only).
+static FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn mesh_flushed() {
+    if alternate().is_some() {
+        FLUSHES.fetch_add(1, Relaxed);
+    }
 }
 
-/// The turns: (ray resolves left out, priority up). Each differs from the
-/// one before it in one of the two, so slow changes of the scene fall on all.
-const TURNS: [(bool, bool); 4] = [(false, false), (true, false), (true, true), (false, true)];
+/// Whether a batch of emulated mesh draws stays open over a barrier call of
+/// which nothing is left to record (`LARP_MESH_KEEP_BATCH`, on unless `0`).
+/// After Larp-Navi v17.4 (3b69cc0, GPL-3.0-or-later).
+pub(crate) fn keep_batch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if alternate().is_some() {
+        return KEEP.load(Relaxed);
+    }
+    *ON.get_or_init(|| !std::env::var("LARP_MESH_KEEP_BATCH").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+}
 
-/// Left out of a turn's figures: frames begun before the change.
-const SETTLE: Duration = Duration::from_millis(1500);
+/// The most arena draws a batch takes in this turn ([`alternate`] only).
+pub(crate) fn turn_batch_limit() -> Option<usize> {
+    alternate().map(|_| if BIG.load(Relaxed) { 512 } else { 256 })
+}
+
+/// The object detail distance of this turn, where it is not the player's
+/// own ([`alternate`] only).
+pub fn turn_detail() -> Option<f32> {
+    (alternate().is_some() && NEAR.load(Relaxed)).then_some(0.5)
+}
+
+/// The turns: (batches kept over empty barriers, batches of 512, object
+/// detail 0.5). Each differs from the one before it in one of the three, so
+/// slow changes of the scene fall on all.
+const TURNS: [(bool, bool, bool); 8] = [
+    (false, false, false),
+    (true, false, false),
+    (true, true, false),
+    (false, true, false),
+    (false, true, true),
+    (true, true, true),
+    (true, false, true),
+    (false, false, true),
+];
+
+/// Left out of a turn's figures: frames begun before the change, and those
+/// in which the title takes up another object detail.
+const SETTLE: Duration = Duration::from_millis(3000);
 
 struct Turn {
     at: usize,
     began: Instant,
     times: Vec<u32>,
-    /// Draws, and dispatches left out, at the first frame counted.
+    /// Draws, and mesh batches recorded, at the first frame counted.
     counts: Option<(u64, u64)>,
 }
 
@@ -148,34 +188,36 @@ pub(crate) fn frame(now: Instant, interval: Duration) {
     let turn = slot.get_or_insert_with(|| Turn { at: 0, began: now, times: Vec::new(), counts: None });
     let into = now.saturating_duration_since(turn.began);
     if into >= SETTLE {
-        turn.counts.get_or_insert_with(|| (crate::draw::drawn(), crate::pipeline::rays_left_out()));
+        turn.counts.get_or_insert_with(|| (crate::draw::drawn(), FLUSHES.load(Relaxed)));
         turn.times.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
     }
     if into < every {
         return;
     }
-    if let Some((draws, left)) = turn.counts.take()
+    if let Some((draws, flushes)) = turn.counts.take()
         && turn.times.len() > 1
     {
         let n = turn.times.len();
         let mean = turn.times.iter().map(|&t| f64::from(t)).sum::<f64>() / n as f64 / 1000.0;
         turn.times.sort_unstable();
-        let (rays, priority) = TURNS[turn.at];
+        let (keep, big, near) = TURNS[turn.at];
         // The counts begin with the first frame's end.
         let frames = (n - 1) as f64;
         tracing::info!(
-            "alternate: rays_out={} priority={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} left_out={:.0}",
-            u8::from(rays),
-            u8::from(priority),
+            "alternate: keep={} batch512={} detail05={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} flushes={:.1}",
+            u8::from(keep),
+            u8::from(big),
+            u8::from(near),
             f64::from(turn.times[n / 2]) / 1000.0,
             crate::draw::drawn().saturating_sub(draws) as f64 / frames,
-            crate::pipeline::rays_left_out().saturating_sub(left) as f64 / frames,
+            FLUSHES.load(Relaxed).saturating_sub(flushes) as f64 / frames,
         );
     }
     let at = (turn.at + 1) % TURNS.len();
-    let (rays, priority) = TURNS[at];
-    RAYS_OUT.store(rays, Relaxed);
-    WANTED.store(if priority { asked() } else { 0 }, Relaxed);
+    let (keep, big, near) = TURNS[at];
+    KEEP.store(keep, Relaxed);
+    BIG.store(big, Relaxed);
+    NEAR.store(near, Relaxed);
     *turn = Turn { at, began: now, times: Vec::new(), counts: None };
 }
 
@@ -221,12 +263,12 @@ mod tests {
     }
 
     #[test]
-    fn each_turn_changes_one_thing_and_all_four_come_by() {
-        for i in 0..4 {
-            let (a, b) = (TURNS[i], TURNS[(i + 1) % 4]);
-            assert_eq!(u8::from(a.0 != b.0) + u8::from(a.1 != b.1), 1);
+    fn each_turn_changes_one_thing_and_all_eight_come_by() {
+        for i in 0..8 {
+            let (a, b) = (TURNS[i], TURNS[(i + 1) % 8]);
+            assert_eq!(u8::from(a.0 != b.0) + u8::from(a.1 != b.1) + u8::from(a.2 != b.2), 1);
         }
-        assert_eq!(TURNS.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+        assert_eq!(TURNS.iter().collect::<std::collections::HashSet<_>>().len(), 8);
     }
 
     #[test]
