@@ -1,6 +1,6 @@
 //! The priority of the threads that record the title's lists
 //! (`LARP_RECORD_PRIORITY`), and the measuring aid that turns three things
-//! about the emulated geometry on and off by turns within one run
+//! ([`TURNS`]) on and off by turns within one run
 //! (`LARP_ALTERNATE_S`).
 //!
 //! The title's recording threads run at the priority the title gives them,
@@ -106,7 +106,7 @@ pub(crate) fn alternate() -> Option<Duration> {
     *EVERY.get_or_init(|| {
         let every = parse_alternate(std::env::var("LARP_ALTERNATE_S").ok().as_deref());
         if let Some(every) = every {
-            tracing::info!(seconds = every.as_secs(), "alternate: batches kept over empty barriers, batches of 512 and object detail 0.5 go off and on by turns (LARP_ALTERNATE_S)");
+            tracing::info!(seconds = every.as_secs(), "alternate: no Reflex sleep, batches of 512 and object detail 0.5 go off and on by turns (LARP_ALTERNATE_S)");
         }
         every
     })
@@ -118,7 +118,7 @@ fn parse_alternate(value: Option<&str>) -> Option<Duration> {
 }
 
 /// What the turn of now has on ([`alternate`] only): [`TURNS`]' three.
-static KEEP: AtomicBool = AtomicBool::new(false);
+static AWAKE: AtomicBool = AtomicBool::new(false);
 static BIG: AtomicBool = AtomicBool::new(false);
 static NEAR: AtomicBool = AtomicBool::new(false);
 
@@ -133,14 +133,18 @@ pub(crate) fn mesh_flushed() {
 }
 
 /// Whether a batch of emulated mesh draws stays open over a barrier call of
-/// which nothing is left to record (`LARP_MESH_KEEP_BATCH`, on unless `0`).
-/// After Larp-Navi v17.4 (3b69cc0, GPL-3.0-or-later).
+/// which nothing is left to record (`LARP_MESH_KEEP_BATCH=1`; off unless
+/// set: on a GTX 1060 it took no batch away). After Larp-Navi v17.4
+/// (3b69cc0, GPL-3.0-or-later).
 pub(crate) fn keep_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    if alternate().is_some() {
-        return KEEP.load(Relaxed);
-    }
-    *ON.get_or_init(|| !std::env::var("LARP_MESH_KEEP_BATCH").is_ok_and(|v| matches!(v.trim(), "0" | "off")))
+    *ON.get_or_init(|| std::env::var("LARP_MESH_KEEP_BATCH").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Whether the game tick begins without the driver's Reflex sleep in this
+/// turn ([`alternate`] only).
+pub(crate) fn turn_awake() -> bool {
+    alternate().is_some() && AWAKE.load(Relaxed)
 }
 
 /// The most arena draws a batch takes in this turn ([`alternate`] only).
@@ -154,7 +158,7 @@ pub fn turn_detail() -> Option<f32> {
     (alternate().is_some() && NEAR.load(Relaxed)).then_some(0.5)
 }
 
-/// The turns: (batches kept over empty barriers, batches of 512, object
+/// The turns: (no Reflex sleep before the game tick, batches of 512, object
 /// detail 0.5). Each differs from the one before it in one of the three, so
 /// slow changes of the scene fall on all.
 const TURNS: [(bool, bool, bool); 8] = [
@@ -200,12 +204,12 @@ pub(crate) fn frame(now: Instant, interval: Duration) {
         let n = turn.times.len();
         let mean = turn.times.iter().map(|&t| f64::from(t)).sum::<f64>() / n as f64 / 1000.0;
         turn.times.sort_unstable();
-        let (keep, big, near) = TURNS[turn.at];
+        let (awake, big, near) = TURNS[turn.at];
         // The counts begin with the first frame's end.
         let frames = (n - 1) as f64;
         tracing::info!(
-            "alternate: keep={} batch512={} detail05={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} flushes={:.1}",
-            u8::from(keep),
+            "alternate: awake={} batch512={} detail05={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} flushes={:.1}",
+            u8::from(awake),
             u8::from(big),
             u8::from(near),
             f64::from(turn.times[n / 2]) / 1000.0,
@@ -214,8 +218,8 @@ pub(crate) fn frame(now: Instant, interval: Duration) {
         );
     }
     let at = (turn.at + 1) % TURNS.len();
-    let (keep, big, near) = TURNS[at];
-    KEEP.store(keep, Relaxed);
+    let (awake, big, near) = TURNS[at];
+    AWAKE.store(awake, Relaxed);
     BIG.store(big, Relaxed);
     NEAR.store(near, Relaxed);
     *turn = Turn { at, began: now, times: Vec::new(), counts: None };

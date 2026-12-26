@@ -6,7 +6,7 @@
 - **Base direta:** **[Larp-Navi](https://github.com/kazin1898/Larp-Navi)** v16.9.1, de **Caique V (kazin1898)**, GPL-3.0-or-later. O histórico de commits foi mantido.
 - **Portado do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, root delta, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC`, ajuste do `mimalloc` e o launcher WPF, adaptado para o `Larp Pascal.exe`.
 - **Portado do Larp-Navi v17.1 a v17.3:** descarte de triângulos no shader (`LARP_MESH_FAST_COMPACT`), deslocamentos empacotados (`LARP_PACKED_SHIFTS`), otimizador de shaders, arena linear de índices (`LARP_MESH_ARENA`), união de listas de comandos (`LARP_MERGE_LISTS`), luz ambiente mais rápida e ajustes de filas e alocadores.
-- **Portado do Larp-Navi v17.4 (Rodada 32):** correção da corrida no desenho de malha emulada (`e6e89fe`) e lote de malha aberto sobre barreiras vazias (`LARP_MESH_KEEP_BATCH`, `3b69cc0`).
+- **Portado do Larp-Navi v17.4 (Rodada 32):** correção da corrida no desenho de malha emulada (`e6e89fe`) e lote de malha aberto sobre barreiras vazias (`LARP_MESH_KEEP_BATCH`, desligado por padrão, `3b69cc0`).
 - **Portado do Vockstar 10 Series 0.2.01** (**Vronify**, sobre o Ocean Drive de **SpaYco** e o VIctory, GPL-3.0-or-later): a lista e a ideia de `LARP_RAY_RESOLVE` e a prioridade de `LARP_RECORD_PRIORITY`.
 
 Tudo abaixo são os créditos do Larp-Navi, sem alteração.

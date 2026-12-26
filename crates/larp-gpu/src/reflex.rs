@@ -387,7 +387,7 @@ fn sleep_enabled() -> bool {
 pub fn tick_begin() {
     let Some(api) = api() else { return };
     let frame = number();
-    if sleep_enabled() {
+    if sleep_enabled() && !crate::recordthreads::turn_awake() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let before = Instant::now();
         let refused = if api.streamline {
