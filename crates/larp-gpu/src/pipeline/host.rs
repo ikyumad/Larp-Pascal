@@ -546,6 +546,22 @@ impl Plan {
 }
 
 impl Stage {
+    /// Whether a bind gives this stage the root arguments it gives `other`:
+    /// the same program, its arguments at the same root parameters. True of
+    /// a mesh program's two halves (the compute one that writes the indices
+    /// and the vertex one that runs it again), each the first stage of its
+    /// root signature.
+    pub(crate) fn binds_as(&self, other: &Stage) -> bool {
+        Arc::ptr_eq(&self.shader, &other.shader)
+            && self.quad == other.quad
+            && self.user_data == other.user_data
+            && self.root_cbvs == other.root_cbvs
+            && self.root_srvs == other.root_srvs
+            && self.root_uavs == other.root_uavs
+            && self.walks_listed == other.walks_listed
+            && self.heap_structures == other.heap_structures
+    }
+
     pub(crate) fn translated(&self) -> &Translated {
         if self.quad { self.shader.quad_translated() } else { self.shader.translated() }
             .expect("host pipelines are made from translated shaders")
@@ -559,6 +575,9 @@ pub(crate) struct FastMeshPipeline {
     pub(crate) gfx_pso: ID3D12PipelineState,
     pub(crate) gfx_root: ID3D12RootSignature,
     pub(crate) gfx_stages: Vec<Stage>,
+    /// The first of `gfx_stages` binds as the compute half does
+    /// ([`Stage::binds_as`]): a draw works its arguments out once.
+    pub(crate) shares_stage: bool,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_base_param: u32,
     pub(crate) gfx_map_param: u32,
@@ -1307,6 +1326,7 @@ impl HostPipeline {
                 tracing::info!(shader = %ms_shader.hash, indexed, indices_only, compacted, "mesh fast pipeline accepted");
                 Some(FastMeshPipeline {
                     cs_pso, cs_root, cs_ib_param, gfx_pso, gfx_root,
+                    shares_stage: bound.first().is_some_and(|s| s.binds_as(&cs_stage)),
                     gfx_stages: bound, gfx_srv_param, gfx_base_param, gfx_map_param, indexed, indices_only, compacted,
                     used: std::sync::atomic::AtomicBool::new(false),
                 })

@@ -49,6 +49,7 @@ O launcher reescreve o user.env a cada partida. Ajustes seus vão no arquivo use
 - Falhas na geometria:                $env:LARP_MESH_ARENA = '0'
 - Listas ou texturas piscando:        $env:LARP_MERGE_LISTS = '0'
 - Luz indireta antiga (mancha à noite): $env:LARP_AMBIENT_STEADY = '0'
+- Interiores como na v1.0 (portas e janelas estouradas): $env:LARP_AMBIENT_ROOM = '0'
 Trocar os dois primeiros recompila shaders ou pipelines na abertura seguinte.
 O log fica em logs\play.log e é reescrito a cada partida.
 

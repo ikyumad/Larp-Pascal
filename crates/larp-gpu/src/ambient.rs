@@ -540,6 +540,22 @@ static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
 #define STEADY_RATE 0.01
 #endif
 static const float STEADY_CAP = 3.0;
+// `LARP_AMBIENT_ROOM`: with `STEADY`, the mean falls no lower than this share of the light
+// of the last minutes (the mean's `a`: the plain mean of the cells, which follows a brighter
+// place or a slow change as the mean does, and a sudden darker one, a room entered, slowly).
+#ifndef ROOM
+#define ROOM 0.0
+#endif
+// (Darker than this share of it: another place, not a change of the hour. A room with a
+// window shows about 0.4 of what the reference has fallen to; at dusk outdoors it is 0.86.)
+static const float ROOM_DARKER = 0.6;
+static const float ROOM_FALL = 0.0003;
+// `LARP_AMBIENT_INSIDE`: in a room (the mean near `ROOM` of that light), the most of the
+// title's own light, as a multiple of the estimate. By day its probes give the sky's light,
+// with no wall before it, to what is near a door or a window. 0: all of it.
+#ifndef INSIDE
+#define INSIDE 0.0
+#endif
 #ifndef HOLD
 #define HOLD 0.0
 #endif
@@ -756,11 +772,12 @@ void keep(uint3 at : SV_DispatchThreadID) {
     }
     cells[at.y * CX + at.x] = float4(sum / 25.0, 1.0);
 }
-groupshared float3 sh_mean[64];
+groupshared float4 sh_mean[64];
 [RootSignature(RS)]
 [numthreads(64, 1, 1)]
 void mean(uint tid : SV_GroupIndex) {
-    float3 acc = 0;
+    // (a: the cells' own brightness, not held to the cap.)
+    float4 acc = 0;
 #if STEADY
     // A cell counts for no more than `STEADY_CAP` times the mean so far: headlights or a
     // lit window coming into view move it by little, a brighter place still raises it.
@@ -768,10 +785,11 @@ void mean(uint tid : SV_GroupIndex) {
     float cap = STEADY_CAP * max(dot(so_far.rgb, LUMA), 1e-4);
     for (uint i = tid; i < CELLS; i += 64) {
         float3 c = cells[i].rgb;
-        acc += so_far.a > 0.0 ? c * min(1.0, cap / max(dot(c, LUMA), 1e-6)) : c;
+        float bright = dot(c, LUMA);
+        acc += float4(so_far.a > 0.0 ? c * min(1.0, cap / max(bright, 1e-6)) : c, bright);
     }
 #else
-    for (uint i = tid; i < CELLS; i += 64) acc += cells[i].rgb;
+    for (uint i = tid; i < CELLS; i += 64) acc.rgb += cells[i].rgb;
 #endif
     sh_mean[tid] = acc;
     GroupMemoryBarrierWithGroupSync();
@@ -782,13 +800,28 @@ void mean(uint tid : SV_GroupIndex) {
     }
     if (tid == 0) {
         float4 was = cells[CELLS];
-        float3 now = sh_mean[0] / CELLS;
+        float3 now = sh_mean[0].rgb / CELLS;
 #if STEADY
         float rate = STEADY_RATE;
 #else
         float rate = HOLD > 0.0 && dot(now, LUMA) < dot(was.rgb, LUMA) ? follow * 0.25 : follow;
 #endif
-        cells[CELLS] = float4(was.a > 0.0 ? lerp(was.rgb, now, rate) : now, 1.0);
+        float3 room = was.a > 0.0 ? lerp(was.rgb, now, rate) : now;
+        float lately = 1.0;
+#if STEADY
+        // Each cell counts for `STEADY_CAP` times the mean at most, so in a room the mean
+        // lights, with a window in a small part of the picture, the mean would fall without
+        // end: a darker room gives a darker mean. What is missing is added without colour
+        // (scaled up, the mean would take the walls' colour more at each turn).
+        if (ROOM > 0.0) {
+            float plain = sh_mean[0].a / CELLS;
+            lately = was.a > 0.0 ? lerp(was.a, plain, plain < ROOM_DARKER * was.a ? ROOM_FALL : rate) : plain;
+            lately = isnan(lately) || isinf(lately) ? 1e-6 : max(lately, 1e-6);
+            room += max(ROOM * lately - dot(room, LUMA), 0.0);
+        }
+#endif
+        // (a: more than 0, which says that a mean stands.)
+        cells[CELLS] = float4(room, lately);
     }
 }
 #endif
@@ -1199,6 +1232,15 @@ void raise(uint3 at : SV_DispatchThreadID) {
 #if !(TITLE & 2)
     was *= min(1.0, top / max(has, 1e-6));
 #endif
+#if STEADY
+    if (ROOM > 0.0 && INSIDE > 0.0) {
+        float of_lately = dot(room, LUMA) / max(cells[CELLS].a, 1e-6);
+        float inside = 1.0 - smoothstep(1.5 * ROOM, 3.0 * ROOM, of_lately);
+        // (Each colour by itself: held by brightness alone, the sky's blue stayed on
+        // doors and beds.)
+        was = lerp(was, min(was, max(found, 0.0) * INSIDE), inside);
+    }
+#endif
     // Never under `least` times the estimate (1 without rays; the band's with them).
     float3 now = max(was, found * least);
     light[p] = pack(now);
@@ -1290,6 +1332,42 @@ fn steady_rate() -> Option<f32> {
     })
 }
 
+/// `LARP_AMBIENT_ROOM=<share>` (0 to 0.5; 0.25 if not given; 0: off): with
+/// [`steady`], the least the slow mean falls to, as a share of the light of the last
+/// minutes. Without it a room by day goes dark within a minute of entering it, and the
+/// title's exposure, which follows, burns out its windows and doors (measured 2026-12-25:
+/// exposure 0.0006 at the door, 0.013 after 45 s, 1.2 before a dark corner).
+fn room() -> f32 {
+    static ROOM: OnceLock<f32> = OnceLock::new();
+    *ROOM.get_or_init(|| {
+        let share = room_from(std::env::var("LARP_AMBIENT_ROOM").ok().as_deref());
+        if share > 0.0 && steady() {
+            tracing::info!(share, "a room keeps a share of the light of the last minutes (LARP_AMBIENT_ROOM)");
+        }
+        share
+    })
+}
+
+fn room_from(set: Option<&str>) -> f32 {
+    const SHARE: f32 = 0.25;
+    match set {
+        None => SHARE,
+        Some(v) => v.trim().parse().ok().filter(|s: &f32| (0.0..=0.5).contains(s)).unwrap_or(SHARE),
+    }
+}
+
+/// `LARP_AMBIENT_INSIDE=<multiple>` (1 to 16; 1 if not given; 0: off): with [`room`], the
+/// most of the title's own light in a room by day, as a multiple of the estimate.
+fn inside() -> f32 {
+    static INSIDE: OnceLock<f32> = OnceLock::new();
+    *INSIDE.get_or_init(|| inside_from(std::env::var("LARP_AMBIENT_INSIDE").ok().as_deref()))
+}
+
+fn inside_from(set: Option<&str>) -> f32 {
+    const MOST: f32 = 1.0;
+    set.and_then(|v| v.trim().parse().ok()).filter(|m: &f32| *m == 0.0 || (1.0..=16.0).contains(m)).unwrap_or(MOST)
+}
+
 fn steady_from(set: Option<&str>) -> Option<f32> {
     match set?.trim() {
         "1" => Some(0.01),
@@ -1339,12 +1417,14 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let mut pipeline = |part: &str, entry| -> windows::core::Result<ID3D12PipelineState> {
         let code = crate::host::compile(
             &format!(
-                "#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n#define TITLE {}\n#define STEADY {}\n#define STEADY_RATE {:?}\n{SOURCE}",
+                "#define {part}\n#define HOLD {:?}\n#define FLOOR {:?}\n#define TITLE {}\n#define STEADY {}\n#define STEADY_RATE {:?}\n#define ROOM {:?}\n#define INSIDE {:?}\n{SOURCE}",
                 hold(),
                 floor_level(),
                 title_kept(),
                 u32::from(steady()),
-                steady_rate().unwrap_or(0.01)
+                steady_rate().unwrap_or(0.01),
+                room(),
+                inside()
             ),
             entry,
             s!("cs_5_1"),
@@ -2138,6 +2218,8 @@ mod tests {
             ("RAISE\n#define TITLE 3", s!("raise")),
             ("RAISE\n#define TITLE 3\n#define STEADY 1", s!("raise")),
             ("KEEP\n#define STEADY 1", s!("mean")),
+            ("KEEP\n#define STEADY 1\n#define ROOM 0.12", s!("mean")),
+            ("RAISE\n#define TITLE 3\n#define STEADY 1\n#define ROOM 0.25\n#define INSIDE 1.5", s!("raise")),
             ("AIR", s!("clear_air")),
             ("AIR\n#define AIR_ROOM", s!("clear_air")),
             ("REFLECT", s!("reflect_light")),
@@ -2153,6 +2235,14 @@ mod tests {
     fn steady_takes_a_switch_or_a_rate() {
         let got = [None, Some("0"), Some("1"), Some("0.025"), Some("0.5"), Some("nan"), Some("on")].map(steady_from);
         assert_eq!(got, [None, None, Some(0.01), Some(0.025), None, None, None]);
+    }
+
+    #[test]
+    fn a_rooms_share_is_taken_within_its_bounds() {
+        let got = [None, Some("0"), Some(" 0.2 "), Some("0.9"), Some("nan"), Some("on")].map(room_from);
+        assert_eq!(got, [0.25, 0.0, 0.2, 0.25, 0.25, 0.25]);
+        let got = [None, Some("0"), Some("3"), Some("0.5"), Some("nan")].map(inside_from);
+        assert_eq!(got, [1.0, 0.0, 3.0, 1.0, 1.0]);
     }
 
     #[test]

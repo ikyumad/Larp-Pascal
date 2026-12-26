@@ -45,8 +45,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 #[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16B16A16_TYPELESS, DXGI_FORMAT_R32G32B32A32_FLOAT,
+    DXGI_FORMAT_R32G32B32A32_TYPELESS,
+};
 
 use crate::host::{Host, HostList};
 
@@ -198,6 +203,9 @@ pub(crate) fn mapped(
             add(MAP_BUFFER, 1);
             #[cfg(feature = "diagnostics")]
             buffers::judge_read(address);
+            if crate::perf_flags::exposure_log() {
+                exposure_log(resource as usize, address);
+            }
             Some(address as *mut u8)
         }
         Err(why) => {
@@ -210,6 +218,129 @@ pub(crate) fn mapped(
             );
             None
         }
+    }
+}
+
+// ----- The exposure log -----
+//
+// `LARP_EXPOSURE_LOG=1` (`crate::perf_flags::exposure_log`): what the title's
+// CPU is about to read in a 1x1 half-float texture it Maps, its exposure
+// values if it is one of the exposure targets. It reads and changes nothing.
+
+/// The textures listed, at most.
+const LISTED: usize = 32;
+/// The textures whose values are said, at most at once.
+const SAID: usize = 8;
+/// A texture not Mapped for this long gives its place to another.
+const GONE: Duration = Duration::from_secs(5);
+/// Between two lines of one texture's values.
+const EVERY: Duration = Duration::from_secs(1);
+
+/// What has been logged.
+#[derive(Default)]
+struct ExposureLog {
+    /// Each distinct texture listed: resource, format and size.
+    listed: Vec<(usize, i32, [u32; 3])>,
+    /// By texture: when it was last Mapped and when its values were last
+    /// said.
+    said: Vec<(usize, Instant, Instant)>,
+}
+
+impl ExposureLog {
+    /// Whether `texture` is to be listed: at its first sight, for the first
+    /// [`LISTED`].
+    fn list(&mut self, texture: (usize, i32, [u32; 3])) -> bool {
+        if self.listed.len() >= LISTED || self.listed.contains(&texture) {
+            return false;
+        }
+        self.listed.push(texture);
+        true
+    }
+
+    /// Whether the values of `resource`, Mapped at `now`, are to be said: at
+    /// most once every [`EVERY`], for at most [`SAID`] textures at a time.
+    fn due(&mut self, resource: usize, now: Instant) -> bool {
+        if let Some((_, seen, said)) = self.said.iter_mut().find(|s| s.0 == resource) {
+            *seen = now;
+            if now.saturating_duration_since(*said) < EVERY {
+                return false;
+            }
+            *said = now;
+            return true;
+        }
+        if self.said.len() >= SAID {
+            self.said.retain(|&(_, seen, _)| now.saturating_duration_since(seen) < GONE);
+            if self.said.len() >= SAID {
+                return false;
+            }
+        }
+        self.said.push((resource, now, now));
+        true
+    }
+}
+
+/// Of a buffer of this footprint that holds one texel of four floats,
+/// whether they are halves (`R16G16B16A16`, typeless or float) or whole
+/// (`R32G32B32A32`, the same two: the exposure targets the title Maps, seen
+/// 2026-12-25); none for any other.
+fn one_float4(format: i32, size: [u32; 3]) -> Option<bool> {
+    if size != [1, 1, 1] {
+        None
+    } else if format == DXGI_FORMAT_R16G16B16A16_TYPELESS.0 || format == DXGI_FORMAT_R16G16B16A16_FLOAT.0 {
+        Some(true)
+    } else if format == DXGI_FORMAT_R32G32B32A32_TYPELESS.0 || format == DXGI_FORMAT_R32G32B32A32_FLOAT.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The exposure target's texel, as `PS_CalculateExposure` writes it: .x the
+/// exposure, .y its EV, .z the EV it adapts to, and .w's bits as they are.
+/// (`halves`: as [`one_float4`] says.)
+fn exposure_values(texel: [u8; 16], halves: bool) -> ([f32; 3], u32) {
+    let half = |i: usize| u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]);
+    let whole = |i: usize| u32::from_le_bytes(std::array::from_fn(|b| texel[4 * i + b]));
+    if halves {
+        (std::array::from_fn(|i| crate::primitive::half_to_f32(half(i))), u32::from(half(3)))
+    } else {
+        (std::array::from_fn(|i| f32::from_bits(whole(i))), whole(3))
+    }
+}
+
+/// The line of a texel's values.
+fn exposure_line(resource: usize, address: usize, texel: [u8; 16], halves: bool) -> String {
+    let ([exposure, ev, target], w) = exposure_values(texel, halves);
+    format!(
+        "exposure log: texture {resource:#x} buffer {address:#x} exposure {exposure:.5} ev {ev:.4} \
+         ev_target {target:.4} w {w:#x}"
+    )
+}
+
+/// A read Map of `resource` answered with its buffer at `address`.
+fn exposure_log(resource: usize, address: usize) {
+    static LOG: std::sync::Mutex<Option<ExposureLog>> = std::sync::Mutex::new(None);
+    let Some(peek) = buffers::peek(resource) else {
+        return;
+    };
+    let size = [peek.width, peek.height, peek.depth];
+    let texel = peek.first.zip(one_float4(peek.format, size));
+    let (listed, due) = {
+        let mut log = LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let log = log.get_or_insert_default();
+        (log.list((resource, peek.format, size)), texel.is_some() && log.due(resource, Instant::now()))
+    };
+    if listed {
+        tracing::info!(
+            "exposure log: read Map of texture {resource:#x} buffer {address:#x} DXGI format {} size {}x{}x{}",
+            peek.format,
+            peek.width,
+            peek.height,
+            peek.depth
+        );
+    }
+    if due && let Some((texel, halves)) = texel {
+        tracing::info!("{}", exposure_line(resource, address, texel, halves));
     }
 }
 
@@ -404,6 +535,56 @@ pub(crate) fn report(frames: f64) {
     );
 }
 
+
+#[cfg(test)]
+mod exposure_tests {
+    use super::{Duration, ExposureLog, Instant, LISTED, SAID, exposure_line, exposure_values, one_float4};
+
+    #[test]
+    fn a_texel_is_read_as_exposure_ev_and_target() {
+        // 2.0, 1.0, -1.5 and raw bits, little-endian.
+        let mut texel = [0; 16];
+        texel[..8].copy_from_slice(&[0x00, 0x40, 0x00, 0x3c, 0x00, 0xbe, 0x34, 0x12]);
+        assert_eq!(exposure_values(texel, true), ([2.0, 1.0, -1.5], 0x1234));
+        assert_eq!(
+            exposure_line(0x10, 0x20, texel, true),
+            "exposure log: texture 0x10 buffer 0x20 exposure 2.00000 ev 1.0000 ev_target -1.5000 w 0x1234"
+        );
+        // The same in whole floats.
+        let mut whole = [0; 16];
+        for (i, bits) in [2f32.to_bits(), 1f32.to_bits(), (-1.5f32).to_bits(), 0x1234].into_iter().enumerate() {
+            whole[4 * i..4 * i + 4].copy_from_slice(&bits.to_le_bytes());
+        }
+        assert_eq!(exposure_values(whole, false), ([2.0, 1.0, -1.5], 0x1234));
+        assert_eq!([9, 10, 1, 2].map(|f| one_float4(f, [1, 1, 1])), [Some(true), Some(true), Some(false), Some(false)]);
+        assert_eq!([(10, [2, 1, 1]), (28, [1, 1, 1])].map(|(f, s)| one_float4(f, s)), [None, None]);
+    }
+
+    #[test]
+    fn a_texture_is_said_once_a_second_and_only_a_few_are_kept() {
+        let t = Instant::now();
+        let at = |ms: u64| t + Duration::from_millis(ms);
+        let mut log = ExposureLog::default();
+        assert!(log.due(1, at(0)));
+        assert!(!log.due(1, at(999)));
+        assert!(log.due(2, at(999)), "each texture has its own second");
+        assert!(log.due(1, at(1000)));
+        for r in 3..=SAID {
+            assert!(log.due(r, at(1001)));
+        }
+        assert!(!log.due(100, at(1002)), "no place left");
+        assert!(log.due(1, at(5500)), "a kept one is still said");
+        assert!(log.due(100, at(7000)), "one not Mapped for a while gave its place");
+        assert!(log.said.len() <= SAID);
+
+        assert!(log.list((1, 10, [1, 1, 1])));
+        assert!(!log.list((1, 10, [1, 1, 1])));
+        for r in 2..=LISTED {
+            assert!(log.list((r, 10, [1, 1, 1])));
+        }
+        assert!(!log.list((1000, 10, [1, 1, 1])));
+    }
+}
 
 #[cfg(test)]
 mod source_dedup_tests {

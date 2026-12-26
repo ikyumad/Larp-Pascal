@@ -567,6 +567,7 @@ pub(crate) fn coalesce_queued(
     order: Vec<usize>,
     host_queue: usize,
 ) -> (Vec<Detached>, Vec<usize>) {
+    let _census = crate::cpucensus::enter(crate::cpucensus::Stage::Merge);
     let items: Vec<Item<Detached, LightBuf>> = lists
         .into_iter()
         .map(|q| match q {

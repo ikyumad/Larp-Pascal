@@ -23,13 +23,32 @@ So far, only the **GTX 1060 6 GB** has been tested. If you have another card of 
 
 **Tried it?** Open an [issue](https://github.com/ikyumad/Larp-Pascal/issues), even if it did not work. Tell us your card, CPU, RAM, launcher options and the fps with frame generation off. If you can, attach `logs\play.log`. It shows your folder's path, which may contain your Windows user name: replace it first if you prefer.
 
-## Current version: v1.0
+## Current version: v1.1
 
-[**Download Larp-Pascal-v1.0-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0/Larp-Pascal-v1.0-GTX10.zip) · [Notes and SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0) · [Build guide](BUILD.md) · [All versions](https://github.com/ikyumad/Larp-Pascal/releases)
+[**Download Larp-Pascal-v1.1-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.1/Larp-Pascal-v1.1-GTX10.zip) · [Notes and SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.1) · [Build guide](BUILD.md) · [All versions](https://github.com/ikyumad/Larp-Pascal/releases)
 
-First version confirmed in the game, on a GTX 1060 6 GB. v1.0-beta1 stays available.
+Fixes the light inside houses and shops. Checked in the game on a GTX 1060 6 GB. v1.0 stays available.
 
-### What's new in v1.0
+### What's new in v1.1
+
+**Picture**
+
+- **No more blown-out doors and windows inside houses and shops.** A room's indirect light slowly died out, and the game's automatic exposure kept rising to make up for it. Interiors now keep a share of the light outside (`LARP_AMBIENT_ROOM`). In the same house the exposure now holds steady instead of rising thousands of times in front of a dark corner.
+- **No more neon look on doors and beds near daylight.** The sky lit them as if there were no wall in between; indoors that light now has a limit (`LARP_AMBIENT_INSIDE`).
+- Checked in the game by day, in a house and a shop, and at night, indoors and on the street, with no return of the jagged night light.
+
+**Stability**
+
+- **Protection against a rare crash** (`0x80004005`, "list did not close"). If the card refuses a command list, Larp sends an empty one in its place and the game goes on. The cause is unknown, and the crash has not happened again since.
+
+**CPU**
+
+- **Sending frames to the card: 12.7 → 3.0 ms**, with the copies on a thread of their own.
+- **Repeated texture lookups: about 40,000 → 10,000 per frame.**
+- **This has not raised the frame rate measurably yet.** The limit is now elsewhere: recording the draws, and the card itself.
+
+<details>
+<summary>v1.0 — steady night light, less video memory, faster frames</summary>
 
 **Picture**
 
@@ -50,6 +69,8 @@ First version confirmed in the game, on a GTX 1060 6 GB. v1.0-beta1 stays availa
 **Launcher**
 
 - Clear language button (Português / English), remembered at once.
+
+</details>
 
 <details>
 <summary>v1.0-beta1 — first version for GTX 10</summary>
@@ -93,7 +114,7 @@ Free play, not a fixed benchmark.
 ### Current limits
 
 - **30 native fps is the goal, not the current state.** Expect about 13 to 16 real fps on a GTX 1060 6 GB at 1080p with XeSS Quality. Card and CPU (Ryzen 5 3600) are now almost equally the limit.
-- **No ray tracing on these cards.** The indirect light is a stand-in: more uniform than the console's, and it takes up to about 20 seconds to settle when you enter a much brighter or darker place.
+- **No ray tracing on these cards.** The indirect light is a stand-in: more uniform than the console's, and it takes up to about 20 seconds to settle when you enter a much brighter or darker place. A faint blue tint may remain near windows.
 - The game fills nearly all the video memory of a 6 GB card, and 16 GB of RAM is close to the limit.
 - At high speed through streets you have not visited yet, the road can look blurry for a few seconds until its texture loads.
 - MVFG leaves a trail behind the car and the character at speed.
@@ -102,7 +123,7 @@ Free play, not a fixed benchmark.
 
 ## Install
 
-1. Download the ZIP from [Releases](https://github.com/ikyumad/Larp-Pascal/releases) and compare `Get-FileHash .\Larp-Pascal-v1.0-GTX10.zip -Algorithm SHA256` with `SHA256SUMS.txt`.
+1. Download the ZIP from [Releases](https://github.com/ikyumad/Larp-Pascal/releases) and compare `Get-FileHash .\Larp-Pascal-v1.1-GTX10.zip -Algorithm SHA256` with `SHA256SUMS.txt`.
 2. Unblock it in *Properties* and extract into a new folder.
 3. Open **`Larp Pascal.exe`**, point it to the folder with `game_scarlett_master.exe` and press **Play**. The first launch compiles shaders and can take 40 minutes or more.
 

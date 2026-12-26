@@ -31,13 +31,32 @@ Até agora, só a **GTX 1060 6 GB** foi testada. Se você tem outra placa da sé
 
 ---
 
-## Versão atual: v1.0
+## Versão atual: v1.1
 
-[**Baixar Larp-Pascal-v1.0-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.0/Larp-Pascal-v1.0-GTX10.zip) · [Notas e SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.0) · [Instalação](#instalação) · [Compilação](BUILD.md) · [Todas as versões](https://github.com/ikyumad/Larp-Pascal/releases)
+[**Baixar Larp-Pascal-v1.1-GTX10.zip**](https://github.com/ikyumad/Larp-Pascal/releases/download/v1.1/Larp-Pascal-v1.1-GTX10.zip) · [Notas e SHA256SUMS.txt](https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.1) · [Instalação](#instalação) · [Compilação](BUILD.md) · [Todas as versões](https://github.com/ikyumad/Larp-Pascal/releases)
 
-Primeira versão confirmada no jogo, numa GTX 1060 6 GB. A v1.0-beta1 continua disponível.
+Corrige a luz dentro de casas e lojas. Conferida no jogo, numa GTX 1060 6 GB. A v1.0 continua disponível.
 
-### O que mudou na v1.0
+### O que mudou na v1.1
+
+**Imagem**
+
+- **Fim da luz estourada em portas e janelas dentro de casas e lojas.** A luz indireta do quarto se apagava aos poucos e a exposição automática do jogo subia sem parar para compensar. Agora o interior guarda uma parte da luz de fora (`LARP_AMBIENT_ROOM`). Na mesma casa, a exposição ficou estável, em vez de subir milhares de vezes diante de um canto escuro.
+- **Fim do aspecto de neon em portas e camas perto da entrada de luz.** O céu iluminava esses objetos como se não houvesse parede; dentro de casa essa luz agora tem limite (`LARP_AMBIENT_INSIDE`).
+- Conferido no jogo de dia, numa casa e numa loja, e de noite, em casa e na rua, sem a volta do serrilhado noturno.
+
+**Estabilidade**
+
+- **Proteção contra uma queda rara** (`0x80004005`, "list did not close"). Se a placa recusar uma lista de comandos, o Larp envia uma vazia no lugar e o jogo continua. A causa é desconhecida, e a queda não se repetiu desde então.
+
+**Processador**
+
+- **Envio dos quadros à placa: de 12,7 para 3,0 ms**, com as cópias numa thread própria.
+- **Releituras repetidas de texturas: de cerca de 40 mil para 10 mil por quadro.**
+- **Isso ainda não aumentou o FPS de forma mensurável.** O limite hoje está em outras partes: a gravação dos desenhos e a própria placa.
+
+<details>
+<summary>v1.0 — luz noturna estável, menos memória de vídeo e quadros mais rápidos</summary>
 
 **Imagem**
 
@@ -58,6 +77,8 @@ Primeira versão confirmada no jogo, numa GTX 1060 6 GB. A v1.0-beta1 continua d
 **Launcher**
 
 - Botão de idioma claro (Português / English), com a escolha salva na hora.
+
+</details>
 
 <details>
 <summary>v1.0-beta1 — primeira versão para GTX 10</summary>
@@ -103,7 +124,7 @@ As cenas são livres, não um benchmark fixo.
 ### Limites atuais
 
 - **30 FPS nativos são a meta, não o estado atual.** Espere cerca de 13 a 16 FPS reais numa GTX 1060 6 GB em 1080p com XeSS Qualidade. A placa e o processador (Ryzen 5 3600) limitam quase por igual.
-- **Estas placas não têm ray tracing.** A luz indireta é um substituto: mais uniforme que a do console, e leva até uns 20 segundos para se ajustar ao entrar num lugar bem mais claro ou mais escuro.
+- **Estas placas não têm ray tracing.** A luz indireta é um substituto: mais uniforme que a do console, e leva até uns 20 segundos para se ajustar ao entrar num lugar bem mais claro ou mais escuro. Perto de janelas, um leve tom azulado pode sobrar.
 - O jogo ocupa quase toda a memória de vídeo de uma placa de 6 GB, e 16 GB de RAM ficam perto do limite.
 - Em alta velocidade, por ruas onde você ainda não passou, o asfalto pode ficar borrado por alguns segundos até a textura carregar.
 - O MVFG deixa rastro atrás do carro e do personagem em velocidade.
@@ -119,7 +140,7 @@ Requisitos: Windows 10/11 x64, processador com AVX2 (x86-64-v3), NVIDIA GTX sér
 1. Baixe o ZIP em [Releases](https://github.com/ikyumad/Larp-Pascal/releases). Os arquivos "Source code" do GitHub não são o pacote para jogar.
 2. Confira o SHA-256 no PowerShell e compare com o `SHA256SUMS.txt` da release:
    ```powershell
-   Get-FileHash .\Larp-Pascal-v1.0-GTX10.zip -Algorithm SHA256
+   Get-FileHash .\Larp-Pascal-v1.1-GTX10.zip -Algorithm SHA256
    ```
 3. Botão direito no ZIP → *Propriedades* → *Desbloquear*. Extraia numa pasta nova, fora de *Arquivos de Programas*.
 4. Abra **`Larp Pascal.exe`**, indique a pasta com `game_scarlett_master.exe` e clique em **Jogar**.

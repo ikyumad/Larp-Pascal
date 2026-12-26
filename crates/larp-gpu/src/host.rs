@@ -634,6 +634,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod copy_thread;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -3657,6 +3658,77 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
+/// Lists left out so far because they did not close ([`HostList::close_empty`]),
+/// and the most a run leaves out before such a list ends it.
+static EMPTIED: AtomicU32 = AtomicU32::new(0);
+const EMPTIED_MOST: u32 = 16;
+
+/// `LARP_LIST_RECOVER`: on unless `0`, `off`, `false` or `no`.
+fn list_recover_from(value: Option<&str>) -> bool {
+    !value.is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false" | "no"))
+}
+
+#[cfg(test)]
+#[test]
+fn list_recovery_is_on_unless_turned_off() {
+    for on in [None, Some(""), Some("1"), Some("on")] {
+        assert!(list_recover_from(on), "{on:?}");
+    }
+    for off in ["0", "off", "FALSE", " no "] {
+        assert!(!list_recover_from(Some(off)), "{off}");
+    }
+}
+
+/// A list D3D12 refuses to close is sent empty and the device stays: one
+/// with an invalid command is never used again, one closed twice is.
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn a_list_that_does_not_close_is_left_out_and_the_device_stays() {
+    on_failure(|text| {
+        eprintln!("{text}");
+        std::process::abort()
+    });
+    let host = host().expect("a D3D12 device");
+    let before = EMPTIED.load(Ordering::Relaxed);
+    // SAFETY: plain object creation.
+    let (heap, queue, fence): (ID3D12QueryHeap, ID3D12CommandQueue, ID3D12Fence) = unsafe {
+        let mut heap = None;
+        let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_OCCLUSION, Count: 1, NodeMask: 0 };
+        host.device.CreateQueryHeap(&desc, &mut heap).unwrap();
+        let desc = D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() };
+        (heap.unwrap(), host.device.CreateCommandQueue(&desc).unwrap(), host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap())
+    };
+    for (n, invalid) in [true, false, true, false].into_iter().enumerate() {
+        let list = host.new_list().unwrap();
+        // SAFETY: an open list of ours: a query left open, or the list closed
+        // behind the wrapper's back. Both fail its `Close` with 0x80004005.
+        unsafe {
+            if invalid {
+                list.list.BeginQuery(&heap, D3D12_QUERY_TYPE_OCCLUSION, 0);
+            } else {
+                list.list.Close().unwrap();
+            }
+        }
+        list.close();
+        assert!(list.is_closed());
+        assert_eq!(list.broken(), invalid);
+        // SAFETY: a closed list; the queue and fence are the test's own.
+        unsafe {
+            queue.ExecuteCommandLists(&[Some(list.to_run().cast::<ID3D12CommandList>().unwrap())]);
+            queue.Signal(&fence, n as u64 + 1).unwrap();
+            fence.SetEventOnCompletion(n as u64 + 1, windows::Win32::Foundation::HANDLE::default()).unwrap();
+            host.device.GetDeviceRemovedReason().unwrap();
+        }
+        list.release();
+        if !list.broken() {
+            list.open();
+            list.close();
+        }
+    }
+    assert_eq!(EMPTIED.load(Ordering::Relaxed) - before, 4);
+}
+
 /// Places of a list's `held_lately`.
 const HELD_LATELY: usize = 8;
 
@@ -3664,6 +3736,9 @@ const HELD_LATELY: usize = 8;
 /// it (`crate::allocators`).
 pub(crate) struct HostList {
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// The closed, empty list sent in place of `list` once `list` did not
+    /// close and can not be reset either ([`HostList::close_empty`]).
+    stand_in: OnceLock<Prelude>,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
     pub(crate) list7: ID3D12GraphicsCommandList7,
@@ -6634,6 +6709,13 @@ static FILL_LATE: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic
 /// graphics heap read where they are, in the heap view
 /// (`crate::draw`'s `table_constants`).
 pub(crate) static CONSTANTS_IN_PLACE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Whether the line that reads [`CONSTANTS_IN_PLACE`] is written (asked in
+/// this module, that line's log target): else nothing counts there.
+#[inline]
+pub(crate) fn constants_in_place_said() -> bool {
+    tracing::enabled!(tracing::Level::DEBUG)
+}
 /// Constant views whose bytes are in a buffer on the card
 /// (`crate::draw` `table_constants`, `root_view`). Tables' views of what
 /// flights write: bound where they are, copied for not lying on 256 bytes,
@@ -7717,6 +7799,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
+    let _census = crate::cpucensus::inner(crate::cpucensus::Stage::CardWait);
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     if line.line.iter().any(|item| matches!(item, Late::Run(f) if f.queue == crate::queues::COMPUTE)) {
@@ -8454,6 +8537,7 @@ impl Host {
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
                 list,
+                stand_in: OnceLock::new(),
                 list7,
                 compute: is_compute,
                 deferred: Mutex::default(),
@@ -8906,12 +8990,25 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
+    /// [`Host::copy_send`] of borrowed buffers. With `LARP_COPY_FAST` the
+    /// lists are recorded and sent by the copy thread (`copy_thread`), which
+    /// holds the buffers named until it has; else here.
     pub(crate) fn copy_send_refs(&self, number: u64, copies: &[CopyRef<'_>]) {
         let _zone = larp_tracy::zone!("copy_send");
         crate::record_stats::requested(copies.len());
         if copies.is_empty() {
             return;
         }
+        match copy_thread::thread() {
+            Some(to) => copy_thread::send(to, number, copies),
+            None => self.copy_record(number, copies),
+        }
+        COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
+    }
+
+    /// Records `copies` (not empty) into lists of the copy queue's and sends
+    /// them, ahead of submission `number`.
+    fn copy_record(&self, number: u64, copies: &[CopyRef<'_>]) {
         let opt = crate::perf_flags::opt_copy_batch();
         let info = |i: usize| {
             let c = &copies[i];
@@ -8976,7 +9073,6 @@ impl Host {
                     }
                 }
                 COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-                COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
                 return;
             }
             // Reuse the already-open base list for the first fallback run.
@@ -9007,7 +9103,6 @@ impl Host {
                 }
             }
             COPY_COUNTS[COPY_LIST_COUNT].fetch_add(1, Ordering::Relaxed);
-            COPIES_UNSIGNALLED.store(true, Ordering::Relaxed);
         }
     }
 
@@ -9018,12 +9113,20 @@ impl Host {
     fn signal_copies(&self) {
         if COPIES_UNSIGNALLED.swap(false, Ordering::Relaxed) {
             let value = self.copy_sent.load(Ordering::Acquire) + 1;
-            // SAFETY: our queue and its fence.
-            if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
-                fail(format_args!("the copy queue's fence could not be signalled ({e})"));
+            match copy_thread::thread() {
+                Some(to) => copy_thread::post(to, copy_thread::Work::Signal(value)),
+                None => self.copy_signal(value),
             }
             self.copy_sent.store(value, Ordering::Release);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The copy fence's signal at `value`, on the copy queue.
+    fn copy_signal(&self, value: u64) {
+        // SAFETY: our queue and its fence.
+        if let Err(e) = unsafe { self.copy_queue.Signal(&self.copy_fence, value) } {
+            fail(format_args!("the copy queue's fence could not be signalled ({e})"));
         }
     }
 
@@ -9502,6 +9605,7 @@ impl Host {
             return;
         };
         let _host = crate::submitzones::within(crate::submitzones::Kind::Host);
+        let _census = crate::cpucensus::inner(crate::cpucensus::Stage::Signal);
         let mut state = clock.state.lock().unwrap_or_else(|e| e.into_inner());
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
@@ -10900,6 +11004,7 @@ impl Host {
     /// Signals host queue `queue`'s fence behind what was sent to it: the
     /// value (`submitted` is the submission lock's).
     fn signal(&self, submitted: &mut [u64; 2], queue: usize) -> windows::core::Result<u64> {
+        let _census = crate::cpucensus::inner(crate::cpucensus::Stage::Signal);
         submitted[queue] += 1;
         let value = submitted[queue];
         // SAFETY: our queue and its fence.
@@ -10922,6 +11027,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
+            let _census = crate::cpucensus::inner(crate::cpucensus::Stage::Execute);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(lists) };
         }
@@ -10957,8 +11063,10 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
+            let census = crate::cpucensus::inner(crate::cpucensus::Stage::Execute);
             // SAFETY: closed lists and our queue.
             unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            drop(census);
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
@@ -11113,12 +11221,20 @@ impl Host {
         if unsafe { self.tiles_fence.GetCompletedValue() } >= value {
             return;
         }
+        match copy_thread::thread() {
+            Some(to) => copy_thread::post(to, copy_thread::Work::WaitTiles(value)),
+            None => self.copy_wait_tiles(value),
+        }
+        crate::pieces::copies_waited();
+    }
+
+    /// The copy queue's wait for the tile mappings' fence at `value`.
+    fn copy_wait_tiles(&self, value: u64) {
         // SAFETY: our queue and a fence of ours, at a value whose signal is
         // on the graphics queue.
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
-        crate::pieces::copies_waited();
     }
 
     /// The title's waits put a submission to host queue `queue` behind the
@@ -11265,6 +11381,7 @@ impl Host {
         }
         // The profiler's zones of what is done here around the submission.
         let _zones = crate::submitzones::enter(crate::submitzones::Place::Join);
+        let _census = crate::cpucensus::enter(crate::cpucensus::Stage::Join);
         late_threads();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
@@ -11359,15 +11476,19 @@ impl Host {
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
         late_threads();
+        let _census = crate::cpucensus::enter(crate::cpucensus::Stage::Sweep);
         self.sweep(true);
+        crate::cpucensus::to(crate::cpucensus::Stage::Lock);
         let active = enter_submit_guard();
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        crate::cpucensus::to(crate::cpucensus::Stage::Before);
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
         crate::queues::submitted(crate::queues::GRAPHICS);
         self.object_send(number, None);
         let from = submitted[crate::queues::GRAPHICS];
+        crate::cpucensus::to(crate::cpucensus::Stage::Touch);
         let mut touch = Touch { from, ..Touch::default() };
         if self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0 {
             for key in textures {
@@ -11376,7 +11497,7 @@ impl Host {
             self.graphics_lists(&touch, 0);
         }
         let fence = crate::submitzones::host(|| {
-            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
+            self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.to_run().cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
         let fence = match fence {
@@ -11387,6 +11508,7 @@ impl Host {
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
         working(was_working);
+        crate::cpucensus::to(crate::cpucensus::Stage::Join);
         {
             let mut line = line();
             line.lists += 1;
@@ -11474,8 +11596,11 @@ impl Host {
         // The profiler's zones of the stages from here to the return.
         let _zones = crate::submitzones::submission();
         crate::submitzones::to(crate::submitzones::Place::Sweep);
+        use crate::cpucensus::Stage as Census;
+        let _census = crate::cpucensus::enter(Census::Sweep);
         self.sweep(late);
         crate::submitzones::to(crate::submitzones::Place::Lock);
+        crate::cpucensus::to(Census::Lock);
         let active = enter_submit_guard();
         #[cfg(feature = "diagnostics")]
         let called = std::time::Instant::now();
@@ -11489,6 +11614,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
         crate::submitzones::to(crate::submitzones::Place::Plan);
+        crate::cpucensus::to(Census::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
         // Flights in the air ([`late`]): a submission that is waited for
@@ -11516,6 +11642,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Begin);
+        crate::cpucensus::to(Census::Before);
         if crate::poolheap::reset_due() {
             // Drain host queues once per frame reset under the submission lock
             // before nulling stale alias-pool descriptor slots so superseded
@@ -11578,6 +11705,8 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        crate::cpucensus::window(true);
+        crate::cpucensus::to(Census::Ask);
         #[cfg(feature = "diagnostics")]
         let (lock, before) = ((locked - called).as_micros() as u64, (started - locked).as_micros() as u64);
         #[cfg(feature = "diagnostics")]
@@ -11684,6 +11813,7 @@ impl Host {
         let any_waits = PLANNED.with(|p| p.borrow().values().any(|v| matches!(v, Planned::Wait(..))));
         for (i, list) in runs.iter().enumerate() {
             crate::submitzones::to(crate::submitzones::Place::Steps);
+            crate::cpucensus::to(Census::StepsSetup);
             // Fills of this list to be done on the CPU once the flights
             // that write their bytes have landed ([`fill_late`]): waited
             // for here, with no list's steps under way.
@@ -11711,6 +11841,7 @@ impl Host {
             }
             let had_deferred = list.run_deferred(&mut batch);
             crate::submitzones::to(crate::submitzones::Place::Preludes);
+            crate::cpucensus::to(Census::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
             if repeat.again
@@ -11722,12 +11853,14 @@ impl Host {
             if let Some(prelude) = list.prelude(&mut noted) {
                 lists.push(Some(prelude));
             }
+            crate::cpucensus::to(Census::ListOther);
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if list.released() {
                 if !list.is_closed() {
+                    let _census = crate::cpucensus::inner(Census::ListClose);
                     list.close();
                 }
                 crate::allocators::skipped();
@@ -11743,6 +11876,7 @@ impl Host {
                 // directly onto the host list without touching `deferred`). Kept
                 // in `runs` for normal allocator reset.
                 if !list.is_closed() {
+                    let _census = crate::cpucensus::inner(Census::ListClose);
                     list.close();
                 }
                 #[cfg(feature = "diagnostics")]
@@ -11753,7 +11887,7 @@ impl Host {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
                 list.layouts_submitted();
-                lists.push(list.list.cast().ok());
+                lists.push(list.to_run().cast().ok());
                 if i + 1 == runs.len() {
                     last_pushed_to_lists = true;
                 }
@@ -11772,6 +11906,7 @@ impl Host {
         // Copies of the textures the title reads by raw address
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
+        crate::cpucensus::to(Census::CopyBack);
         if !own {
             let inline_behind = last_pushed_to_lists
                 && runs.last().is_some_and(|last| {
@@ -11787,17 +11922,20 @@ impl Host {
         }
         // Close any deferred-close host list that stayed open for `copyback::behind`
         // before `ExecuteCommandLists` is reached.
+        crate::cpucensus::to(Census::ListClose);
         for list in runs.iter() {
             if !list.is_closed() {
                 list.close();
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        crate::cpucensus::to(Census::ListOther);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
         BATCH_POOL.with(|b| *b.borrow_mut() = batch);
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
+        crate::cpucensus::to(Census::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
         // The snapshots of the ranges shaders may write, left for now
@@ -11822,6 +11960,7 @@ impl Host {
         }
         // The pieces' uploads (`crate::pieces`): ahead of everything of
         // this submission (merged into `small_and_heap_send` when copy batching is ON).
+        crate::cpucensus::to(Census::Textures);
         if !crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
@@ -11840,6 +11979,7 @@ impl Host {
         // console's GPU reads them when the list runs.
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
+        crate::cpucensus::to(Census::Objects);
         let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
@@ -11866,6 +12006,7 @@ impl Host {
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
+        crate::cpucensus::to(Census::SmallSend);
         if crate::perf_flags::opt_copy_batch() {
             self.small_and_heap_send(this_submission);
         } else {
@@ -11882,12 +12023,14 @@ impl Host {
         // Signal the copy fence immediately after all copy uploads for this
         // submission are sent so the copy queue completes and signals
         // concurrently with sparse/card_before/Touch::of prep work.
+        crate::cpucensus::to(Census::Sparse);
         self.signal_copies();
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
+        crate::cpucensus::to(Census::CardBefore);
         let back = declared_writes(runs);
         let card = self.card_before(runs, &back, flown);
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
@@ -11904,6 +12047,8 @@ impl Host {
             false
         };
         let prepared = std::time::Instant::now();
+        crate::cpucensus::window(false);
+        crate::cpucensus::to(Census::Touch);
         // What the lists touch, kept with the flight for the other queue's
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
@@ -11984,6 +12129,7 @@ impl Host {
             });
             self.card_sent(queue);
             crate::submitzones::to(crate::submitzones::Place::After);
+            crate::cpucensus::to(Census::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
@@ -12031,6 +12177,7 @@ impl Host {
             let preparing_us = (prepared - started).saturating_sub(settled).as_micros() as u64;
             SUBMISSION_US[0].fetch_add(preparing_us, Ordering::Relaxed);
             larp_core::phase::submission(preparing_us, 0);
+            crate::cpucensus::preparing(preparing_us);
             submitting(0, 0);
             #[cfg(feature = "diagnostics")]
             crate::copystat::submission_ends(lock, before);
@@ -12084,6 +12231,7 @@ impl Host {
                 });
                 match waited {
                     Ok(()) => {
+                        let _census = crate::cpucensus::inner(Census::CardWait);
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
@@ -12166,6 +12314,7 @@ impl Host {
         SUBMISSION_US[0].fetch_add(preparing_us, Ordering::Relaxed);
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         larp_core::phase::submission(preparing_us, gpu.as_micros() as u64);
+        crate::cpucensus::preparing(preparing_us);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
             let pipelines: std::collections::BTreeSet<String> = runs
@@ -12660,7 +12809,7 @@ impl HostList {
         }
         // Flush any deferred emulated mesh draws and return their ring
         // slots to `COMMON` in one batched barrier before the list's close.
-        self.flush_mesh_emu();
+        self.flush_mesh_emu(crate::cpucensus::Cause::Close);
         self.mesh_emu_common();
         crate::query::close(self);
         self.card_budget_out();
@@ -12701,6 +12850,10 @@ impl HostList {
         }
         // SAFETY: our list.
         if let Err(e) = unsafe { self.list.Close() } {
+            if self.close_empty(&e) {
+                self.closed_side(LEASE_LIST);
+                return;
+            }
             let (q_used, q_open, q_seg) = self.queries.close_diag();
             let last = if dred_on() {
                 let notes = self.notes.lock().unwrap_or_else(|e| e.into_inner());
@@ -12723,6 +12876,89 @@ impl HostList {
             ));
         }
         self.closed_side(LEASE_LIST);
+    }
+
+    /// The list to submit: this one, or the empty one in its place.
+    fn to_run(&self) -> &ID3D12GraphicsCommandList {
+        self.stand_in.get().map_or(&self.list, |(_, list)| list)
+    }
+
+    /// Whether the list can never record again ([`HostList::close_empty`]):
+    /// it is dropped where another would be kept for reuse.
+    pub(crate) fn broken(&self) -> bool {
+        self.stand_in.get().is_some()
+    }
+
+    /// The list did not close (`error`: a command recorded into it was
+    /// invalid), with the device still there: nothing of it ran, so an empty
+    /// list is sent in its place, and the run goes on without its commands
+    /// instead of ending. Its emulated mesh buffers
+    /// start and end a list in `COMMON`, so they are as the next list
+    /// expects; the title's own transitions in it are lost, which may show
+    /// until it draws those textures again. At most [`EMPTIED_MOST`] a run
+    /// (`LARP_LIST_RECOVER=0`: none). `false` if the run is to end.
+    fn close_empty(&self, error: &windows::core::Error) -> bool {
+        if !list_recover_from(std::env::var("LARP_LIST_RECOVER").ok().as_deref()) {
+            return false;
+        }
+        let Some(host) = host() else { return false };
+        // SAFETY: a plain query.
+        if unsafe { host.device.GetDeviceRemovedReason() }.is_err() {
+            return false;
+        }
+        let before = EMPTIED.fetch_add(1, Ordering::Relaxed);
+        if before >= EMPTIED_MOST {
+            return false;
+        }
+        let kind = crate::queues::allocator_kind(self.compute);
+        // A list with an invalid command never resets again; one that was
+        // closed already does. Its old lease is given back only after the
+        // list has left that allocator.
+        let state = match crate::allocators::open(kind, &self.list) {
+            Ok(lease) => {
+                let old = self.leases.lock().unwrap_or_else(|e| e.into_inner())[LEASE_LIST].replace(lease);
+                drop(old);
+                // SAFETY: our list, open and with nothing recorded.
+                if let Err(e) = unsafe { self.list.Close() } {
+                    tracing::error!("a host command list did not close ({error}), nor empty ({e})");
+                    return false;
+                }
+                "it had been closed before"
+            }
+            Err(_) => {
+                let kind = if self.compute { D3D12_COMMAND_LIST_TYPE_COMPUTE } else { D3D12_COMMAND_LIST_TYPE_DIRECT };
+                // SAFETY: plain object creation; the list is closed empty.
+                let made: windows::core::Result<Prelude> = unsafe {
+                    (|| {
+                        let allocator: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind)?;
+                        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, kind, &allocator, None)?;
+                        list.Close()?;
+                        Ok((allocator, list))
+                    })()
+                };
+                match made {
+                    Ok(pair) => _ = self.stand_in.set(pair),
+                    Err(e) => {
+                        tracing::error!("a host command list did not close ({error}) and has no empty one in its place ({e})");
+                        return false;
+                    }
+                }
+                "a command in it was invalid"
+            }
+        };
+        let pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        tracing::error!(
+            list = self.id(),
+            compute = self.compute,
+            mesh_used = self.mesh_emu_used.load(Ordering::Relaxed),
+            mesh_flushes = self.mesh_emu_flush_gen(),
+            time = before + 1,
+            most = EMPTIED_MOST,
+            "a host command list did not close ({error}): {state}; left out, the run goes on (LARP_LIST_RECOVER); its {} pipelines: {}",
+            pipelines.len(),
+            pipelines.iter().map(String::as_str).collect::<Vec<_>>().join(" | ")
+        );
+        true
     }
 
     /// Defers a rasterizer/OM state change into the open emulated mesh batch so
@@ -12836,14 +13072,18 @@ impl HostList {
                 || (d.mesh_emu_arena_count == 0 && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
         };
         if need_flush {
+            // For the census (`crate::cpucensus`).
+            let mut cause = crate::cpucensus::Cause::Slot;
             crate::mesh_emu::STAT_FLUSH_COLLISION.fetch_add(1, Ordering::Relaxed);
             if is_arena {
+                cause = crate::cpucensus::Cause::Arena;
                 crate::mesh_emu::STAT_FLUSH_COLLISION_ARENA.fetch_add(1, Ordering::Relaxed);
             } else if crate::mesh_emu::buffers().is_some_and(|b| {
                 let reg = b.regular_slot_count();
                 item.slot_index >= reg && item.slot_index < reg + b.jumbo_slot_count()
             }) {
                 crate::mesh_emu::STAT_FLUSH_COLLISION_JUMBO.fetch_add(1, Ordering::Relaxed);
+                cause = crate::cpucensus::Cause::Jumbo;
             } else {
                 crate::mesh_emu::STAT_FLUSH_COLLISION_REG.fetch_add(1, Ordering::Relaxed);
             }
@@ -12854,6 +13094,7 @@ impl HostList {
             d.mesh_emu_arena_direct_indices = 0;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
+                crate::cpucensus::flushed(cause, items.len());
                 crate::mesh_emu::flush_batch(self, &items, &tail);
                 self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
             }
@@ -12884,7 +13125,7 @@ impl HostList {
         self.mesh_emu_holding.store(true, Ordering::Relaxed);
         drop(d);
         if !crate::mesh_emu::batch_enabled() {
-            self.flush_mesh_emu();
+            self.flush_mesh_emu(crate::cpucensus::Cause::Other);
         }
     }
 
@@ -12895,7 +13136,8 @@ impl HostList {
     }
 
     /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
-    pub(crate) fn flush_mesh_emu(&self) {
+    /// `cause`: what asks for it, counted by the census (`crate::cpucensus`).
+    pub(crate) fn flush_mesh_emu(&self, cause: crate::cpucensus::Cause) {
         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
             self.deferred().mesh_emu_title_args_clean = false;
             return;
@@ -12911,6 +13153,7 @@ impl HostList {
             )
         };
         if !items.is_empty() || !tail.is_empty() {
+            crate::cpucensus::flushed(cause, items.len());
             crate::recordtimes::timed(crate::recordtimes::MESH_FLUSH, || crate::mesh_emu::flush_batch(self, &items, &tail));
             self.mesh_emu_flush_gen.fetch_add(1, Ordering::Relaxed);
         }
@@ -15005,7 +15248,18 @@ impl HostList {
         if !had_deferred {
             return false;
         }
+        let census = crate::cpucensus::on();
         for step in &self.deferred().copies {
+            if census {
+                use crate::cpucensus::Stage;
+                crate::cpucensus::to(match step {
+                    Step::Copy(..) => Stage::StepCopy,
+                    Step::Fill(..) => Stage::StepFill,
+                    Step::Refresh(..) | Step::Exact(..) => Stage::StepRefresh,
+                    Step::Run(_) | Step::Host(_) | Step::HostRead(..) => Stage::StepHost,
+                    Step::GpuWrite(..) => Stage::StepGpuWrite,
+                });
+            }
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -15318,6 +15572,7 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
+        let _census = crate::cpucensus::inner(crate::cpucensus::Stage::FlushOne);
         let gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
@@ -15377,6 +15632,7 @@ impl Batch {
 
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
+        let _census = crate::cpucensus::inner(crate::cpucensus::Stage::FlushAll);
         self.index.clear();
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
@@ -16727,6 +16983,7 @@ impl Meter {
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
             crate::mesh_emu::report(line_frames);
+            crate::cpucensus::report(line_frames);
             crate::list::report_merge(line_frames);
             crate::queues::report(line_frames);
             if let Some(report) = ON_EVERY_REPORT.get() {
@@ -21273,6 +21530,7 @@ pub(crate) mod pix_test_support {
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
             list,
+            stand_in: OnceLock::new(),
             list7,
             compute: false,
             deferred: Mutex::default(),

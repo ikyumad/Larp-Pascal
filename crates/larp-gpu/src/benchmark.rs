@@ -22,6 +22,10 @@ pub(crate) fn fast_draw() {
     FAST.fetch_add(1, Relaxed);
 }
 
+pub(crate) fn fast_draws(n: u64) {
+    FAST.fetch_add(n, Relaxed);
+}
+
 pub(crate) fn dropped_draw() {
     DROPPED.fetch_add(1, Relaxed);
 }

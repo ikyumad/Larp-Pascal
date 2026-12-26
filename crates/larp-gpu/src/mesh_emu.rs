@@ -849,6 +849,138 @@ pub(crate) struct ResolvedStage {
     pub(crate) views: InlineList<(u32, u8, u64), 8>,
 }
 
+/// `LARP_MESH_SHARED_STAGE`: on unless `0`. A fast mesh draw's vertex half
+/// takes the root arguments worked out for its compute half where the two
+/// bind alike (`crate::pipeline::host::Stage::binds_as`), in place of
+/// looking its tables, constants and views up again.
+pub(crate) fn shared_stage_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_MESH_SHARED_STAGE").is_none_or(|v| v != "0"))
+}
+
+/// Draws of a run whose shared arguments are also worked out the second time
+/// and compared, before they are taken as they are.
+const SHARED_COMPARED: u64 = 20_000;
+static SHARED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// Whether the next shared draw is one to compare.
+pub(crate) fn shared_to_compare() -> bool {
+    SHARED[0].load(Ordering::Relaxed) < SHARED_COMPARED
+}
+
+/// `again`, the vertex half's arguments worked out for it, against `first`,
+/// the compute half's. What differs is said (the first few) and counted.
+pub(crate) fn shared_compared(first: &ResolvedStage, again: &ResolvedStage, pipeline: &str) {
+    let same = same_stage_bindings(first, again);
+    if !same && SHARED[1].fetch_add(1, Ordering::Relaxed) < 4 {
+        tracing::warn!(
+            pipeline,
+            user_data = ?(first.user_data.as_ref().map(|u| (u.0, u.1.as_slice())), again.user_data.as_ref().map(|u| (u.0, u.1.as_slice()))),
+            views = ?(first.views.as_slice(), again.views.as_slice()),
+            "mesh stages: the vertex half's arguments differ from the compute half's (the first 4 are said)"
+        );
+    }
+    if SHARED[0].fetch_add(1, Ordering::Relaxed) + 1 == SHARED_COMPARED {
+        tracing::info!(
+            compared = SHARED_COMPARED,
+            differ = SHARED[1].load(Ordering::Relaxed),
+            "mesh stages: the compute half's arguments serve the vertex half (LARP_MESH_SHARED_STAGE)"
+        );
+    }
+}
+
+/// A fast mesh draw for the frame lines' counts.
+pub(crate) struct Pushed {
+    /// Its groups and their most vertices; none for an indirect one.
+    pub(crate) direct: Option<(u64, u64)>,
+    pub(crate) arena: bool,
+    pub(crate) compacted: bool,
+}
+
+/// Draws a thread counts for itself before it adds them to the totals.
+const PUSHED_TOGETHER: u64 = 64;
+
+thread_local! {
+    static PUSHED: [std::cell::Cell<u64>; 7] = const { [const { std::cell::Cell::new(0) }; 7] };
+}
+
+/// Counts a fast mesh draw. The recording threads count some 5,600 a frame,
+/// and each count they share is a cache line they take from each other: a
+/// thread adds its own [`PUSHED_TOGETHER`] at a time (the frame lines are
+/// short of under that many of each thread, which the next one has).
+pub(crate) fn pushed(p: Pushed) {
+    PUSHED.with(|c| {
+        let add = |i: usize, by: u64| c[i].set(c[i].get() + by);
+        add(0, 1);
+        match p.direct {
+            Some((groups, vertices)) => {
+                add(1, 1);
+                add(2, groups);
+                add(3, vertices);
+            }
+            None => add(4, 1),
+        }
+        add(5, u64::from(p.arena));
+        add(6, u64::from(p.compacted));
+        if c[0].get() < PUSHED_TOGETHER {
+            return;
+        }
+        let [all, direct, groups, vertices, indirect, arena, compacted] = std::array::from_fn(|i| c[i].take());
+        for (total, by) in [
+            (&STAT_DIRECT_BATCH, direct),
+            (&STAT_FAST_DIRECT, direct),
+            (&STAT_DIRECT_GROUPS, groups),
+            (&STAT_DIRECT_VERTS, vertices),
+            (&STAT_INDIRECT_BATCH, indirect),
+            (&STAT_FAST_INDIRECT, indirect),
+            (&STAT_FAST_ARENA, arena),
+            (&STAT_FAST_COMPACTED, compacted),
+        ] {
+            if by != 0 {
+                total.fetch_add(by, Ordering::Relaxed);
+            }
+        }
+        crate::benchmark::fast_draws(all);
+        crate::draw::count_drawn(all);
+    });
+}
+
+#[cfg(test)]
+mod shared_stage_tests {
+    use super::*;
+
+    #[test]
+    fn a_threads_draws_reach_the_totals_together() {
+        let before = [&STAT_DIRECT_GROUPS, &STAT_DIRECT_VERTS].map(|s| s.load(Ordering::Relaxed));
+        std::thread::spawn(|| {
+            for n in 0..PUSHED_TOGETHER {
+                pushed(Pushed { direct: (n % 2 == 0).then_some((3, 9)), arena: true, compacted: n % 4 == 0 });
+            }
+            PUSHED.with(|c| assert!(c.iter().all(|c| c.get() == 0)));
+        })
+        .join()
+        .unwrap();
+        let after = [&STAT_DIRECT_GROUPS, &STAT_DIRECT_VERTS].map(|s| s.load(Ordering::Relaxed));
+        assert_eq!([after[0] - before[0], after[1] - before[1]], [PUSHED_TOGETHER / 2 * 3, PUSHED_TOGETHER / 2 * 9]);
+    }
+
+    #[test]
+    fn stages_that_bind_alike_have_the_same_arguments() {
+        let stage = |view: u64, dwords: usize| {
+            let mut views = InlineList::new();
+            views.push((1, 2, 0x40));
+            views.push((2, 0, view));
+            ResolvedStage { user_data: Some((0, InlineList::with_zeros(dwords))), views }
+        };
+        // Inline and spilled user data alike.
+        for dwords in [4, 40] {
+            assert!(same_stage_bindings(&stage(7, dwords), &stage(7, dwords).clone()));
+            assert!(!same_stage_bindings(&stage(7, dwords), &stage(8, dwords)));
+        }
+        assert!(!same_stage_bindings(&stage(7, 4), &stage(7, 5)));
+    }
+}
+
 fn same_user_data(a: &ResolvedStage, b: &ResolvedStage) -> bool {
     match (&a.user_data, &b.user_data) {
         (Some((ap, av)), Some((bp, bv))) => ap == bp && av.as_slice() == bv.as_slice(),

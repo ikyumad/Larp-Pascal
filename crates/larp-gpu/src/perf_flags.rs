@@ -30,6 +30,12 @@ pub(crate) fn fast_heap_tables() -> bool {
 }
 
 #[inline]
+pub(crate) fn copy_fast() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_COPY_FAST", "copy queue lists recorded by a thread of their own")
+}
+
+#[inline]
 pub(crate) fn opt_copy_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     env_bool(&ON, "LARP_OPT_COPY_BATCH", "copy-upload batching & coalescing")
@@ -111,6 +117,29 @@ pub(crate) fn opt_merge_lists() -> bool {
         "LARP_MERGE_LISTS",
         "lazy cut/end-at-write and deferred light-list coalescing",
     )
+}
+
+/// Whether a texture view with no host copy is asked once a list and not at
+/// every bind (`crate::draw`'s `readable`).
+#[inline]
+pub(crate) fn no_copy_steady() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_NO_COPY_STEADY", "texture views with no host copy asked once a list")
+}
+
+/// `LARP_EXPOSURE_LOG=1`: the title's exposure values, read where its CPU
+/// reads them, are logged (`crate::copyback`). Not an optimization: off
+/// unless set.
+#[inline]
+pub(crate) fn exposure_log() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = larp_core::switch::on("LARP_EXPOSURE_LOG");
+        if on {
+            tracing::info!("exposure log: on (LARP_EXPOSURE_LOG)");
+        }
+        on
+    })
 }
 
 #[cfg(test)]

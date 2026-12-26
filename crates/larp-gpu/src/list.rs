@@ -205,9 +205,9 @@ fn with_state_raw(
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
     match crate::recordtimes::now() {
-        None => with_state_untimed(this, mark_used, f),
+        None => with_state_untimed(this, mark_used, site, f),
         Some(started) => {
-            with_state_untimed(this, mark_used, f);
+            with_state_untimed(this, mark_used, site, f);
             crate::recordtimes::add(site, started);
         }
     }
@@ -217,9 +217,16 @@ fn with_state_raw(
 fn with_state_untimed(
     this: This,
     mark_used: bool,
+    site: usize,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    let Some(list) = host_list(this) else { return };
+    // Why a pending mesh batch is recorded here, for the census.
+    let cause = match site {
+        crate::recordtimes::DISPATCH => crate::cpucensus::Cause::Compute,
+        crate::recordtimes::DRAW | crate::recordtimes::INDEXED => crate::cpucensus::Cause::CommonDraw,
+        _ => crate::cpucensus::Cause::Other,
+    };
+    let Some(list) = host_list_for(this, cause) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -446,6 +453,9 @@ fn materialize(list: &mut List) -> Option<&crate::host::HostList> {
 /// Returns a host list to [`IDLE`] if room permits (used when resetting a
 /// graphics list into light mode without discarding its previous host list).
 fn return_to_idle(host: crate::host::HostList) {
+    if host.broken() {
+        return;
+    }
     host.release();
     let bytes = host.scratch_kept();
     let pool = usize::from(host.compute);
@@ -508,8 +518,14 @@ fn host_list_raw<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// pending emulated mesh batch so subsequent barriers, copies, clears,
 /// queries, or non-mesh draws observe exact command order.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    // (Its callers that do not say why are the copies, clears and resolves.)
+    host_list_for(this, crate::cpucensus::Cause::CopyClear)
+}
+
+/// [`host_list`], with why for the census (`crate::cpucensus`).
+fn host_list_for<'a>(this: This, cause: crate::cpucensus::Cause) -> Option<&'a crate::host::HostList> {
     let list = host_list_raw(this)?;
-    list.flush_mesh_emu();
+    list.flush_mesh_emu(cause);
     list.mesh_emu_mark_title_args_dirty();
     Some(list)
 }
@@ -695,6 +711,7 @@ fn spare_list(compute: bool) -> Option<crate::host::HostList> {
 /// (their allocators with them) and kept for [`fresh_list`] and
 /// [`spare_list`].
 pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
+    let _census = crate::cpucensus::enter(crate::cpucensus::Stage::Recycle);
     if crate::perf_flags::opt_list_reuse() {
         let mut states = Vec::with_capacity(lists.len());
         let mut to_idle = Vec::with_capacity(lists.len());
@@ -712,6 +729,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             if !ran.contains(&i) {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
+                continue;
+            }
+            if host.broken() {
                 continue;
             }
             if projected >= IDLE_MOST.0 {
@@ -773,6 +793,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
+            continue;
+        }
+        if host.broken() {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
@@ -865,7 +888,7 @@ fn cut_with(
         return;
     }
     if can_use_lazy_split(forward_pix) {
-        current.flush_mesh_emu();
+        current.flush_mesh_emu(crate::cpucensus::Cause::Cut);
         let open = crate::query::hand_over(current);
         current.close();
         static CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -899,7 +922,7 @@ fn cut_with(
     };
     // Flush any queued emulated mesh draws BEFORE handing over occlusion queries
     // so they are counted inside the query segment on `current` rather than after `EndQuery`.
-    current.flush_mesh_emu();
+    current.flush_mesh_emu(crate::cpucensus::Cause::Cut);
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.close();
@@ -1057,7 +1080,7 @@ fn end_at_write_with(
     let current = list.host.as_ref().unwrap();
     defer_write_on(current, address, what, bytes);
     if can_use_lazy_split(forward_pix) {
-        current.flush_mesh_emu();
+        current.flush_mesh_emu(crate::cpucensus::Cause::Cut);
         let open = crate::query::hand_over(current);
         current.end_at_write();
         current.close();
@@ -1097,7 +1120,7 @@ fn end_at_write_with(
     };
     // Flush any queued emulated mesh draws BEFORE handing over occlusion queries
     // so they are counted inside the query segment on `current` rather than after `EndQuery`.
-    current.flush_mesh_emu();
+    current.flush_mesh_emu(crate::cpucensus::Cause::Cut);
     // The title's queries open here go on in the next part.
     let open = crate::query::hand_over(current);
     current.end_at_write();
@@ -1508,7 +1531,7 @@ extern "system" fn close(this: This) -> HRESULT {
     if let Some(host) = list.host.as_ref()
         && !host.is_closed()
     {
-        host.flush_mesh_emu();
+        host.flush_mesh_emu(crate::cpucensus::Cause::Close);
         host.mesh_emu_mark_title_args_dirty();
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         if can_use_light_mode(host.compute)
@@ -1576,6 +1599,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         state.reset(pipeline);
     } else {
         list.light = None;
+        if list.host.as_ref().is_some_and(|h| h.broken()) {
+            list.host = None;
+        }
         if list.host.is_none() {
             list.host = spare_list(compute);
         }
@@ -1632,7 +1658,7 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                 return None;
             }
             if crate::resource::host_side(b.first).is_some() {
-                list.flush_mesh_emu();
+                list.flush_mesh_emu(crate::cpucensus::Cause::Barrier);
                 let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
                 crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
             }
@@ -1729,7 +1755,7 @@ pub(super) fn record_legacy_barriers(list: &crate::host::HostList, barriers: &[B
         crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
     }
     if !host.is_empty() {
-        list.flush_mesh_emu();
+        list.flush_mesh_emu(crate::cpucensus::Cause::Barrier);
         list.noted_barrier();
         #[cfg(feature = "diagnostics")]
         crate::barriers::other_barrier(list);
@@ -2774,14 +2800,14 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 /// `BeginQuery(heap, type, index)`: an occlusion query runs on the host
 /// (`crate::query`).
 extern "system" fn begin_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list_for(this, crate::cpucensus::Cause::Other) {
         crate::query::begin(host, heap, kind, index);
     }
 }
 
 /// `EndQuery(heap, type, index)`, likewise.
 extern "system" fn end_query(this: This, heap: This, kind: u32, index: u32) {
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list_for(this, crate::cpucensus::Cause::Other) {
         crate::query::end(host, heap, kind, index);
     }
 }
@@ -2875,7 +2901,7 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// make memory visible).
 extern "system" fn sync_cache(this: This, flags: u32, control: u32, _address: u64, _size: u64) {
     #[cfg(feature = "diagnostics")]
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_for(this, crate::cpucensus::Cause::Barrier) {
         crate::barriers::sync_seen(list, true, flags, control, "nothing recorded");
     }
     let _ = (this, flags, control);
@@ -2893,7 +2919,7 @@ extern "system" fn sync_wait(this: This, flags: u32, control: u32, _address: u64
         buf.push(merged::LightOp::SyncWait { flags, control });
         return;
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_for(this, crate::cpucensus::Cause::Barrier) {
         #[cfg(feature = "diagnostics")]
         crate::barriers::sync_seen(list, false, flags, control, "a global barrier ALL>ALL access COMMON>COMMON");
         crate::barriers::sync_wait(list);
@@ -3484,7 +3510,7 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, mask: Opt
         );
     }
     #[cfg(feature = "diagnostics")]
-    if let Some(host) = host_list(this) {
+    if let Some(host) = host_list_for(this, crate::cpucensus::Cause::Cut) {
         crate::capture::op(std::ptr::from_ref(host) as usize, || {
             format!(
                 "WAIT VALUE at {address:#x} comparison {comparison} reference {reference:#x} mask {mask:#x?} met {}",
@@ -3535,7 +3561,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
         buf.push(merged::LightOp::BarrierGroups(saved));
         return;
     }
-    if let Some(list) = host_list(this) {
+    if let Some(list) = host_list_for(this, crate::cpucensus::Cause::Barrier) {
         let _orders = crate::barriers::title_groups(list, count, groups);
         #[cfg(feature = "diagnostics")]
         if _orders {

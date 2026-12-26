@@ -285,6 +285,31 @@ fn add(i: usize, n: u64) {
     EVER[i].fetch_add(n, Relaxed);
 }
 
+// ----- What a buffer holds -----
+
+/// A texture's buffer as the exposure log reads it (`super`): the
+/// footprint's format and size, and the buffer's first sixteen bytes (none
+/// where it is shorter).
+pub(super) struct Peek {
+    pub(super) format: i32,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) depth: u32,
+    pub(super) first: Option<[u8; 16]>,
+}
+
+/// [`Peek`] at the buffer of texture `resource`, if it has one. The card may
+/// be writing it: what is read is then old or torn, and nothing waits.
+pub(super) fn peek(resource: usize) -> Option<Peek> {
+    let kepts = kept();
+    let k = kepts.by_resource.get(&resource)?;
+    let f = &k.footprint.Footprint;
+    // SAFETY: the buffer's mapping (on 64 KiB) stands while the map holds
+    // it, and it is at least the sixteen bytes read.
+    let first = (k.size >= 16).then(|| unsafe { std::ptr::read_volatile(k.data as *const u128) }.to_le_bytes());
+    Some(Peek { format: f.Format.0, width: f.Width, height: f.Height, depth: f.Depth, first })
+}
+
 // ----- A texture's buffer -----
 
 /// The texture `resource` (its `ID3D12Resource`, ours) is read by the

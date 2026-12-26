@@ -591,6 +591,8 @@ struct Tally {
     inclusive: HashMap<u32, u64>,
     outside: HashMap<(u32, u32), u64>,
     threads: HashMap<u32, ThreadTally>,
+    /// The instructions of larp.exe the threads stood at, from its base.
+    exact: HashMap<u64, u64>,
 }
 
 /// `map`'s `n` largest, by count and then by key (a stable order).
@@ -686,6 +688,12 @@ impl Tally {
         for ((m, f), c) in ranked(&self.outside, 40) {
             let _ = writeln!(out, "    {:5.1}% {} <- {}", pct(c), names.name(m), names.name(f));
         }
+        // For a disassembly of the same larp.exe: `address:stacks`.
+        let _ = writeln!(out, "  larp.exe instructions at the top of the stack, of {} stacks:", self.stacks);
+        for some in ranked(&self.exact, 4000).chunks(16) {
+            let line: Vec<String> = some.iter().map(|(at, n)| format!("{at:x}:{n}")).collect();
+            let _ = writeln!(out, "    @ {}", line.join(" "));
+        }
         out
     }
 }
@@ -738,6 +746,9 @@ fn sample(seconds: Duration, every: Duration) {
             }
             let s = symbols.resolve(&mut mods, &frames);
             tally.add(id, &s);
+            if (exe_base..exe_end).contains(&frames[0]) {
+                *tally.exact.entry(frames[0] - exe_base).or_default() += 1;
+            }
         }
         std::thread::sleep(every);
     }
