@@ -225,6 +225,14 @@ pub(crate) fn on() -> bool {
     made().is_some()
 }
 
+/// Whether nothing can trace a ray in this run: the card is below tier 1.1,
+/// or `LARP_RT_MISS` leaves its rays out. `None` before the host is there.
+pub(crate) fn no_rays() -> Option<bool> {
+    let host = crate::host::host_if_initialized()?;
+    let tier = crate::host::raytracing_tier(&host.device).unwrap_or(0);
+    Some(tier < D3D12_RAYTRACING_TIER_1_1.0 || larp_shader::emit::sites::missed())
+}
+
 fn make_ready() -> Option<Ready> {
     let _zone = larp_tracy::zone!("ray tracing: set-up");
     let host = host()?;

@@ -662,6 +662,8 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Whether it is left out, once asked ([`left_out`]).
+    skip: std::sync::atomic::AtomicU8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -830,8 +832,120 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
     None
 }
 
+/// [`Pipeline::skip`]: not asked yet; run; named by a skip list
+/// ([`skipped_shader`]); a ray resolve ([`ray_resolve`]).
+const SKIP_UNASKED: u8 = 0;
+const SKIP_NO: u8 = 1;
+const SKIP_LISTED: u8 = 2;
+const SKIP_RAYS: u8 = 3;
+
+/// What `this` is left out for. The lists are read once at the start, so the
+/// answer is kept: comparing its shaders with them at every draw and dispatch
+/// was 0.3% of the processor's time with the short list alone.
+#[inline]
+fn left_out(this: This) -> u8 {
+    use std::sync::atomic::Ordering::Relaxed;
+    if this.is_null() {
+        return SKIP_NO;
+    }
+    let p = pipeline(this);
+    let kept = p.skip.load(Relaxed);
+    if kept != SKIP_UNASKED {
+        return kept;
+    }
+    let (answer, final_) = if skipped_shader(&p.shaders).is_some() {
+        (SKIP_LISTED, true)
+    } else {
+        match ray_resolve(&p.shaders) {
+            Some(true) => (SKIP_RAYS, true),
+            Some(false) => (SKIP_NO, true),
+            None => (SKIP_NO, false),
+        }
+    };
+    if final_ {
+        p.skip.store(answer, Relaxed);
+    }
+    answer
+}
+
 pub(crate) fn is_skipped(this: This) -> bool {
-    !this.is_null() && skipped_shader(&pipeline(this).shaders).is_some()
+    left_out(this) == SKIP_LISTED
+}
+
+/// Whether `this`, about to be dispatched, is a ray resolve left out
+/// ([`ray_resolve`]); counts it.
+pub(crate) fn is_ray_resolve(this: This) -> bool {
+    let out = left_out(this) == SKIP_RAYS && crate::recordthreads::rays_out();
+    if out {
+        RAYS_LEFT_OUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    out
+}
+
+/// Dispatches of ray resolves left out so far.
+static RAYS_LEFT_OUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn rays_left_out() -> u64 {
+    RAYS_LEFT_OUT.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Ray resolve pipelines not made ([`never_made`]).
+static RAYS_NOT_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The log's line of what [`ray_resolve`] leaves out.
+pub(crate) fn ray_resolve_line(frames: f64) {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static BEFORE: AtomicU64 = AtomicU64::new(0);
+    let now = rays_left_out();
+    let before = BEFORE.swap(now, Relaxed);
+    if now != before && frames > 0.0 {
+        tracing::info!(
+            "ray resolves left out per frame (LARP_RAY_RESOLVE): {:.0}; asked for and not made: {}",
+            now.saturating_sub(before) as f64 / frames,
+            RAYS_NOT_MADE.load(Relaxed)
+        );
+    }
+}
+
+/// The title's programs `CS_RaytracingResolve`, which shade what its rays
+/// hit: 1,000 of them, by hash. From Vockstar 10 Series 0.2.01 (Vronify,
+/// GPL-3.0-or-later, `ray_resolve.txt`).
+static RAY_RESOLVES: &str = include_str!("pipeline/ray_resolve.txt");
+
+/// Whether `shaders` are a ray resolve in a run with no rays
+/// (`LARP_RAY_RESOLVE=1` runs them as before). Nothing is hit then, and the
+/// title still dispatches some 800 a frame in the city: each binds its tables
+/// and takes its place on the card, and writes nothing. `None` before the
+/// host says whether its card traces rays.
+fn ray_resolve(shaders: &[Arc<Shader>]) -> Option<bool> {
+    static LIST: OnceLock<Option<std::collections::HashSet<&'static str>>> = OnceLock::new();
+    let list = match LIST.get() {
+        Some(list) => list,
+        None => {
+            let run = std::env::var("LARP_RAY_RESOLVE").is_ok_and(|v| v.trim() == "1");
+            let out = !run && crate::rt::no_rays()?;
+            LIST.get_or_init(|| {
+                tracing::info!(left_out = out, "pipelines: the programs that shade what rays hit (LARP_RAY_RESOLVE)");
+                out.then(|| RAY_RESOLVES.split_whitespace().collect())
+            })
+        }
+    };
+    let Some(list) = list else { return Some(false) };
+    let [shader] = shaders else { return Some(false) };
+    Some(shader.stage == "compute" && !shader.cull && shader.ambient.is_none() && list.contains(shader.hash.as_str()))
+}
+
+/// Whether a pipeline of `shaders` is not to be made: nothing runs it.
+fn never_made(shaders: &[Arc<Shader>]) -> bool {
+    if skipped_shader(shaders).is_some() {
+        return true;
+    }
+    // The alternation runs them by turns.
+    let out = crate::recordthreads::alternate().is_none() && ray_resolve(shaders) == Some(true);
+    if out {
+        RAYS_NOT_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    out
 }
 
 /// Counts a draw or dispatch of `this` intentionally skipped or dropped
@@ -935,6 +1049,7 @@ fn hand_out(
         host,
         quad,
         builder,
+        skip: std::sync::atomic::AtomicU8::new(SKIP_UNASKED),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });
@@ -1326,5 +1441,25 @@ mod stream_tests {
         // Checked arithmetic still rejects wrapped offsets and ends.
         assert_eq!(subobject_end(usize::MAX, 8, 4, usize::MAX), None);
         assert_eq!(subobject_end(usize::MAX - 3, 8, 4, usize::MAX), None);
+    }
+}
+
+#[cfg(test)]
+mod ray_resolve_tests {
+    use super::*;
+
+    #[test]
+    fn the_list_is_a_thousand_whole_hashes_and_none_of_the_dead_probes() {
+        let list: std::collections::HashSet<&str> = RAY_RESOLVES.split_whitespace().collect();
+        assert_eq!(list.len(), 1000);
+        assert!(list.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))));
+        assert!(NORT_DEAD_PROBE_HASHES.iter().all(|h| !list.contains(h)));
+    }
+
+    #[test]
+    fn no_pipeline_is_skipped_as_nothing() {
+        assert_eq!(left_out(std::ptr::null_mut()), SKIP_NO);
+        assert!(!is_skipped(std::ptr::null_mut()));
+        assert!(!is_ray_resolve(std::ptr::null_mut()));
     }
 }

@@ -1,0 +1,239 @@
+//! The priority of the threads that record the title's lists
+//! (`LARP_RECORD_PRIORITY`), and the measuring aid that turns it and
+//! `LARP_RAY_RESOLVE` on and off by turns within one run
+//! (`LARP_ALTERNATE_S`).
+//!
+//! The title's recording threads run at the priority the title gives them,
+//! and other threads of the process take their processors while a frame waits
+//! for them. The priority follows Vockstar 10 Series 0.2.01
+//! (`VICTORY_RECORD_THREAD_PRIORITY`, Vronify, GPL-3.0-or-later), which
+//! measured it on a processor of six cores.
+
+use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::Relaxed};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetCurrentThreadId, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY,
+};
+
+/// No thread has asked yet ([`wanted`]).
+const UNREAD: i32 = -1;
+
+/// The steps up that recording threads are to have now.
+static WANTED: AtomicI32 = AtomicI32::new(UNREAD);
+
+/// Threads whose first change was said.
+static SAID: AtomicU32 = AtomicU32::new(0);
+
+/// The value of `LARP_RECORD_PRIORITY`: steps up, 0 to 2 (2 unless it says).
+fn parse_steps(value: Option<&str>) -> i32 {
+    match value.map(str::trim) {
+        Some("0" | "off") => 0,
+        Some("1") => 1,
+        _ => 2,
+    }
+}
+
+fn asked() -> i32 {
+    static ASKED: OnceLock<i32> = OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let steps = parse_steps(std::env::var("LARP_RECORD_PRIORITY").ok().as_deref());
+        tracing::info!(steps, "recording threads: priority steps up (LARP_RECORD_PRIORITY)");
+        steps
+    })
+}
+
+/// The steps of now, read from the environment the first time.
+#[cold]
+fn wanted() -> i32 {
+    let steps = if alternate().is_some() { 0 } else { asked() };
+    match WANTED.compare_exchange(UNREAD, steps, Relaxed, Relaxed) {
+        Ok(_) => steps,
+        Err(set) => set,
+    }
+}
+
+/// The priority a thread made with `own` has with `steps` up: at most the
+/// highest of the ordinary steps (2). `None`: left alone (idle, time
+/// critical, or no answer).
+fn raised(own: i32, steps: i32) -> Option<i32> {
+    (-2..=2).contains(&own).then(|| (own + steps).min(2))
+}
+
+/// Called as the title records a draw or dispatch: this thread takes the
+/// steps of now, once.
+#[inline]
+pub(crate) fn recording() {
+    thread_local! {
+        /// The steps this thread has (`UNREAD` none yet), and the priority
+        /// it had before the first.
+        static MINE: Cell<(i32, i32)> = const { Cell::new((UNREAD, 0)) };
+    }
+    let (have, own) = MINE.get();
+    let now = WANTED.load(Relaxed);
+    if have != now || now == UNREAD {
+        MINE.set(change(have, own));
+    }
+}
+
+#[cold]
+fn change(have: i32, own: i32) -> (i32, i32) {
+    let now = WANTED.load(Relaxed);
+    let steps = if now == UNREAD { wanted() } else { now };
+    // SAFETY: plain calls on this thread's own pseudo handle.
+    unsafe {
+        let thread = GetCurrentThread();
+        let was = GetThreadPriority(thread);
+        let own = if have == UNREAD { was } else { own };
+        let set = match raised(own, steps) {
+            Some(to) if to != was => SetThreadPriority(thread, THREAD_PRIORITY(to)).is_ok(),
+            _ => false,
+        };
+        if have == UNREAD && SAID.fetch_add(1, Relaxed) < 32 {
+            tracing::info!(thread = GetCurrentThreadId(), own, now = GetThreadPriority(thread), set, "recording thread: priority");
+        }
+        (steps, own)
+    }
+}
+
+/// `LARP_ALTERNATE_S=<seconds>` (5 to 60; off unless set), a measuring aid,
+/// never for play: the two optimizations go off and on by turns, so that one
+/// run at one place compares them.
+pub(crate) fn alternate() -> Option<Duration> {
+    static EVERY: OnceLock<Option<Duration>> = OnceLock::new();
+    *EVERY.get_or_init(|| {
+        let every = parse_alternate(std::env::var("LARP_ALTERNATE_S").ok().as_deref());
+        if let Some(every) = every {
+            tracing::info!(seconds = every.as_secs(), "alternate: ray resolve and recording priority go off and on by turns (LARP_ALTERNATE_S)");
+        }
+        every
+    })
+}
+
+fn parse_alternate(value: Option<&str>) -> Option<Duration> {
+    let n = value?.trim().parse::<u64>().ok()?;
+    (5..=60).contains(&n).then(|| Duration::from_secs(n))
+}
+
+/// Whether the ray resolves are left out now ([`alternate`] only).
+static RAYS_OUT: AtomicBool = AtomicBool::new(false);
+
+/// Whether the programs that shade what rays hit are left out at this moment.
+pub(crate) fn rays_out() -> bool {
+    alternate().is_none() || RAYS_OUT.load(Relaxed)
+}
+
+/// The turns: (ray resolves left out, priority up). Each differs from the
+/// one before it in one of the two, so slow changes of the scene fall on all.
+const TURNS: [(bool, bool); 4] = [(false, false), (true, false), (true, true), (false, true)];
+
+/// Left out of a turn's figures: frames begun before the change.
+const SETTLE: Duration = Duration::from_millis(1500);
+
+struct Turn {
+    at: usize,
+    began: Instant,
+    times: Vec<u32>,
+    /// Draws, and dispatches left out, at the first frame counted.
+    counts: Option<(u64, u64)>,
+}
+
+/// A frame was presented at `now`, `interval` after the one before.
+pub(crate) fn frame(now: Instant, interval: Duration) {
+    static TURN: Mutex<Option<Turn>> = Mutex::new(None);
+    let Some(every) = alternate() else { return };
+    let mut slot = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    let turn = slot.get_or_insert_with(|| Turn { at: 0, began: now, times: Vec::new(), counts: None });
+    let into = now.saturating_duration_since(turn.began);
+    if into >= SETTLE {
+        turn.counts.get_or_insert_with(|| (crate::draw::drawn(), crate::pipeline::rays_left_out()));
+        turn.times.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
+    }
+    if into < every {
+        return;
+    }
+    if let Some((draws, left)) = turn.counts.take()
+        && turn.times.len() > 1
+    {
+        let n = turn.times.len();
+        let mean = turn.times.iter().map(|&t| f64::from(t)).sum::<f64>() / n as f64 / 1000.0;
+        turn.times.sort_unstable();
+        let (rays, priority) = TURNS[turn.at];
+        // The counts begin with the first frame's end.
+        let frames = (n - 1) as f64;
+        tracing::info!(
+            "alternate: rays_out={} priority={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} left_out={:.0}",
+            u8::from(rays),
+            u8::from(priority),
+            f64::from(turn.times[n / 2]) / 1000.0,
+            crate::draw::drawn().saturating_sub(draws) as f64 / frames,
+            crate::pipeline::rays_left_out().saturating_sub(left) as f64 / frames,
+        );
+    }
+    let at = (turn.at + 1) % TURNS.len();
+    let (rays, priority) = TURNS[at];
+    RAYS_OUT.store(rays, Relaxed);
+    WANTED.store(if priority { asked() } else { 0 }, Relaxed);
+    *turn = Turn { at, began: now, times: Vec::new(), counts: None };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_priority_goes_up_two_steps_unless_told() {
+        assert_eq!(parse_steps(None), 2);
+        assert_eq!(parse_steps(Some(" 0 ")), 0);
+        assert_eq!(parse_steps(Some("off")), 0);
+        assert_eq!(parse_steps(Some("1")), 1);
+        assert_eq!(parse_steps(Some("2")), 2);
+    }
+
+    #[test]
+    fn only_ordinary_priorities_are_raised_and_never_past_the_highest() {
+        assert_eq!(raised(0, 2), Some(2));
+        assert_eq!(raised(1, 2), Some(2));
+        assert_eq!(raised(-2, 2), Some(0));
+        assert_eq!(raised(1, 0), Some(1));
+        for own in [-15, 15, i32::MAX] {
+            assert_eq!(raised(own, 2), None);
+        }
+    }
+
+    #[test]
+    fn a_thread_goes_up_and_comes_back_to_its_own() {
+        std::thread::spawn(|| {
+            // SAFETY: this thread's own pseudo handle.
+            let now = || unsafe { GetThreadPriority(GetCurrentThread()) };
+            let own = now();
+            WANTED.store(2, Relaxed);
+            recording();
+            assert_eq!(now(), (own + 2).min(2));
+            WANTED.store(0, Relaxed);
+            recording();
+            assert_eq!(now(), own);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn each_turn_changes_one_thing_and_all_four_come_by() {
+        for i in 0..4 {
+            let (a, b) = (TURNS[i], TURNS[(i + 1) % 4]);
+            assert_eq!(u8::from(a.0 != b.0) + u8::from(a.1 != b.1), 1);
+        }
+        assert_eq!(TURNS.iter().collect::<std::collections::HashSet<_>>().len(), 4);
+    }
+
+    #[test]
+    fn the_alternation_takes_sensible_seconds_only() {
+        assert_eq!(parse_alternate(None), None);
+        assert_eq!(parse_alternate(Some("0")), None);
+        assert_eq!(parse_alternate(Some("61")), None);
+        assert_eq!(parse_alternate(Some(" 12 ")), Some(Duration::from_secs(12)));
+    }
+}

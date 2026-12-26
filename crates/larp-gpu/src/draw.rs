@@ -3949,6 +3949,7 @@ impl State {
 
     /// As [`State::prepare`], for draws (`mesh` false) or mesh dispatches.
     fn prepare_for(&mut self, list: &HostList, indexed: bool, mesh: bool) -> bool {
+        crate::recordthreads::recording();
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
@@ -5182,6 +5183,10 @@ impl State {
     /// (`DispatchX` with the hardware's `USE_THREAD_DIMENSIONS`), else
     /// thread groups.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, threads: bool) {
+        crate::recordthreads::recording();
+        if crate::pipeline::is_ray_resolve(self.pipeline as This) {
+            return;
+        }
         if crate::pipeline::is_skipped(self.pipeline as This) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             crate::benchmark::dropped_draw();
@@ -9571,6 +9576,11 @@ impl State {
         count: Option<u64>,
     ) -> bool {
         if max == 0 {
+            return true;
+        }
+        crate::recordthreads::recording();
+        // Nothing of it exists: as if it had run.
+        if kind == 2 && crate::pipeline::is_ray_resolve(self.pipeline as This) {
             return true;
         }
         // Skip before the argument clamp can mutate the indirect buffer.

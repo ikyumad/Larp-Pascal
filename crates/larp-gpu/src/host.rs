@@ -16650,6 +16650,7 @@ impl Meter {
             let interval = now.saturating_duration_since(before);
             self.intervals.push(interval.as_micros().min(u128::from(u32::MAX)) as u32);
             crate::benchmark::record(hwnd.0 as usize, now, interval);
+            crate::recordthreads::frame(now, interval);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");
@@ -16979,6 +16980,7 @@ impl Meter {
                     if mode == crate::resource::TwinKeep::Keep { "left out:" } else { "would be left out:" },
                 ),
             }
+            crate::pipeline::ray_resolve_line(line_frames);
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
