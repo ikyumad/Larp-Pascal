@@ -558,6 +558,11 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    /// Constant views whose raw view was made at a single slot
+    /// (`Constants::At`): slot -> (title address, size, host buffer, byte
+    /// offset), for the structured twin of a replacement that reads them as
+    /// structured (`Translated::structured`).
+    const_places: crate::host::FastMap<u32, (u64, u32, ID3D12Resource, u64)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -3077,6 +3082,7 @@ impl State {
             lent,
             singles,
             list_views,
+            const_places,
             tables_gone,
             upload_blocks,
             part,
@@ -3152,6 +3158,7 @@ impl State {
         singles.0 = 0;
         singles.1.reuse();
         list_views.reuse();
+        const_places.reuse();
         *tables_gone = false;
         upload_blocks.reuse();
         *part = 0;
@@ -8000,8 +8007,13 @@ impl State {
             };
             // The entries the stage reads beside those it names: those it
             // selects by a root constant, those it moves halves through (a
-            // range of several views names only its first).
-            let picks: &[u32] = if table_plan.indexed.is_empty() && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST) {
+            // range of several views names only its first), those a
+            // replacement reads as structured twins.
+            let structured_k: Vec<u32> = table_plan.structured.iter().map(|d| d / 8).collect();
+            let picks: &[u32] = if table_plan.indexed.is_empty()
+                && structured_k.is_empty()
+                && table_plan.halves.last().is_none_or(|&k| k < LIST_MOST)
+            {
                 &table_plan.halves
             } else {
                 selected.clear();
@@ -8011,6 +8023,7 @@ impl State {
                     index.byte_offset.wrapping_add(constant << index.shift) / 32
                 }));
                 selected.extend_from_slice(&table_plan.halves);
+                selected.extend_from_slice(&structured_k);
                 selected.sort_unstable();
                 selected.dedup();
                 if selected.last().is_some_and(|&k| k >= LIST_MOST) {
@@ -8051,12 +8064,12 @@ impl State {
                 .iter()
                 .filter(|&&k| {
                     let slot = table_plan.slot_bits.get(k as usize / 64).is_some_and(|w| w & 1 << (k % 64) != 0);
-                    (table_plan.every_slot || slot) && reads.has(u32::from(k))
+                    !structured_k.contains(&u32::from(k)) && (table_plan.every_slot || slot) && reads.has(u32::from(k))
                 })
                 .filter_map(|&k| Some((u32::from(k), entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?))))
                 .collect();
-            let strip_shifts = t.replaced && has_packed_shift(&built.words);
-            if !strip_shifts && twins.is_empty() && viewed.is_empty() && reach as usize <= len {
+            let strip_shifts = t.replaced && structured_k.is_empty() && has_packed_shift(&built.words);
+            if !strip_shifts && twins.is_empty() && viewed.is_empty() && structured_k.is_empty() && reach as usize <= len {
                 starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
@@ -8071,6 +8084,11 @@ impl State {
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
+                let structured_words: Vec<(u32, u32)> = table_plan
+                    .structured
+                    .iter()
+                    .map(|&d| (d, built.words.get((d / 8) as usize).copied().unwrap_or(host.title_null())))
+                    .collect();
                 // Each twin made readable as the kind the layout names its
                 // entry as. A place the layout does not name has no twin:
                 // the title wrote no record there, and it reads the null
@@ -8100,7 +8118,89 @@ impl State {
                         *w = word;
                     }
                 }
-                if t.replaced {
+                // The entries a replacement reads as structured (stride 16)
+                // twins (`Translated::structured`): each word is the twin's
+                // slot, with the raw view's shift packed (and recorded for
+                // the slot), so the shader adds the same shift to its byte
+                // offsets.
+                if !structured_k.is_empty() {
+                    for (dword, word) in structured_words {
+                        let k = dword / 8;
+                        let Some(view) = entry_view(heap, &self.live, table, k) else {
+                            continue;
+                        };
+                        let twin = match &view {
+                            View::Constant(address, size) => {
+                                if word & larp_shader::emit::CONSTANTS_IN_HEAP != 0 {
+                                    let units = word & 0x0FFF_FFFF;
+                                    let card = crate::heapfeed::card_buffer().map(|(b, _, _)| b);
+                                    match card {
+                                        Some(buffer) => {
+                                            let index = self.single(heap_key, host)?;
+                                            if let Some(resource) = host.structured_held(
+                                                index,
+                                                &buffer,
+                                                u64::from(units) * 16,
+                                                u64::from(*size),
+                                                0,
+                                            ) {
+                                                self.held.push(HeldResource(resource));
+                                            }
+                                            Some(index)
+                                        }
+                                        None => None,
+                                    }
+                                } else if word != host.title_null() {
+                                    let slot = table_word_slot(word);
+                                    let place = self
+                                        .const_places
+                                        .get(&slot)
+                                        .filter(|(a, s, ..)| *a == *address && *s == *size)
+                                        .map(|(_, _, buffer, offset)| (buffer.clone(), *offset));
+                                    match place {
+                                        Some((buffer, offset)) => {
+                                            let index = self.single(heap_key, host)?;
+                                            if let Some(resource) = host.structured_held(
+                                                index,
+                                                &buffer,
+                                                offset,
+                                                u64::from(*size),
+                                                0,
+                                            ) {
+                                                self.held.push(HeldResource(resource));
+                                            }
+                                            Some(index)
+                                        }
+                                        None => None,
+                                    }
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => {
+                                let window = crate::descriptor::host::buffer_raw_window(&view);
+                                match window {
+                                    Some((buffer, offset, bytes, shift)) => {
+                                        let index = self.single(heap_key, host)?;
+                                        if let Some(resource) =
+                                            host.structured_held(index, &buffer, offset, bytes, shift)
+                                        {
+                                            self.held.push(HeldResource(resource));
+                                        }
+                                        Some(index)
+                                    }
+                                    None => None,
+                                }
+                            }
+                        };
+                        if let Some(index) = twin
+                            && let Some(w) = words.get_mut(start + k as usize)
+                        {
+                            *w = pack_table_word(index, host);
+                        }
+                    }
+                }
+                if t.replaced && structured_k.is_empty() {
                     strip_table_words_shifts(&mut words[start..]);
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
@@ -8952,6 +9052,7 @@ impl State {
                     // (With the room a constant buffer view of them had:
                     // each source holds them on 256 bytes.)
                     host.raw_at(index, &buffer, offset, u64::from(size).next_multiple_of(256));
+                    self.const_places.insert(index, (address, size, buffer, offset));
                     count(constant_kind);
                     count(constant_made_kind);
                     constants(index)
@@ -10105,6 +10206,26 @@ fn half_twins(
         }
     }
     twins
+}
+
+/// The view at entry `k` of the table at `table`: the staged record's view
+/// when it has one, else the descriptor's.
+fn entry_view(
+    heap: &crate::descriptor::Heap,
+    live: &crate::descriptor::stage::Live,
+    table: u64,
+    k: u32,
+) -> Option<View> {
+    let handle = table + u64::from(k) * 32;
+    if heap.index(handle).is_none() {
+        None
+    } else if let Some(r) = crate::descriptor::staged_record(handle)
+        && let Some(taken) = crate::descriptor::stage::find(&r, live)
+    {
+        Some(taken.view().clone())
+    } else {
+        crate::descriptor::view(handle)
+    }
 }
 
 /// The kind a list's entry is made readable as: its class in the table's

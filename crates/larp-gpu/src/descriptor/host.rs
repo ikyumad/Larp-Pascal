@@ -1524,6 +1524,49 @@ impl HostHeap {
         index >= self.count
     }
 
+    /// Makes slot `index` (a single slot of a list) a structured buffer view
+    /// (stride 16) of `buffer` from byte `offset` (a multiple of 16), covering
+    /// `bytes` bytes (rounded up to 16), with `shift` recorded for the slot
+    /// (the raw view's shift, which the shader adds to its byte offsets). The
+    /// host resource to hold, or None (the slot is left null).
+    pub(crate) fn structured_held(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        offset: u64,
+        bytes: u64,
+        shift: u32,
+    ) -> Option<ID3D12Resource> {
+        let host = host()?;
+        // SAFETY: a live buffer.
+        let width = unsafe { buffer.GetDesc() }.Width;
+        let first = offset / 16;
+        let room = (width / 16).saturating_sub(first);
+        let count = bytes.div_ceil(16).max(1).min(room.max(1));
+        let buffer_desc = D3D12_BUFFER_SRV {
+            FirstElement: first,
+            NumElements: u32::try_from(count).unwrap_or(u32::MAX),
+            StructureByteStride: 16,
+            Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+        };
+        if !buffer_srv_view_ok(DXGI_FORMAT_UNKNOWN, &buffer_desc, width) {
+            null_buffer(buffer_null::REFUSED);
+            null_buffer_view(self.cpu(index));
+            self.set_shift(index, 0);
+            return None;
+        }
+        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_UNKNOWN,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Buffer: buffer_desc },
+        };
+        crate::byteviews::srv(&host.device, buffer, &desc, 16, self.cpu(index));
+        self.set_shift(index, shift);
+        self.keep_shown(index, buffer);
+        Some(buffer.clone())
+    }
+
     /// Makes slot `index` (a single slot of a list) from `view`, a null view if the host cannot: the host resource it
     /// shows, for the list to hold.
     pub(crate) fn make_held(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
@@ -2354,6 +2397,38 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
         }
         _ => None,
     }
+}
+
+/// The host buffer, byte offset (a multiple of 16), bytes and raw-view shift
+/// of the raw view a buffer view `view` is shown as (`buffer_srv_on`'s
+/// window): what a structured (stride 16) twin of it covers. None for other
+/// views (typed, textures, unordered).
+pub(crate) fn buffer_raw_window(view: &View) -> Option<(ID3D12Resource, u64, u64, u32)> {
+    let (address, len, words): (u64, u64, &[u32; 10]) = match view {
+        View::Shader(r, Some(desc)) => {
+            let (data, len) = crate::resource::buffer_bytes(*r as crate::object::This)?;
+            (data as u64, len, desc)
+        }
+        View::Placed(false, resource, desc) if resource[0] == 1 => {
+            let (address, len) = buffer_extent(view)?;
+            let words: &[u32; 10] = desc[..10].try_into().ok()?;
+            (address, len, words)
+        }
+        _ => return None,
+    };
+    let shadow = find_in_list(address, len)?;
+    let offset = shadow.offset(address);
+    let desc = srv_desc(words);
+    // SAFETY: a buffer view's union member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let element = u32::try_from(element_size(&desc)).ok()?;
+    let (first, count, shift) = raw_window(offset, b.FirstElement, b.NumElements, element)?;
+    let width = shadow.host_shape().0;
+    let count = elements_inside(first, count, 4, width);
+    if count == 0 {
+        return None;
+    }
+    Some((shadow.buffer.clone(), first * 4, u64::from(count) * 4, shift))
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,

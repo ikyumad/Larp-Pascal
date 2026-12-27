@@ -145,6 +145,10 @@ pub(crate) struct Translated {
     pub(crate) threads: Option<[u32; 3]>,
     /// Its code is a replacement's (`crate::shader_replace`), not the translation's.
     pub(crate) replaced: bool,
+    /// The table entries the replacement reads as structured (stride 16)
+    /// twins (`shader_replace::structured_places`): `(root parameter, dword
+    /// in the table)`. Empty for none.
+    pub(crate) structured: Vec<(u8, u32)>,
 }
 
 impl Translated {
@@ -254,6 +258,11 @@ impl Shader {
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
+                        t.structured = if t.replaced {
+                            crate::shader_replace::structured_places(&self.hash, self.stage)
+                        } else {
+                            Vec::new()
+                        };
                         if without && applied.is_none() {
                             done = Err("it does not translate, and its replacement was refused".to_owned());
                         }
@@ -489,6 +498,7 @@ pub(crate) fn quad_mask_stage(first: &Shader) -> Option<Arc<Shader>> {
         stores_images: false,
         threads: None,
         replaced: false,
+        structured: Vec::new(),
     }));
     Some(Arc::new(Shader {
         stage: "pixel",
@@ -512,7 +522,9 @@ fn untranslated(container: &[u8], hash: &str, stage: &str) -> Option<Translated>
     use larp_shader::HwStage;
     let native = programs.iter().find(|p| matches!(p.stage, HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs))?;
     let host = crate::shader_replace::without_translation(hash, stage, native)?;
-    Some(native_half(host, programs))
+    let mut t = native_half(host, programs);
+    t.structured = crate::shader_replace::structured_places(hash, stage);
+    Some(t)
 }
 
 /// The translation of `container`, or with `quad_masked` its quad mask variant
@@ -554,7 +566,17 @@ fn native_half(host: larp_shader::emit::HostShader, programs: Vec<larp_shader::N
         })
         .map(|p| p.used)
         .unwrap_or_default();
-    Translated { host, dxil: Mutex::new(None), used, stores, stores_by_address, stores_images, threads, replaced: false }
+    Translated {
+        host,
+        dxil: Mutex::new(None),
+        used,
+        stores,
+        stores_by_address,
+        stores_images,
+        threads,
+        replaced: false,
+        structured: Vec::new(),
+    }
 }
 
 /// The console's ray-tracing structure builder (`XboxBvhBuilder.dll`; its programs are the

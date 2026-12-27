@@ -119,7 +119,7 @@ fn shader_inputs(dir: &Path, newest: &mut Option<SystemTime>) {
         let Some(kind) = path.extension().and_then(|e| e.to_str()) else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "hlsli" | "h" | "views" | "interface" | "dxil" | "structured") {
             continue;
         }
         println!("cargo:rerun-if-changed={}", path.display());
@@ -268,7 +268,7 @@ fn replacements() {
         else {
             continue;
         };
-        if !matches!(kind, "hlsl" | "views" | "interface") {
+        if !matches!(kind, "hlsl" | "views" | "interface" | "dxil" | "structured") {
             continue;
         }
         let Some(profile) = profile(name) else {
@@ -276,15 +276,33 @@ fn replacements() {
             continue;
         };
         let from = modified(path);
+        if kind == "dxil" {
+            // A prebuilt container beside its source (a replacement made from
+            // the translation, not from HLSL) is copied as it is; the `.hlsl`
+            // of the same name is kept for reference and not compiled.
+            let to = out.join(format!("{name}.dxil"));
+            if modified(&to) < from
+                && let Err(e) = std::fs::copy(path, &to)
+            {
+                failed.push(format!("{}: {e}", to.display()));
+            }
+            continue;
+        }
+        if kind == "hlsl" && sources.join(format!("{name}.dxil")).is_file() {
+            continue;
+        }
         if kind != "hlsl" {
-            // A `.views`/`.interface` is data for the `.hlsl` of the same
-            // name (the stem): one without it would be copied for nothing.
+            // A `.views`/`.interface`/`.structured` is data for the `.hlsl`
+            // or prebuilt `.dxil` of the same name (the stem): one without it
+            // would be copied for nothing.
             let source = sources.join(format!("{name}.hlsl"));
-            if !source.is_file() {
+            let prebuilt = sources.join(format!("{name}.dxil"));
+            if !source.is_file() && !prebuilt.is_file() {
                 failed.push(format!(
-                    "{}: no source named {}",
+                    "{}: no source named {} or {}",
                     path.display(),
-                    source.display()
+                    source.display(),
+                    prebuilt.display()
                 ));
                 continue;
             }

@@ -162,6 +162,10 @@ struct File {
     heap: bool,
     /// Its `.interface` file, for a program that does not translate.
     interface: Option<Interface>,
+    /// The table entries its `.structured` file declares: buffer views the
+    /// replacement reads as structured (stride 16) twins, `(root parameter,
+    /// dword in the table)`. Empty for none.
+    structured: Vec<(u8, u32)>,
     /// Same program and interface compiled for the 2M-slot descriptor heap.
     wide: Option<Box<File>>,
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
@@ -565,6 +569,8 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "views"));
     let (interfaces, paths): (Vec<PathBuf>, Vec<PathBuf>) =
         paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "interface"));
+    let (structureds, paths): (Vec<PathBuf>, Vec<PathBuf>) =
+        paths.into_iter().partition(|p| p.extension().is_some_and(|e| e == "structured"));
     for path in paths {
         match load(&path) {
             Ok((key, file)) => {
@@ -627,6 +633,34 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             tracing::warn!(file = %path.display(), "shader replacement interface refused: {why}");
         }
     }
+    for path in structureds {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        let declared = key(name, ".structured")
+            .ok_or_else(|| {
+                "not named <16 lower-case hex digits>.<vertex|pixel|compute|mesh>.structured".to_owned()
+            })
+            .and_then(|(hash, stage, _)| {
+                let key = (hash, stage);
+                if !files.contains_key(&key) {
+                    return Err(format!(
+                        "a structured declaration with no usable {}.{}.dxil beside it",
+                        key.0, key.1
+                    ));
+                }
+                let places = structured(&path)?;
+                files.get_mut(&key).expect("checked above").structured = places;
+                Ok(())
+            });
+        if let Err(why) = declared {
+            refused += 1;
+            tracing::warn!(file = %path.display(), "shader replacement structured declaration refused: {why}");
+            // A structured shader without its declaration would read raw views as structured:
+            // the replacement is not used, the translation runs.
+            if let Some((hash, stage, _)) = key(name, ".structured") {
+                files.remove(&(hash, stage));
+            }
+        }
+    }
     attach_variants(dir, &mut files, &mut refused);
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
@@ -634,6 +668,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
         usable = files.len(),
         with_structure_views = files.values().filter(|f| !f.views.is_empty()).count(),
         with_interface = files.values().filter(|f| f.interface.is_some()).count(),
+        with_structured = files.values().filter(|f| !f.structured.is_empty()).count(),
         refused,
         "shader replacements: folder read"
     );
@@ -907,6 +942,53 @@ fn read_interface(path: &Path) -> Result<Interface, String> {
     Ok(f)
 }
 
+/// What a `.structured` file declares: the table entries whose buffer views
+/// the replacement reads as structured (stride 16) twins, one per line
+/// `<root parameter dword in the table>` (decimal; `#` begins a comment), the
+/// dword a multiple of 8 (a descriptor is 32 bytes), each once.
+fn structured(path: &Path) -> Result<Vec<(u8, u32)>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("unreadable: {e}"))?;
+    let mut places: Vec<(u8, u32)> = Vec::new();
+    for (n, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or_default().trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bad = |what: &str| format!("line {}: {what}", n + 1);
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let [slot, dword] = words.as_slice() else {
+            return Err(bad("not `<root parameter dword in the table>`"));
+        };
+        let slot: u8 = slot.parse().map_err(|_| bad("not a decimal root parameter"))?;
+        let dword: u32 = dword.parse().map_err(|_| bad("not a decimal dword"))?;
+        if dword % 8 != 0 {
+            return Err(bad("the dword is not a multiple of 8 (a descriptor is 32 bytes)"));
+        }
+        if places.contains(&(slot, dword)) {
+            return Err(bad("the entry declared twice"));
+        }
+        places.push((slot, dword));
+    }
+    if places.is_empty() {
+        return Err("no table entry declared".to_owned());
+    }
+    Ok(places)
+}
+
+/// The table entries the replacement for `hash` of `stage` reads as
+/// structured twins (its `.structured` file), in order; empty for none.
+pub(crate) fn structured_places(hash: &str, stage: &str) -> Vec<(u8, u32)> {
+    file(hash, stage).map_or_else(Vec::new, |file| file.structured.clone())
+}
+
+/// The structured places, for the log: `t<root parameter dword>`.
+fn structured_text(places: &[(u8, u32)]) -> String {
+    if places.is_empty() {
+        return "none".to_owned();
+    }
+    places.iter().map(|(slot, dword)| format!("t{slot}/{dword}")).collect::<Vec<_>>().join(",")
+}
+
 /// A file of the folder: its key (hash, stage) and contents, or why it is
 /// refused.
 fn load(path: &Path) -> Result<((String, &'static str), File), String> {
@@ -943,6 +1025,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         views: Vec::new(),
         heap: false,
         interface: None,
+        structured: Vec::new(),
         wide: None,
         od: None,
         no_ray: None,
@@ -1313,6 +1396,7 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
         digest = if file.digest_set { "set (the file's did not match)" } else { "kept" },
         structure_views = %views_text(&file.views),
         heap_structures = file.heap,
+        structured = %structured_text(&file.structured),
         positions = if reads_positions(file) { "read" } else { "not read" },
         interface = %interface(host),
         "shader replaced"
@@ -1495,6 +1579,7 @@ mod tests {
             views: vec![],
             heap,
             interface: None,
+            structured: vec![],
             wide: None,
             od: None,
             no_ray: None,
@@ -1737,7 +1822,7 @@ mod env_tests {
         let some = lumegx_from(Some("21e71a8255a23fba")).on;
         let all = lumegx_from(Some("1")).on;
         for (hash, stage) in LUMEGX {
-            for suffix in ["dxil", "views", "interface"] {
+            for suffix in ["dxil", "views", "interface", "structured"] {
                 let name = format!("{hash}.{stage}.{suffix}");
                 assert!(lumegx_left_out(&name, &none), "{name}");
                 assert!(!lumegx_left_out(&name, &all), "{name}");
@@ -1748,6 +1833,28 @@ mod env_tests {
         for name in ["191ecaed66eea3b1.compute.dxil", "07c93bfb77fecebb.compute.interface", "README.md", "x"] {
             assert!(!lumegx_left_out(name, &none) && !lumegx_left_out(name, &all), "{name}");
         }
+    }
+
+    #[test]
+    fn structured_declarations_are_read_and_refused() {
+        use super::structured;
+        let dir = std::env::temp_dir().join(format!("larp-structured-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("6318f669e4f17d65.pixel.structured");
+        std::fs::write(&path, "# comment\n0 128\n0 192\n1 96\n1 1280\n").unwrap();
+        assert_eq!(structured(&path).unwrap(), vec![(0, 128), (0, 192), (1, 96), (1, 1280)]);
+        for (text, why) in [
+            ("", "no table entry"),
+            ("0 129\n", "multiple of 8"),
+            ("0 128\n0 128\n", "twice"),
+            ("256 128\n", "root parameter"),
+            ("0\n", "not `<root parameter"),
+        ] {
+            std::fs::write(&path, text).unwrap();
+            let err = structured(&path).unwrap_err();
+            assert!(err.contains(why), "{text:?}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

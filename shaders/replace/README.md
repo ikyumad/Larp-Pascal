@@ -37,6 +37,14 @@ them like any other, but the layer leaves their files out unless `LARP_LUMEGX_RE
 `crates/larp-gpu/src/shader_replace.rs` `LUMEGX`. The two shadow-mask files are generated with the
 1,000,000-slot heap's slots written in, so on the wide heap those two programs stay translated.
 
+`6318f669e4f17d65.pixel` is now the **translation itself** transformed to read its buffers as
+structured (stride 16) twins (`6318f669e4f17d65.pixel.dxil` + `.structured`, made by
+`build/tools/meshbench/pascal/structured.py` from the translated DXIL; see "Structured twins" below).
+Its LumeGX HLSL is kept here for reference only: a prebuilt `.dxil` beside an `.hlsl` of the same name
+takes precedence, and the build copies the `.dxil` and its `.structured` instead of compiling the HLSL.
+The prebuilt container is for the 1,000,000-slot heap; on the wide heap the old LumeGX wide variant (if
+present) or the translation is used.
+
 ## The one rule: you replace the code, not the interface
 
 The translation of the program still runs, and the host builds its root signature, fills its user data and
@@ -159,6 +167,39 @@ The layer's own registers in `space1`, bound only when the translation declares 
 `SamplerState s0 : register(s0, space0)` up to the count the interface gives; the host declares them as static
 samplers from the console's sampler words. One the translation uses for comparison has a comparison filter:
 `SamplerComparisonState`.
+
+### Structured twins: `<hash>.<stage>.structured`
+
+A replacement made from the translation can read a table's buffer views as `StructuredBuffer`
+(stride 16) instead of raw (`ByteAddressBuffer`), which is much faster on Pascal (the raw view of a
+structured buffer is the slow path). The host still makes the raw view the translation expects, and
+beside it a **structured twin** of the same host buffer, from the same 16-byte-aligned start, with
+the same raw-view shift recorded for the twin's slot. The sidecar `<hash>.<stage>.structured` lists
+the table entries whose list word the host replaces with the twin's slot:
+
+```
+# root parameter  dword in the table (a descriptor is 32 bytes: a multiple of 8)
+0 128
+0 192
+1 96
+1 1280
+1 1312
+1 1344
+```
+
+For a buffer view the twin covers the raw view's window (`buffer_raw_window`); for a constant view
+it covers the constants' bytes (`Constants::InHeap` over the fed heap's card buffer, or
+`Constants::At` over the buffer the raw view was made on). The list word is packed with the raw
+view's shift (`t252` bits 28..29), and the slot's shift table (`t253`) holds the same shift, so the
+shader adds the shift to its byte offsets exactly as the translation does. The replacement reads the
+list word (the twin's slot), creates a structured handle from it and loads with
+`rawBufferLoad` on that handle: `index = byteOffset >> 4`, `elementOffset = byteOffset & 15`
+(dynamic when the offset is not provably 16-aligned; a load may cross a 16-byte element boundary,
+the address is `base + index * 16 + elementOffset`). The host does not strip the packed shifts from
+the list words of such a program, and it excludes the declared entries from the raw views it makes
+for other entries. A `.structured` file that does not parse, or with no `.dxil` beside it, refuses
+the replacement (the translation runs): a structured shader without its declaration would read raw
+views as structured.
 
 ## Per stage
 
