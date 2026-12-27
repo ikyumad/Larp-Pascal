@@ -4248,6 +4248,31 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     sends
 }
 
+/// Drains only non-readback uploads (`bufobj` and non-readback `taken`,
+/// which go to the copy queue) for early dispatch at the start of `submit`,
+/// leaving readback uploads queued for the graphics-queue pass. After
+/// Larp-Navi v17.4 (e436cb6, GPL-3.0-or-later).
+pub(crate) fn owned_sends_non_readback(number: u64) -> Vec<OwnedSend> {
+    let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+    if s.sends.is_empty() {
+        OWNED_WAITING.store(false, Ordering::Release);
+        return Vec::new();
+    }
+    let mut taken_out = Vec::new();
+    let mut remain = Vec::new();
+    for send in std::mem::take(&mut s.sends) {
+        if send.copy.readback().is_some() {
+            remain.push(send);
+        } else {
+            s.staging.taken(send.arena, number);
+            taken_out.push(send);
+        }
+    }
+    s.sends = remain;
+    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
+    taken_out
+}
+
 fn insert_entry<S>(
     map: &mut BTreeMap<(u64, usize), Entry<S>>,
     key: (u64, usize),

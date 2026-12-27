@@ -414,6 +414,16 @@ const AGAIN: usize = 3;
 /// [`Hosted`]'s counts (no event's kind is [`AGAIN`]).
 const MIP_HANDLE: usize = 3;
 
+/// `LARP_MIP_REST_COPY=1` (off unless set): mip handles rest in
+/// `SHADER_READ | COPY_SOURCE` and `mips_send` skips the copy-source
+/// transition when the state already includes it. After Larp-Navi v17.4
+/// (3a37ee4, GPL-3.0-or-later).
+pub(crate) fn mip_rest_copy_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let env = *ON.get_or_init(|| std::env::var("LARP_MIP_REST_COPY").is_ok_and(|v| v.trim() == "1"));
+    crate::recordthreads::alternate_key("LARP_MIP_REST_COPY").unwrap_or(env)
+}
+
 /// A host texture of the registry.
 ///
 /// The event that makes it only describes it. The texture itself is made
@@ -530,9 +540,18 @@ impl Hosted {
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
-    /// not made yet. `None`: the description is no texture's.
+    /// not made yet. With `LARP_MIP_REST_COPY=1`, rests in
+    /// `SHADER_READ | COPY_SOURCE` (just like [`Hosted::for_loaded`]) so
+    /// `Op::Copy` during mip-level upgrades can read an already-live mip
+    /// texture on `GRAPHICS` concurrently with `COMPUTE` shader reads, with
+    /// no barrier and no cross-queue stall. `None`: the description is no
+    /// texture's. After Larp-Navi v17.4 (3a37ee4, GPL-3.0-or-later).
     pub(crate) fn for_handle(shape: &Shape) -> Option<Arc<Hosted>> {
-        Hosted::make(shape, MIP_HANDLE).map(Arc::new)
+        let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
+        if mip_rest_copy_enabled() {
+            hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
+        }
+        Some(Arc::new(hosted))
     }
 
     /// For a loaded handle's texture of `shape` (`crate::mips`): as

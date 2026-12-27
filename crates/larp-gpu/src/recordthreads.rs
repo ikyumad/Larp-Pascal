@@ -10,7 +10,7 @@
 //! measured it on a processor of six cores.
 
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicU8, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -106,7 +106,12 @@ pub(crate) fn alternate() -> Option<Duration> {
     *EVERY.get_or_init(|| {
         let every = parse_alternate(std::env::var("LARP_ALTERNATE_S").ok().as_deref());
         if let Some(every) = every {
-            tracing::info!(seconds = every.as_secs(), "alternate: no Reflex sleep, batches of 512 and object detail 0.5 go off and on by turns (LARP_ALTERNATE_S)");
+            let keys = alternate_keys();
+            if keys.is_empty() {
+                tracing::info!(seconds = every.as_secs(), "alternate: no Reflex sleep, batches of 512 and object detail 0.5 go off and on by turns (LARP_ALTERNATE_S)");
+            } else {
+                tracing::info!(seconds = every.as_secs(), keys = %keys.join(","), "alternate: the switches of LARP_ALTERNATE_KEYS go off and on by turns, one at a time (LARP_ALTERNATE_S)");
+            }
         }
         every
     })
@@ -115,6 +120,64 @@ pub(crate) fn alternate() -> Option<Duration> {
 fn parse_alternate(value: Option<&str>) -> Option<Duration> {
     let n = value?.trim().parse::<u64>().ok()?;
     (5..=60).contains(&n).then(|| Duration::from_secs(n))
+}
+
+/// `LARP_ALTERNATE_KEYS`: comma-separated switch names that take turns
+/// (all off, the first, all off, the second, ...) over the eight turns of
+/// [`TURNS`], instead of the three fixed things. Empty: the old behaviour.
+fn parse_alternate_keys(value: Option<&str>) -> Vec<String> {
+    value
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn alternate_keys() -> &'static [String] {
+    static KEYS: OnceLock<Vec<String>> = OnceLock::new();
+    KEYS.get_or_init(|| parse_alternate_keys(std::env::var("LARP_ALTERNATE_KEYS").ok().as_deref()))
+}
+
+/// Whether `LARP_ALTERNATE_KEYS` is in charge of the switches in this run.
+fn keys_mode() -> bool {
+    alternate().is_some() && !alternate_keys().is_empty()
+}
+
+/// The switch on in turn `at` (`None`: none, or fewer keys than turns).
+fn turn_key(keys: &[String], at: usize) -> Option<&str> {
+    if at % 2 == 0 {
+        return None;
+    }
+    keys.get((at - 1) / 2).map(String::as_str)
+}
+
+/// The index of the key on in this turn (`0`: none, `1..`: [`alternate_keys`]').
+fn turn_key_index(keys: &[String], at: usize) -> u8 {
+    if at % 2 == 0 || (at - 1) / 2 >= keys.len() {
+        return 0;
+    }
+    ((at - 1) / 2 + 1) as u8
+}
+
+/// The key on in this turn (`0`: none, `1..`: [`alternate_keys`]').
+static KEY_TURN: AtomicU8 = AtomicU8::new(0);
+
+/// Whether the measuring aid has the switch `name` on in this turn:
+/// `None` when `LARP_ALTERNATE_KEYS` is not alternating (the switch's own
+/// value decides), `Some(on)` when it is.
+pub(crate) fn alternate_key(name: &str) -> Option<bool> {
+    if !keys_mode() {
+        return None;
+    }
+    let k = KEY_TURN.load(Relaxed);
+    if k == 0 {
+        return Some(false);
+    }
+    Some(alternate_keys().get(usize::from(k - 1)).is_some_and(|s| s == name))
 }
 
 /// What the turn of now has on ([`alternate`] only): [`TURNS`]' three.
@@ -149,6 +212,9 @@ pub(crate) fn turn_awake() -> bool {
 
 /// The most arena draws a batch takes in this turn ([`alternate`] only).
 pub(crate) fn turn_batch_limit() -> Option<usize> {
+    if keys_mode() {
+        return None;
+    }
     alternate().map(|_| if BIG.load(Relaxed) { 512 } else { 256 })
 }
 
@@ -204,11 +270,13 @@ pub(crate) fn frame(now: Instant, interval: Duration) {
         let n = turn.times.len();
         let mean = turn.times.iter().map(|&t| f64::from(t)).sum::<f64>() / n as f64 / 1000.0;
         turn.times.sort_unstable();
-        let (awake, big, near) = TURNS[turn.at];
+        let keys = keys_mode();
+        let (awake, big, near) = if keys { (false, false, false) } else { TURNS[turn.at] };
+        let key = if keys { turn_key(alternate_keys(), turn.at).unwrap_or("none") } else { "none" };
         // The counts begin with the first frame's end.
         let frames = (n - 1) as f64;
         tracing::info!(
-            "alternate: awake={} batch512={} detail05={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} flushes={:.1}",
+            "alternate: awake={} batch512={} detail05={} frames={n} mean_ms={mean:.2} median_ms={:.2} draws={:.0} flushes={:.1} key={key}",
             u8::from(awake),
             u8::from(big),
             u8::from(near),
@@ -218,10 +286,12 @@ pub(crate) fn frame(now: Instant, interval: Duration) {
         );
     }
     let at = (turn.at + 1) % TURNS.len();
-    let (awake, big, near) = TURNS[at];
+    let keys = keys_mode();
+    let (awake, big, near) = if keys { (false, false, false) } else { TURNS[at] };
     AWAKE.store(awake, Relaxed);
     BIG.store(big, Relaxed);
     NEAR.store(near, Relaxed);
+    KEY_TURN.store(if keys { turn_key_index(alternate_keys(), at) } else { 0 }, Relaxed);
     *turn = Turn { at, began: now, times: Vec::new(), counts: None };
 }
 
@@ -281,5 +351,47 @@ mod tests {
         assert_eq!(parse_alternate(Some("0")), None);
         assert_eq!(parse_alternate(Some("61")), None);
         assert_eq!(parse_alternate(Some(" 12 ")), Some(Duration::from_secs(12)));
+    }
+
+    #[test]
+    fn alternate_keys_take_turns_one_at_a_time() {
+        let keys = parse_alternate_keys(Some(
+            "LARP_MESH_SOLO_PREP, LARP_MESH_JUMBO_REFILL,,LARP_MIP_REST_COPY,LARP_COPY_EARLY",
+        ));
+        assert_eq!(
+            keys,
+            [
+                "LARP_MESH_SOLO_PREP",
+                "LARP_MESH_JUMBO_REFILL",
+                "LARP_MIP_REST_COPY",
+                "LARP_COPY_EARLY"
+            ]
+        );
+        let names: Vec<Option<&str>> = (0..8).map(|at| turn_key(&keys, at)).collect();
+        assert_eq!(
+            names,
+            [
+                None,
+                Some("LARP_MESH_SOLO_PREP"),
+                None,
+                Some("LARP_MESH_JUMBO_REFILL"),
+                None,
+                Some("LARP_MIP_REST_COPY"),
+                None,
+                Some("LARP_COPY_EARLY"),
+            ]
+        );
+        let idx: Vec<u8> = (0..8).map(|at| turn_key_index(&keys, at)).collect();
+        assert_eq!(idx, [0, 1, 0, 2, 0, 3, 0, 4]);
+        // Fewer keys than turns: the rest stay off.
+        let two = parse_alternate_keys(Some("A,B"));
+        assert_eq!(turn_key(&two, 1), Some("A"));
+        assert_eq!(turn_key(&two, 3), Some("B"));
+        assert_eq!(turn_key(&two, 5), None);
+        assert_eq!(turn_key_index(&two, 5), 0);
+        assert_eq!(turn_key_index(&two, 7), 0);
+        // No keys: the old three fixed things stay in charge.
+        assert!(parse_alternate_keys(None).is_empty());
+        assert!(parse_alternate_keys(Some("  ")).is_empty());
     }
 }

@@ -1642,6 +1642,17 @@ static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
+/// `LARP_COPY_EARLY=1` (off unless set): non-readback buffer-object and
+/// taken-buffer uploads go to the copy queue at the start of `submit`, and
+/// the copy fence is signalled early, so the DMA runs during the CPU
+/// preparation of the submission. After Larp-Navi v17.4 (e436cb6,
+/// GPL-3.0-or-later).
+fn copy_early_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let env = *ON.get_or_init(|| std::env::var("LARP_COPY_EARLY").is_ok_and(|v| v.trim() == "1"));
+    crate::recordthreads::alternate_key("LARP_COPY_EARLY").unwrap_or(env)
+}
+
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
@@ -3895,6 +3906,9 @@ pub(crate) struct HostList {
     barrier_marks: Mutex<crate::barriers::Marks>,
     /// Whether any deferred emulated mesh draws are queued on this list.
     mesh_emu_holding: std::sync::atomic::AtomicBool,
+    /// Whether title indirect args have already been ordered (`Wait::TitleArgs`)
+    /// with no intervening title compute/copy/barrier/list-reset since.
+    mesh_emu_title_args_clean: std::sync::atomic::AtomicBool,
     mesh_emu_used: std::sync::atomic::AtomicBool,
     ambient_used: std::sync::atomic::AtomicBool,
     /// Incremented each time `flush_mesh_emu` emits commands into `self.list`
@@ -5394,7 +5408,9 @@ struct Deferred {
     mesh_emu_arena_disp: u8,
     mesh_emu_arena_count: u16,
     mesh_emu_arena_direct_indices: u32,
-    mesh_emu_title_args_clean: bool,
+    mesh_emu_jumbo_count: u16,
+    mesh_emu_extra_ind: u8,
+    mesh_emu_jumbo_refill_blocked: bool,
     mesh_emu_map_srv: u128,
     mesh_emu_compact_read: u128,
     mesh_emu_compact_ib: u128,
@@ -5459,7 +5475,9 @@ impl Deferred {
             mesh_emu_arena_disp,
             mesh_emu_arena_count,
             mesh_emu_arena_direct_indices,
-            mesh_emu_title_args_clean,
+            mesh_emu_jumbo_count,
+            mesh_emu_extra_ind,
+            mesh_emu_jumbo_refill_blocked,
             mesh_emu_map_srv,
             mesh_emu_compact_read,
             mesh_emu_compact_ib,
@@ -5508,7 +5526,9 @@ impl Deferred {
         *mesh_emu_arena_disp = 0;
         *mesh_emu_arena_count = 0;
         *mesh_emu_arena_direct_indices = 0;
-        *mesh_emu_title_args_clean = false;
+        *mesh_emu_jumbo_count = 0;
+        *mesh_emu_extra_ind = 0;
+        *mesh_emu_jumbo_refill_blocked = false;
         *mesh_emu_map_srv = 0;
         *mesh_emu_compact_read = 0;
         *mesh_emu_compact_ib = 0;
@@ -8584,6 +8604,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
                 mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+                mesh_emu_title_args_clean: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
                 ambient_used: std::sync::atomic::AtomicBool::new(false),
                 mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),
@@ -8852,6 +8873,46 @@ impl Host {
             retire_release(retired_bytes, retired_up);
         }
         keep_small(number, (lease, list), held);
+    }
+
+    /// Dispatches non-readback `bufobj` and `taken` copy-queue uploads at the
+    /// start of `submit` and immediately signals `copy_fence`, hiding Copy Queue
+    /// DMA behind CPU submission preparation (`AskOnce`/`Steps`/`CardBefore`).
+    /// After Larp-Navi v17.4 (e436cb6, GPL-3.0-or-later).
+    fn early_owned_copy_send(&self, number: u64) {
+        let up = crate::shadow::owned_sends_non_readback(number);
+        if up.is_empty() {
+            return;
+        }
+        let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len());
+        for send in &up {
+            copies.push(CopyRef {
+                class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                to: &send.copy.buffer,
+                from: &send.upload,
+                offset: send.offset,
+                at: 0,
+                len: send.len,
+            });
+        }
+        if !copies.is_empty() {
+            self.copy_send_refs(number, &copies);
+            self.signal_copies();
+        }
+        drop(copies);
+        let mut retired_bytes: usize = 0;
+        let mut retired_up: Vec<ID3D12Resource> = Vec::new();
+        let mut retired_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::with_capacity(up.len());
+        for send in up {
+            if send.own_buffer() {
+                retired_bytes = retired_bytes.saturating_add(send.len as usize);
+                retired_up.push(send.upload);
+            }
+            retired_shadows.push(send.copy);
+        }
+        if !retired_up.is_empty() || !retired_shadows.is_empty() {
+            retire_release(retired_bytes, (retired_up, retired_shadows));
+        }
     }
 
     fn small_send(&self, number: u64) {
@@ -9390,10 +9451,21 @@ impl Host {
             Some(i)
         }
         fn move_to(seen: &mut [Seen], i: usize, state: D3D12_RESOURCE_STATES, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
-            if seen[i].state != state {
-                barriers.push(transition(&seen[i].texture, seen[i].state, state));
-                seen[i].state = state;
+            if seen[i].state == state {
+                return;
             }
+            // A texture already resting in a combined read-only state that includes
+            // `COPY_SOURCE` (e.g. `SHADER_READ | COPY_SOURCE`) can be read by
+            // `CopyTextureRegion` with no transition barrier and concurrently with
+            // `COMPUTE` shader reads.
+            if crate::texevents::mip_rest_copy_enabled()
+                && state == D3D12_RESOURCE_STATE_COPY_SOURCE
+                && (seen[i].state.0 & D3D12_RESOURCE_STATE_COPY_SOURCE.0) != 0
+            {
+                return;
+            }
+            barriers.push(transition(&seen[i].texture, seen[i].state, state));
+            seen[i].state = state;
         }
         self.graphics_send(crate::queues::SEND_MIP_HANDLES, |_| false);
         let Some((lease, list)) = self.small_list() else {
@@ -11705,6 +11777,37 @@ impl Host {
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
+        // Early open-lock buffer-object uploads + queued copy-queue sends:
+        // start Copy Queue DMA immediately so it runs concurrently with
+        // AskOnce / Steps / CardBefore CPU prep (`wait_copy_fence` skips the
+        // GPU queue wait once `copy_fence` has completed).
+        let early_copies = copy_early_enabled();
+        if early_copies {
+            let mut sent_objects = std::collections::HashSet::new();
+            for l in runs.iter() {
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
+                }
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::bufobj::check::sweep();
+            if crate::shadow::owned_sends_waiting() {
+                self.early_owned_copy_send(this_submission);
+            }
+        }
         crate::cpucensus::window(true);
         crate::cpucensus::to(Census::Ask);
         #[cfg(feature = "diagnostics")]
@@ -11980,29 +12083,31 @@ impl Host {
         // Each object goes up once a submission however many of its lists used it: every
         // upload lands ahead of all of them and reads the same title memory.
         crate::cpucensus::to(Census::Objects);
-        let mut sent_objects = std::collections::HashSet::new();
-        for l in runs.iter() {
-            // Diagnostics: the list's uses of textures against the title's
-            // barriers, in the order of submission.
-            #[cfg(feature = "diagnostics")]
-            crate::barriers::submitted(l);
-            let used = l.take_open_uses();
-            for object in used.iter().filter(|o| o.in_class()) {
-                if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
-                    continue;
+        if !early_copies {
+            let mut sent_objects = std::collections::HashSet::new();
+            for l in runs.iter() {
+                // Diagnostics: the list's uses of textures against the title's
+                // barriers, in the order of submission.
+                #[cfg(feature = "diagnostics")]
+                crate::barriers::submitted(l);
+                let used = l.take_open_uses();
+                for object in used.iter().filter(|o| o.in_class()) {
+                    if !sent_objects.insert(std::sync::Arc::as_ptr(object)) {
+                        continue;
+                    }
+                    crate::bufobj::lock_event(object);
+                    if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                        crate::bufobj::sent_at_submission(object.len as u64);
+                    }
                 }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
-                    crate::bufobj::sent_at_submission(object.len as u64);
+                #[cfg(feature = "diagnostics")]
+                if !used.is_empty() {
+                    crate::bufobj::submitting(used);
                 }
             }
             #[cfg(feature = "diagnostics")]
-            if !used.is_empty() {
-                crate::bufobj::submitting(used);
-            }
+            crate::bufobj::check::sweep();
         }
-        #[cfg(feature = "diagnostics")]
-        crate::bufobj::check::sweep();
         // Taken buffers' and buffer objects' bytes
         // (`crate::shadow::owned_sends`): up ahead of everything.
         crate::submitzones::to(crate::submitzones::Place::SmallSend);
@@ -13053,23 +13158,51 @@ impl HostList {
         } else {
             0
         };
+        let bufs_opt = crate::mesh_emu::buffers();
         let max_direct = if direct_need > 0 {
-            crate::mesh_emu::buffers().map_or(0, |b| b.fast_arena_max_indices() / 2)
+            bufs_opt.map_or(0, |b| b.fast_arena_max_indices() / 2)
         } else {
             0
         };
+        let (is_jumbo_slot, jumbo_slots, extra_ind_start) = match bufs_opt {
+            Some(b) => {
+                let reg = b.regular_slot_count();
+                let j = b.jumbo_slot_count();
+                (
+                    !is_arena && j > 0 && item.slot_index >= reg && item.slot_index < reg + j,
+                    j,
+                    b.slot_count().min(crate::mesh_emu::RING) as u8,
+                )
+            }
+            None => (false, 0, crate::mesh_emu::RING as u8),
+        };
+        let jumbo_refill_capable = crate::mesh_emu::jumbo_refill_enabled()
+            && is_jumbo_slot
+            && jumbo_slots >= 4
+            && item.fast.is_none()
+            && item.multi.is_none()
+            && !crate::mesh_emu::compact_enabled()
+            && (item.direct_groups != 0 || (item.cap <= 0xFFFF && item.max_primitives <= 0x1FF));
         let bit = if is_arena { 0 } else { 1u128 << item.slot_index };
         let mut d = self.deferred();
+        let can_refill_jumbo = jumbo_refill_capable
+            && !d.mesh_emu_jumbo_refill_blocked
+            && usize::from(d.mesh_emu_jumbo_count) >= jumbo_slots
+            && (item.direct_groups != 0 || usize::from(d.mesh_emu_extra_ind.max(extra_ind_start)) < crate::mesh_emu::RING);
         let need_flush = if is_arena {
             usize::from(d.mesh_emu_arena_count) >= crate::mesh_emu::arena_batch_limit()
                 || (direct_need > 0
                     && d.mesh_emu_arena_direct_indices > 0
                     && d.mesh_emu_arena_direct_indices.saturating_add(direct_need) > max_direct)
                 || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
+        } else if can_refill_jumbo {
+            d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
         } else {
             (d.mesh_emu_batch_mask & bit) != 0
                 || d.mesh_emu_batch.len() >= crate::mesh_emu::MAX_BATCH_ITEMS
-                || (d.mesh_emu_arena_count == 0 && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
+                || (d.mesh_emu_arena_count == 0
+                    && !jumbo_refill_capable
+                    && d.mesh_emu_batch.len() >= crate::mesh_emu::batch_limit())
         };
         if need_flush {
             // For the census (`crate::cpucensus`).
@@ -13078,10 +13211,7 @@ impl HostList {
             if is_arena {
                 cause = crate::cpucensus::Cause::Arena;
                 crate::mesh_emu::STAT_FLUSH_COLLISION_ARENA.fetch_add(1, Ordering::Relaxed);
-            } else if crate::mesh_emu::buffers().is_some_and(|b| {
-                let reg = b.regular_slot_count();
-                item.slot_index >= reg && item.slot_index < reg + b.jumbo_slot_count()
-            }) {
+            } else if is_jumbo_slot {
                 crate::mesh_emu::STAT_FLUSH_COLLISION_JUMBO.fetch_add(1, Ordering::Relaxed);
                 cause = crate::cpucensus::Cause::Jumbo;
             } else {
@@ -13092,6 +13222,9 @@ impl HostList {
             d.mesh_emu_batch_mask = 0;
             d.mesh_emu_arena_count = 0;
             d.mesh_emu_arena_direct_indices = 0;
+            d.mesh_emu_jumbo_count = 0;
+            d.mesh_emu_extra_ind = 0;
+            d.mesh_emu_jumbo_refill_blocked = false;
             drop(d);
             if !items.is_empty() || !tail.is_empty() {
                 crate::cpucensus::flushed(cause, items.len());
@@ -13120,6 +13253,28 @@ impl HostList {
                 d.mesh_emu_arena_direct_indices = d.mesh_emu_arena_direct_indices.saturating_add(direct_need);
             }
         } else {
+            if is_jumbo_slot {
+                if jumbo_refill_capable && !d.mesh_emu_jumbo_refill_blocked {
+                    let ord = d.mesh_emu_jumbo_count;
+                    item.jumbo_ord = ord;
+                    if usize::from(ord) >= jumbo_slots {
+                        if item.direct_groups == 0 {
+                            if d.mesh_emu_extra_ind == 0 {
+                                d.mesh_emu_extra_ind = extra_ind_start;
+                            }
+                            item.ind_index = d.mesh_emu_extra_ind;
+                            d.mesh_emu_extra_ind = d.mesh_emu_extra_ind.saturating_add(1);
+                        } else {
+                            item.ind_index = u8::MAX;
+                        }
+                    } else {
+                        item.ind_index = item.slot_index.min(u8::MAX as usize) as u8;
+                    }
+                    d.mesh_emu_jumbo_count = ord.saturating_add(1);
+                } else {
+                    d.mesh_emu_jumbo_refill_blocked = true;
+                }
+            }
             d.mesh_emu_batch_mask |= bit;
         }
         d.mesh_emu_batch.push(item);
@@ -13139,8 +13294,12 @@ impl HostList {
     /// Flushes any queued emulated mesh draws into `self.list` in 3 GPU phases.
     /// `cause`: what asks for it, counted by the census (`crate::cpucensus`).
     pub(crate) fn flush_mesh_emu(&self, cause: crate::cpucensus::Cause) {
+        if !self.mesh_emu_holding.load(Ordering::Relaxed) {
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
+            return;
+        }
         if !self.mesh_emu_holding.swap(false, Ordering::Relaxed) {
-            self.deferred().mesh_emu_title_args_clean = false;
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
             return;
         }
         let (mut items, mut tail) = {
@@ -13148,6 +13307,9 @@ impl HostList {
             d.mesh_emu_batch_mask = 0;
             d.mesh_emu_arena_count = 0;
             d.mesh_emu_arena_direct_indices = 0;
+            d.mesh_emu_jumbo_count = 0;
+            d.mesh_emu_extra_ind = 0;
+            d.mesh_emu_jumbo_refill_blocked = false;
             (
                 std::mem::take(&mut d.mesh_emu_batch),
                 std::mem::take(&mut d.mesh_emu_om_tail),
@@ -13161,8 +13323,8 @@ impl HostList {
         }
         items.clear();
         tail.clear();
+        self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
         let mut d = self.deferred();
-        d.mesh_emu_title_args_clean = false;
         if d.mesh_emu_batch.is_empty() && d.mesh_emu_batch.capacity() < items.capacity() {
             d.mesh_emu_batch = items;
         }
@@ -13172,17 +13334,14 @@ impl HostList {
     }
 
     pub(crate) fn mesh_emu_mark_title_args_dirty(&self) {
-        self.deferred().mesh_emu_title_args_clean = false;
+        self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
     }
 
     /// Returns `true` if a title compute/copy/barrier (or list open) may have
     /// written indirect args since the last `Wait::TitleArgs`, and marks them
     /// clean so consecutive ring-full mesh flushes skip the global UAV flush.
     pub(crate) fn mesh_emu_take_title_args_dirty(&self) -> bool {
-        let mut d = self.deferred();
-        let dirty = !d.mesh_emu_title_args_clean;
-        d.mesh_emu_title_args_clean = true;
-        dirty
+        !self.mesh_emu_title_args_clean.swap(true, Ordering::Relaxed)
     }
 
     pub(crate) fn mesh_emu_next_batch_ind_bank(&self) -> usize {
@@ -13375,7 +13534,10 @@ impl HostList {
             d.mesh_emu_arena_disp = 0;
             d.mesh_emu_arena_count = 0;
             d.mesh_emu_arena_direct_indices = 0;
-            d.mesh_emu_title_args_clean = false;
+            d.mesh_emu_jumbo_count = 0;
+            d.mesh_emu_extra_ind = 0;
+            d.mesh_emu_jumbo_refill_blocked = false;
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
             d.mesh_emu_map_srv = 0;
             d.mesh_emu_compact_read = 0;
             d.mesh_emu_compact_ib = 0;
@@ -13626,7 +13788,7 @@ impl HostList {
             deferred.mesh_emu_batch_ind = 0;
             deferred.mesh_emu_batch_ind_idx = 0;
             deferred.mesh_emu_fast_pool_state = 0;
-            deferred.mesh_emu_title_args_clean = false;
+            self.mesh_emu_title_args_clean.store(false, Ordering::Relaxed);
             deferred.mesh_emu_map_srv = 0;
             deferred.mesh_emu_compact_read = 0;
             deferred.mesh_emu_compact_ib = 0;
@@ -21562,6 +21724,7 @@ pub(crate) mod pix_test_support {
             budget: OnceLock::new(),
             card_budget: OnceLock::new(),
             mesh_emu_holding: std::sync::atomic::AtomicBool::new(false),
+            mesh_emu_title_args_clean: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_used: std::sync::atomic::AtomicBool::new(false),
             ambient_used: std::sync::atomic::AtomicBool::new(false),
             mesh_emu_flush_gen: std::sync::atomic::AtomicU32::new(0),

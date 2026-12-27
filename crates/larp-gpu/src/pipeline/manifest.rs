@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 80] = [
+const RUNTIME_ONLY: [&str; 85] = [
     "LARP_ONE_QUEUE",
     "LARP_REFLEX_SLEEP",
     "LARP_MESH_KEEP_BATCH",
@@ -132,6 +132,11 @@ const RUNTIME_ONLY: [&str; 80] = [
     "LARP_DESCRIPTOR_STRIPES",
     "LARP_MAX_INFLIGHT_LISTS",
     "LARP_MESH_EMU_SYNC",
+    "LARP_MESH_SOLO_PREP",
+    "LARP_MESH_JUMBO_REFILL",
+    "LARP_MIP_REST_COPY",
+    "LARP_COPY_EARLY",
+    "LARP_ALTERNATE_KEYS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -877,6 +882,34 @@ mod tests {
             ("LARP_MAX_INFLIGHT_LISTS", "64"),
             ("LARP_MESH_EMU_SYNC", "precise"),
             ("LARP_MESH_EMU_SYNC", "legacy"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The execution-only switches of Round 34: the emulated-mesh solo prep
+    /// and half-ring jumbo refill, the mip rest state, the early copy-queue
+    /// dispatch and the key alternation change nothing a blob's name follows
+    /// from, so turning one on keeps the warm manifest.
+    #[test]
+    fn the_round_34_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_MESH_SOLO_PREP", "1"),
+            ("LARP_MESH_JUMBO_REFILL", "1"),
+            ("LARP_MIP_REST_COPY", "1"),
+            ("LARP_COPY_EARLY", "1"),
+            (
+                "LARP_ALTERNATE_KEYS",
+                "LARP_MESH_SOLO_PREP,LARP_MESH_JUMBO_REFILL,LARP_MIP_REST_COPY,LARP_COPY_EARLY",
+            ),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
