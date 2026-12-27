@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 68] = [
+const RUNTIME_ONLY: [&str; 80] = [
     "LARP_ONE_QUEUE",
     "LARP_REFLEX_SLEEP",
     "LARP_MESH_KEEP_BATCH",
@@ -120,6 +120,18 @@ const RUNTIME_ONLY: [&str; 68] = [
     "LARP_FLIGHT_RECORDER_MS",
     "LARP_ALIAS_CLEAR_UAV",
     "LARP_COALESCE_LAYER_LISTS",
+    "LARP_NO_TEARING",
+    "LARP_SKIP_SHADOW_MESH",
+    "LARP_SKIP_SHADOW_VS",
+    "LARP_SKIP_NORT_PROBES",
+    "LARP_SKIP_PIPELINES",
+    "LARP_EVEN_PACING",
+    "LARP_OPT_COPY_BATCH",
+    "LARP_OPT_LIST_REUSE",
+    "LARP_OPT_VIEW_MIRROR",
+    "LARP_DESCRIPTOR_STRIPES",
+    "LARP_MAX_INFLIGHT_LISTS",
+    "LARP_MESH_EMU_SYNC",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -830,6 +842,41 @@ mod tests {
             ("LARP_FLIGHT_RECORDER_MS", "100"),
             ("LARP_ALIAS_CLEAR_UAV", "0"),
             ("LARP_ALIAS_CLEAR_UAV", "all"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The execution-only switches of Round 33: swap-chain presentation,
+    /// draw and dispatch skips, frame pacing, host copy/list/descriptor
+    /// fast paths and the in-flight list limit change nothing a blob's
+    /// name follows from, so turning one on keeps the warm manifest.
+    #[test]
+    fn the_round_33_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_NO_TEARING", "1"),
+            ("LARP_SKIP_SHADOW_MESH", "1"),
+            ("LARP_SKIP_SHADOW_MESH", "keep=3"),
+            ("LARP_SKIP_SHADOW_VS", "1"),
+            ("LARP_SKIP_SHADOW_VS", "keep=3"),
+            ("LARP_SKIP_NORT_PROBES", "1"),
+            ("LARP_SKIP_PIPELINES", "2dc364df5d3278b8"),
+            ("LARP_EVEN_PACING", "1"),
+            ("LARP_OPT_COPY_BATCH", "0"),
+            ("LARP_OPT_LIST_REUSE", "0"),
+            ("LARP_OPT_VIEW_MIRROR", "0"),
+            ("LARP_DESCRIPTOR_STRIPES", "2"),
+            ("LARP_MAX_INFLIGHT_LISTS", "64"),
+            ("LARP_MESH_EMU_SYNC", "precise"),
+            ("LARP_MESH_EMU_SYNC", "legacy"),
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
