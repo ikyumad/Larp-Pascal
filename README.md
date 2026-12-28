@@ -84,7 +84,7 @@ Corrige a luz dentro de casas e lojas. Conferida no jogo, numa GTX 1060 6 GB. A 
 <summary>v1.0-beta1 — primeira versão para GTX 10</summary>
 
 - **Personagens sem buracos pretos:** o caminho lento da geometria gravava a posição sem a marca de conta exata, e os passes de cor e de profundidade discordavam. Agora os dois batem. Confirmado no jogo nas 3 câmeras.
-- **Ajustes exclusivos de AMD desligados** (`LARP_NATIVE_F16`, `LARP_F16_HW_CVT`, `LARP_RDNA_FLOAT`, `LARP_MESH_FAST_AMD`): eram a causa da tela com cores estouradas na GTX 1060. Os shaders do LumeGX-RDNA1 (`LARP_LUMEGX_REPLACE`) também vêm desligados: a placa recusa um deles.
+- **Ajustes exclusivos de AMD desligados** (`LARP_NATIVE_F16`, `LARP_F16_HW_CVT`, `LARP_RDNA_FLOAT`, `LARP_MESH_FAST_AMD`): eram a causa da tela com cores estouradas na GTX 1060.
 - **Leitura única por desenho (`LARP_SHIFTS_TABLE`):** o motor relia em cada pixel uma tabela que é igual para a tela toda. No teste sintético, essa sequência caiu de 2,04 para 0,16 ms, com os mesmos valores lidos.
 - **Multiplicação do console mais barata (`LARP_HOST_FLOAT=27`).** Sozinha não mostrou ganho comprovado de FPS.
 - **Partes do Larp-Navi v17.0:** `LARP_MESH_SPLIT_POOL`, `LARP_COALESCE_LAYER_LISTS`, `LARP_INFLATE_CACHE_MB`, `LARP_DSP_ASYNC` e o ajuste de pouca RAM do `mimalloc`.

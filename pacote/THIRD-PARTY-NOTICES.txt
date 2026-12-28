@@ -7,9 +7,8 @@ License v3.0 or later: LICENSE.txt (also licenses\GPL-3.0.txt).
 Source code: https://github.com/ikyumad/Larp-Pascal/tree/{{VERSAO}}
 Upstream: https://github.com/kazin1898/Larp-Navi/tree/v16.9.1 and
 https://github.com/larpcity/larp
-bin\shader-replace\ includes 8 shaders (14 files) ported from LumeGX-RDNA1
-(https://github.com/gabztoo/LumeGX-RDNA1, GPL-3.0-or-later; SonicRaT's work), and
-larp.exe includes code ported from LumeGX-RDNA1 and larp-more-better
+larp.exe includes code ported from LumeGX-RDNA1
+(https://github.com/gabztoo/LumeGX-RDNA1, GPL-3.0-or-later) and larp-more-better
 (https://github.com/larp-more-better/larp-more-better, GPL-3.0-or-later).
 Items 1 to 5 were taken unchanged from the Larp-Navi v16.9.1 package, whose author
 wrote the notes on where each file came from.

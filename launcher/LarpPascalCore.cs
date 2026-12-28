@@ -281,8 +281,7 @@ static class LarpCore
         "LARP_NATIVE_F16=0",
         "LARP_COHERENT_VIEWS=smart",
         "LARP_XESS_SANITIZE=1",
-        // GTX 1060 / Pascal: shaders LumeGX (RDNA1) desligados e multiplicacao barata do PS5.
-        "LARP_LUMEGX_REPLACE=0",
+        // GTX 1060 / Pascal: multiplicacao barata do PS5.
         "LARP_HOST_FLOAT=27",
         // Partes da v17 que o nosso larp.exe tem.
         "LARP_MESH_EMU_JUMBO_MB=8",
