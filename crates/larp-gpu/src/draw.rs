@@ -5206,6 +5206,13 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        if crate::pipeline::gi_probe_skip_now(self.pipeline as This) {
+            DROPPED.fetch_add(1, Ordering::Relaxed);
+            crate::benchmark::dropped_draw();
+            #[cfg(feature = "diagnostics")]
+            crate::pipeline::note_drop(self.pipeline as This);
+            return;
+        }
         // The console's structure builder never runs (`crate::bvh`): reached only with its
         // calls not hooked.
         if crate::pipeline::is_builder(self.pipeline as This) {
@@ -9729,6 +9736,10 @@ impl State {
             #[cfg(feature = "diagnostics")]
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
+        }
+        // Nothing of it exists this frame: as if it had run.
+        if kind == 2 && crate::pipeline::gi_gather_alt_skip(self.pipeline as This) {
+            return true;
         }
         if crate::pipeline::is_builder(self.pipeline as This) {
             return false;

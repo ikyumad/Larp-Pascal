@@ -684,6 +684,9 @@ struct Pipeline {
     quad: OnceLock<Arc<make::Pending>>,
     /// One of the ray-tracing structure builder's ([`of_builder`]): never made nor run.
     builder: bool,
+    /// Which GI/RT passes it is ([`gi_kind`]): the 15 non-RT screen-probe
+    /// passes, the FinalGather pair, the six Gather_Classified passes.
+    gi: u8,
     /// Whether it is left out, once asked ([`left_out`]).
     skip: std::sync::atomic::AtomicU8,
 }
@@ -800,14 +803,57 @@ const NORT_DEAD_PROBE_HASHES: &[&str] = &[
     "ffdb43445541c981",
 ];
 
-fn skip_nort_probes() -> bool {
+/// The FinalGather pair (`CS_FinalGather_0_1_1_0`, `CS_FinalGather_1_1_1_0`),
+/// skipped every other frame with `LARP_GI_FINALGATHER_ALT=1`.
+const FINALGATHER_HASHES: &[&str] = &["2dc364df5d3278b8", "940c2635dc1312f4"];
+
+/// The six `CS_Gather_Classified_*` passes that run in the city, skipped
+/// every other frame with `LARP_GI_GATHER_ALT=1`.
+const GATHER_CLASSIFIED_HASHES: &[&str] = &[
+    "8bbcbda6008eaa37", // Gather_Classified_2
+    "776d835da5ffa646", // Gather_Classified_18
+    "87df99711607dd60", // Gather_Classified_19
+    "c7feccae4e01e454", // Gather_Classified_0
+    "bc6ca78d5425c179", // Gather_Classified_1
+    "84eafa50504bc9ef", // Gather_Classified_16
+];
+
+/// [`Pipeline::gi`] bits.
+const GI_NORT_PROBE: u8 = 1;
+const GI_FINALGATHER: u8 = 2;
+const GI_GATHER_CLASSIFIED: u8 = 4;
+
+fn gi_kind(shaders: &[Arc<Shader>]) -> u8 {
+    if shaders.iter().any(|shader| shader.cull) {
+        return 0;
+    }
+    let mut kind = 0;
+    for shader in shaders {
+        if shader.stage != "compute" || shader.ambient.is_some() {
+            continue;
+        }
+        let hash = shader.hash.as_str();
+        if NORT_DEAD_PROBE_HASHES.contains(&hash) {
+            kind |= GI_NORT_PROBE;
+        } else if FINALGATHER_HASHES.contains(&hash) {
+            kind |= GI_FINALGATHER;
+        } else if GATHER_CLASSIFIED_HASHES.contains(&hash) {
+            kind |= GI_GATHER_CLASSIFIED;
+        }
+    }
+    kind
+}
+
+fn env_on(name: &str) -> bool {
+    matches!(
+        std::env::var(name).ok().as_deref().map(str::trim),
+        Some("1" | "on" | "ON" | "true" | "TRUE")
+    )
+}
+
+fn skip_nort_probes_env() -> bool {
     static ENV: OnceLock<bool> = OnceLock::new();
-    let on = *ENV.get_or_init(|| {
-        matches!(
-            std::env::var("LARP_SKIP_NORT_PROBES").ok().as_deref().map(str::trim),
-            Some("1" | "on" | "ON" | "true" | "TRUE")
-        )
-    });
+    let on = *ENV.get_or_init(|| env_on("LARP_SKIP_NORT_PROBES"));
     if on {
         static SAID: std::sync::Once = std::sync::Once::new();
         SAID.call_once(|| {
@@ -818,6 +864,86 @@ fn skip_nort_probes() -> bool {
         });
     }
     on
+}
+
+/// Whether the 15 non-RT screen-probe passes are skipped in this frame:
+/// `LARP_SKIP_NORT_PROBES` or `LARP_GI_FAST`, each taking turns when
+/// `LARP_ALTERNATE_KEYS` is in charge.
+fn skip_nort_probes_now() -> bool {
+    let skip = crate::recordthreads::alternate_key("LARP_SKIP_NORT_PROBES").unwrap_or_else(skip_nort_probes_env);
+    skip || crate::ambient::gi_fast_now()
+}
+
+/// `LARP_GI_PROBES_ALT=2|4`: the 15 non-RT screen-probe passes run one frame
+/// in n (the TemporalResolve still runs every frame).
+fn probes_alt() -> u32 {
+    static N: OnceLock<u32> = OnceLock::new();
+    *N.get_or_init(|| {
+        let n = parse_probes_alt(std::env::var("LARP_GI_PROBES_ALT").ok().as_deref());
+        if n >= 2 {
+            tracing::info!(
+                every = n,
+                "ambient: the 15 non-RT screen-probe passes run one frame in {n} (LARP_GI_PROBES_ALT)"
+            );
+        }
+        n
+    })
+}
+
+fn parse_probes_alt(value: Option<&str>) -> u32 {
+    value
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|n| matches!(n, 2 | 4))
+        .unwrap_or(0)
+}
+
+/// Whether `this`, about to be dispatched, is one of the 15 non-RT
+/// screen-probe passes skipped in this frame: by `LARP_SKIP_NORT_PROBES` /
+/// `LARP_GI_FAST` (which take turns with `LARP_ALTERNATE_KEYS`) or by
+/// `LARP_GI_PROBES_ALT` (n-1 of every n frames).
+pub(crate) fn gi_probe_skip_now(this: This) -> bool {
+    if this.is_null() || pipeline(this).gi & GI_NORT_PROBE == 0 {
+        return false;
+    }
+    if skip_nort_probes_now() {
+        return true;
+    }
+    let n = probes_alt();
+    if n < 2 {
+        return false;
+    }
+    if crate::recordthreads::alternate_key("LARP_GI_PROBES_ALT") == Some(false) {
+        return false;
+    }
+    crate::frame::current() % u64::from(n) != 0
+}
+
+fn finalgather_alt() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let env = *ENV.get_or_init(|| env_on("LARP_GI_FINALGATHER_ALT"));
+    crate::recordthreads::alternate_key("LARP_GI_FINALGATHER_ALT").unwrap_or(env)
+}
+
+fn gather_alt() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let env = *ENV.get_or_init(|| env_on("LARP_GI_GATHER_ALT"));
+    crate::recordthreads::alternate_key("LARP_GI_GATHER_ALT").unwrap_or(env)
+}
+
+/// Whether `this`, about to be dispatched indirectly, is a FinalGather or
+/// Gather_Classified pass skipped in this frame (`LARP_GI_FINALGATHER_ALT`,
+/// `LARP_GI_GATHER_ALT`): every other frame.
+pub(crate) fn gi_gather_alt_skip(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let gi = pipeline(this).gi;
+    if gi == 0 {
+        return false;
+    }
+    let skip = (gi & GI_FINALGATHER != 0 && finalgather_alt())
+        || (gi & GI_GATHER_CLASSIFIED != 0 && gather_alt());
+    skip && crate::frame::current() % 2 != 0
 }
 
 fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
@@ -838,7 +964,9 @@ fn skipped_shader(shaders: &[Arc<Shader>]) -> Option<&str> {
             return Some(found);
         }
     }
-    if skip_nort_probes() {
+    if crate::recordthreads::alternate_key("LARP_SKIP_NORT_PROBES").is_none()
+        && (skip_nort_probes_env() || crate::ambient::gi_fast_now())
+    {
         if let Some(found) = shaders
             .iter()
             .find(|shader| {
@@ -1064,12 +1192,14 @@ fn hand_out(
         make::created(host)
     };
     let quad = OnceLock::new();
+    let gi = gi_kind(&shaders);
     let pipeline = Box::new(Pipeline {
         object: Object::new(&FUNCTIONS),
         packet: [0; 8],
         host,
         quad,
         builder,
+        gi,
         skip: std::sync::atomic::AtomicU8::new(SKIP_UNASKED),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
@@ -1482,5 +1612,37 @@ mod ray_resolve_tests {
         assert_eq!(left_out(std::ptr::null_mut()), SKIP_NO);
         assert!(!is_skipped(std::ptr::null_mut()));
         assert!(!is_ray_resolve(std::ptr::null_mut()));
+        assert!(!gi_probe_skip_now(std::ptr::null_mut()));
+        assert!(!gi_gather_alt_skip(std::ptr::null_mut()));
+    }
+
+    #[test]
+    fn probes_alt_takes_two_or_four() {
+        assert_eq!(parse_probes_alt(None), 0);
+        assert_eq!(parse_probes_alt(Some("0")), 0);
+        assert_eq!(parse_probes_alt(Some("1")), 0);
+        assert_eq!(parse_probes_alt(Some("2")), 2);
+        assert_eq!(parse_probes_alt(Some(" 4 ")), 4);
+        assert_eq!(parse_probes_alt(Some("3")), 0);
+        assert_eq!(parse_probes_alt(Some("9")), 0);
+        assert_eq!(parse_probes_alt(Some("x")), 0);
+    }
+
+    #[test]
+    fn the_gi_lists_are_whole_hashes() {
+        for hash in NORT_DEAD_PROBE_HASHES
+            .iter()
+            .chain(FINALGATHER_HASHES)
+            .chain(GATHER_CLASSIFIED_HASHES)
+        {
+            assert_eq!(hash.len(), 16, "{hash}");
+            assert!(
+                hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+                "{hash}"
+            );
+        }
+        assert_eq!(NORT_DEAD_PROBE_HASHES.len(), 15);
+        assert_eq!(FINALGATHER_HASHES.len(), 2);
+        assert_eq!(GATHER_CLASSIFIED_HASHES.len(), 6);
     }
 }

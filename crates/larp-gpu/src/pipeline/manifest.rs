@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 89] = [
+const RUNTIME_ONLY: [&str; 94] = [
     "LARP_ONE_QUEUE",
     "LARP_REFLEX_SLEEP",
     "LARP_MESH_KEEP_BATCH",
@@ -60,6 +60,7 @@ const RUNTIME_ONLY: [&str; 89] = [
     "LARP_RECORD_PRIORITY",
     "LARP_AMBIENT_INSIDE",
     "LARP_AMBIENT_ROOM",
+    "LARP_AMBIENT_ONLY",
     "LARP_NO_COPY_STEADY",
     "LARP_COPY_FAST",
     "LARP_CPU_CENSUS",
@@ -124,6 +125,10 @@ const RUNTIME_ONLY: [&str; 89] = [
     "LARP_SKIP_SHADOW_MESH",
     "LARP_SKIP_SHADOW_VS",
     "LARP_SKIP_NORT_PROBES",
+    "LARP_GI_FAST",
+    "LARP_GI_PROBES_ALT",
+    "LARP_GI_FINALGATHER_ALT",
+    "LARP_GI_GATHER_ALT",
     "LARP_SKIP_PIPELINES",
     "LARP_EVEN_PACING",
     "LARP_OPT_COPY_BATCH",
@@ -1064,6 +1069,46 @@ mod tests {
         let plain = with(None);
         assert_eq!(with(Some(("LARP_FAST_BUF_ADDR", "1"))), plain);
         assert_eq!(with(Some(("LARP_SHADER_D2", "1"))), plain);
+    }
+
+    /// The runtime-only switches of Round 40: the ambient-only stand-in and
+    /// the GI/RT alternation switches change no pipeline description or
+    /// shader translation, so turning them on or off keeps the warm manifest.
+    #[test]
+    fn the_round_40_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_AMBIENT_ONLY", "1"),
+            ("LARP_AMBIENT_ONLY", "overwrite"),
+            ("LARP_AMBIENT_ONLY", "fast"),
+            ("LARP_GI_FAST", "1"),
+            ("LARP_GI_PROBES_ALT", "2"),
+            ("LARP_GI_PROBES_ALT", "4"),
+            ("LARP_GI_FINALGATHER_ALT", "1"),
+            ("LARP_GI_GATHER_ALT", "1"),
+            (
+                "LARP_ALTERNATE_KEYS",
+                "LARP_GI_FAST,LARP_GI_PROBES_ALT,LARP_GI_FINALGATHER_ALT,LARP_GI_GATHER_ALT",
+            ),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        for key in [
+            "LARP_AMBIENT_ONLY",
+            "LARP_GI_FAST",
+            "LARP_GI_PROBES_ALT",
+            "LARP_GI_FINALGATHER_ALT",
+            "LARP_GI_GATHER_ALT",
+        ] {
+            assert!(RUNTIME_ONLY.contains(&key));
+        }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

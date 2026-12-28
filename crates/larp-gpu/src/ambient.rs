@@ -205,7 +205,7 @@ enum OnlyMode {
 
 fn only_mode() -> OnlyMode {
     static MODE: OnceLock<OnlyMode> = OnceLock::new();
-    *MODE.get_or_init(|| {
+    let mode = *MODE.get_or_init(|| {
         let raw = std::env::var("LARP_AMBIENT_ONLY").unwrap_or_default();
         let mode = match raw.trim().to_ascii_lowercase().as_str() {
             "1" => OnlyMode::SkipAndReplace,
@@ -220,7 +220,33 @@ fn only_mode() -> OnlyMode {
             OnlyMode::Off => {}
         }
         mode
-    })
+    });
+    if crate::recordthreads::alternate_key("LARP_AMBIENT_ONLY") == Some(false) {
+        return OnlyMode::Off;
+    }
+    mode
+}
+
+/// `LARP_GI_FAST=1`: the clean fast-GI combo — the 15 non-RT screen-probe
+/// passes are skipped (`pipeline::gi_probe_skip_now`) and
+/// `CS_ScreenProbes_TemporalResolve` is replaced by the zero-clear + stand-in
+/// path (`LARP_AMBIENT_ONLY=fast`). With `LARP_ALTERNATE_KEYS`, the turn of
+/// `LARP_GI_FAST` turns both on.
+pub(crate) fn gi_fast_now() -> bool {
+    static ENV: OnceLock<bool> = OnceLock::new();
+    let env = *ENV.get_or_init(|| {
+        let on = matches!(
+            std::env::var("LARP_GI_FAST").ok().as_deref().map(str::trim),
+            Some("1" | "on" | "ON" | "true" | "TRUE")
+        );
+        if on {
+            tracing::info!(
+                "ambient: fast-GI combo enabled (LARP_GI_FAST=1): skipping the 15 screen-probe passes and replacing TemporalResolve"
+            );
+        }
+        on
+    });
+    crate::recordthreads::alternate_key("LARP_GI_FAST").unwrap_or(env)
 }
 
 pub(crate) fn replace_resolve() -> bool {
@@ -228,7 +254,7 @@ pub(crate) fn replace_resolve() -> bool {
 }
 
 pub(crate) fn zero_replace_resolve() -> bool {
-    only_mode() == OnlyMode::ZeroAndReplace && !crate::rt::on() && set() != Set::Off
+    (only_mode() == OnlyMode::ZeroAndReplace || gi_fast_now()) && !crate::rt::on() && set() != Set::Off
 }
 
 /// True when the non-RT ambient stand-in is replacing/overwriting ScreenProbes
@@ -239,7 +265,7 @@ pub(crate) fn overwrites_probes() -> bool {
 }
 
 fn overwrite_resolve() -> bool {
-    only_mode() != OnlyMode::Off && !crate::rt::on() && set() != Set::Off
+    (only_mode() != OnlyMode::Off || gi_fast_now()) && !crate::rt::on() && set() != Set::Off
 }
 
 /// `LARP_AMBIENT_HYBRID=0` (opt-in): skips the 3 extra screen-space history-reprojection
@@ -1546,7 +1572,7 @@ pub(crate) fn around() -> Option<(&'static ID3D12Resource, &'static ID3D12Resour
 /// (`sky == 0.0`, `fill_asked() == true`).
 pub(crate) fn replace_miss() -> bool {
     !crate::rt::on()
-        && only_mode() != OnlyMode::Off
+        && (only_mode() != OnlyMode::Off || gi_fast_now())
         && fill_asked()
         && specular().is_some_and(|s| s.sky == 0.0)
 }
