@@ -32,6 +32,7 @@ pub(crate) static STAT_FAST_COMPACTED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_ARENA: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_NO_PIPE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static STAT_FAST_IND_CAP_SKIP: AtomicU64 = AtomicU64::new(0);
+pub(crate) static STAT_MULTI_DRAW_MERGED: AtomicU64 = AtomicU64::new(0);
 
 /// Logs per-frame mesh emulation breakdown alongside `host.rs`'s 5s FPS summary.
 pub(crate) fn report(frames: f64) {
@@ -57,12 +58,13 @@ pub(crate) fn report(frames: f64) {
     let farena = STAT_FAST_ARENA.swap(0, Ordering::Relaxed);
     let fi_nopipe = STAT_FAST_IND_NO_PIPE.swap(0, Ordering::Relaxed);
     let fi_capskip = STAT_FAST_IND_CAP_SKIP.swap(0, Ordering::Relaxed);
+    let md_merged = STAT_MULTI_DRAW_MERGED.swap(0, Ordering::Relaxed);
     if db + di + ib + ii + sk + fl == 0 {
         return;
     }
     let avg_batch = if fl > 0 { fi as f64 / fl as f64 } else { 0.0 };
     tracing::info!(
-        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0} [arena {:.0}, jumbo {:.0}, reg {:.0}]), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, nopipe {:.0}, capskip {:.0})",
+        "mesh_emu/frame: direct={:.0} (batch {:.0}, imm {:.0}), indirect={:.0} (batch {:.0}, imm {:.0}), flushes={:.0} (avg_batch={:.1}, ring_full={:.0} [arena {:.0}, jumbo {:.0}, reg {:.0}]), shadow_skip={:.0}, direct_groups={:.0}, direct_Mverts={:.2}, fast_direct={:.0}, fast_indirect={:.0} (compacted {:.0}, arena {:.0}, multi_merged {:.0}, nopipe {:.0}, capskip {:.0})",
         (db + di) as f64 / frames,
         db as f64 / frames,
         di as f64 / frames,
@@ -82,6 +84,7 @@ pub(crate) fn report(frames: f64) {
         fi_fast as f64 / frames,
         fcomp as f64 / frames,
         farena as f64 / frames,
+        md_merged as f64 / frames,
         fi_nopipe as f64 / frames,
         fi_capskip as f64 / frames,
     );
@@ -621,6 +624,10 @@ pub(crate) struct Buffers {
     pub(crate) dispatch_sig: ID3D12CommandSignature,
     pub(crate) draw_sig: ID3D12CommandSignature,
     pub(crate) draw_indexed_sig: ID3D12CommandSignature,
+    /// `DRAW_INDEXED` with `ByteStride = ARENA_HDR_STRIDE` (32) for coalescing
+    /// consecutive identical-state arena draws into a single multi-draw
+    /// `ExecuteIndirect` call (Larp-Navi v17.4, ad944c3).
+    pub(crate) draw_indexed_arena_sig: ID3D12CommandSignature,
 }
 
 // SAFETY: D3D12 resources, root signatures, PSOs and command signatures are
@@ -1090,14 +1097,14 @@ pub(crate) struct PendingMeshDraw {
     pub(crate) cap: u32,
     pub(crate) max_primitives: u32,
     pub(crate) group_bytes: u32,
-    pub(crate) cs_pso: ID3D12PipelineState,
-    pub(crate) cs_root: ID3D12RootSignature,
+    pub(crate) cs_pso: std::mem::ManuallyDrop<ID3D12PipelineState>,
+    pub(crate) cs_root: std::mem::ManuallyDrop<ID3D12RootSignature>,
     pub(crate) cs_uav_param: u32,
     pub(crate) cs_base_param: Option<u32>,
     pub(crate) cs_map_param: Option<u32>,
     pub(crate) cs_binding: ResolvedStage,
-    pub(crate) gfx_pso: ID3D12PipelineState,
-    pub(crate) gfx_root: ID3D12RootSignature,
+    pub(crate) gfx_pso: std::mem::ManuallyDrop<ID3D12PipelineState>,
+    pub(crate) gfx_root: std::mem::ManuallyDrop<ID3D12RootSignature>,
     pub(crate) gfx_srv_param: u32,
     pub(crate) gfx_bindings: GfxBindings,
     pub(crate) pre_om: Vec<OmChange>,
@@ -1136,6 +1143,58 @@ impl PendingMeshDraw {
     }
 }
 
+/// The state two consecutive arena draws must share to be merged into one
+/// multi-draw `ExecuteIndirect` (stride 32): the merge condition's fields,
+/// with the COM handles compared by raw pointer.
+#[derive(Clone, Copy)]
+struct ArenaMergeState<'a> {
+    arena_draw: Option<u16>,
+    pre_om_empty: bool,
+    jumbo_ord: u16,
+    gfx_root: usize,
+    gfx_pso: usize,
+    gfx_srv_param: u32,
+    direct_base: u32,
+    fast: Option<FastDraw>,
+    gfx_bindings: &'a GfxBindings,
+}
+
+impl<'a> ArenaMergeState<'a> {
+    fn of(item: &'a PendingMeshDraw) -> Self {
+        Self {
+            arena_draw: item.arena_draw,
+            pre_om_empty: item.pre_om.is_empty(),
+            jumbo_ord: item.jumbo_ord,
+            gfx_root: windows::core::Interface::as_raw(&*item.gfx_root) as usize,
+            gfx_pso: windows::core::Interface::as_raw(&*item.gfx_pso) as usize,
+            gfx_srv_param: item.gfx_srv_param,
+            direct_base: item.direct_base,
+            fast: item.fast,
+            gfx_bindings: &item.gfx_bindings,
+        }
+    }
+}
+
+/// Whether `next` (the arena draw at `next_idx`) can join the multi-draw run
+/// started by `item`: same pipeline, root, bindings, `gfx_srv_param`,
+/// `direct_base` and fast params, no pending output-merger change and no
+/// jumbo refill between them.
+fn arena_mergeable(item: &ArenaMergeState<'_>, next: &ArenaMergeState<'_>, next_idx: u16) -> bool {
+    next.arena_draw == Some(next_idx)
+        && next.pre_om_empty
+        && next.jumbo_ord == u16::MAX
+        && next.gfx_root == item.gfx_root
+        && next.gfx_pso == item.gfx_pso
+        && next.gfx_srv_param == item.gfx_srv_param
+        && next.direct_base == item.direct_base
+        && same_gfx_bindings(item.gfx_bindings, next.gfx_bindings)
+        && match (item.fast, next.fast) {
+            (Some(fa), Some(fb)) => fa.gfx_base_param == fb.gfx_base_param && fa.gfx_map_param == fb.gfx_map_param,
+            (None, None) => true,
+            _ => false,
+        }
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct MultiIndirect {
     pub(crate) safe_max: u32,
@@ -1143,6 +1202,18 @@ pub(crate) struct MultiIndirect {
     pub(crate) count_base: u64,
     pub(crate) count_off: u32,
     pub(crate) has_count: u32,
+}
+
+/// Creates a non-owning COM handle for `PendingMeshDraw` without `AddRef` or
+/// `Release` on drop (Larp-Navi v17.4, ad944c3).
+///
+/// # Safety
+/// The caller must guarantee `obj` is registered in the owning `HostList`'s
+/// `keep` list so it outlives the `PendingMeshDraw` until the command list is
+/// flushed and retired.
+#[inline]
+pub(crate) unsafe fn borrow_com<T: windows::core::Interface>(obj: &T) -> std::mem::ManuallyDrop<T> {
+    std::mem::ManuallyDrop::new(unsafe { std::ptr::read(obj) })
 }
 
 #[inline]
@@ -1230,6 +1301,16 @@ pub(crate) fn fast_amd_enabled() -> bool {
 pub(crate) fn fast_batch_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("LARP_MESH_FAST_BATCH").is_none_or(|v| v != "0"))
+}
+
+/// `LARP_MESH_MULTI_DRAW=0`: arena draws run one `ExecuteIndirect` each (the
+/// earlier behaviour); by default consecutive arena draws with the same
+/// pipeline, root, bindings and base are merged into one multi-draw
+/// `ExecuteIndirect` (stride 32). After Larp-Navi v17.4 (ad944c3, GPL-3.0-or-later).
+pub(crate) fn multi_draw_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    let env = *ON.get_or_init(|| std::env::var("LARP_MESH_MULTI_DRAW").ok().as_deref() != Some("0"));
+    crate::recordthreads::alternate_key("LARP_MESH_MULTI_DRAW").unwrap_or(env)
 }
 
 fn mesh_output_size_for(value: Option<&str>) -> Option<u64> {
@@ -1997,11 +2078,11 @@ pub(crate) fn flush_batch(
         unsafe {
             for &idx in cs_indices {
                 let item = &items[idx];
-                let root_raw = windows::core::Interface::as_raw(&item.cs_root) as usize;
-                let pso_raw = windows::core::Interface::as_raw(&item.cs_pso) as usize;
+                let root_raw = windows::core::Interface::as_raw(&*item.cs_root) as usize;
+                let pso_raw = windows::core::Interface::as_raw(&*item.cs_pso) as usize;
                 let same_root = cur_cs_root == root_raw;
                 if !same_root {
-                    l.SetComputeRootSignature(&item.cs_root);
+                    l.SetComputeRootSignature(&*item.cs_root);
                     cur_cs_root = root_raw;
                     prev_cs = None;
                     prev_cs_output = None;
@@ -2009,7 +2090,7 @@ pub(crate) fn flush_batch(
                     prev_cs_ib = None;
                 }
                 if cur_cs_pso != pso_raw {
-                    l.SetPipelineState(&item.cs_pso);
+                    l.SetPipelineState(&*item.cs_pso);
                     cur_cs_pso = pso_raw;
                 }
                 let same = same_root && prev_cs.is_some_and(|p| same_stage_bindings(&p.cs_binding, &item.cs_binding));
@@ -2186,8 +2267,8 @@ pub(crate) fn flush_batch(
     }
     cs_order[..n_cs_items].sort_by_key(|&i| {
         (
-            windows::core::Interface::as_raw(&items[i].cs_root) as usize,
-            windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
+            windows::core::Interface::as_raw(&*items[i].cs_root) as usize,
+            windows::core::Interface::as_raw(&*items[i].cs_pso) as usize,
         )
     });
     dispatch_cs_segment(&cs_order[..n_cs_items]);
@@ -2330,7 +2411,10 @@ pub(crate) fn flush_batch(
         l.IASetPrimitiveTopology(
             windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
         );
-        for item in items {
+        let mut idx = 0usize;
+        while idx < items.len() {
+            let item = &items[idx];
+            idx += 1;
             if has_jumbo_refill && item.jumbo_ord != u16::MAX {
                 let ord = usize::from(item.jumbo_ord);
                 let next_chunk = (jumbo_items.len() - jumbo_dispatched).min(half_jumbo);
@@ -2377,8 +2461,8 @@ pub(crate) fn flush_batch(
                         seg_slice.copy_from_slice(&jumbo_items[jumbo_dispatched..jumbo_dispatched + next_chunk]);
                         seg_slice.sort_by_key(|&i| {
                             (
-                                windows::core::Interface::as_raw(&items[i].cs_root) as usize,
-                                windows::core::Interface::as_raw(&items[i].cs_pso) as usize,
+                                windows::core::Interface::as_raw(&*items[i].cs_root) as usize,
+                                windows::core::Interface::as_raw(&*items[i].cs_pso) as usize,
                             )
                         });
                         dispatch_cs_segment(seg_slice);
@@ -2393,18 +2477,18 @@ pub(crate) fn flush_batch(
             if !item.pre_om.is_empty() {
                 apply_om(list, &item.pre_om);
             }
-            let root_raw = windows::core::Interface::as_raw(&item.gfx_root) as usize;
-            let pso_raw = windows::core::Interface::as_raw(&item.gfx_pso) as usize;
+            let root_raw = windows::core::Interface::as_raw(&*item.gfx_root) as usize;
+            let pso_raw = windows::core::Interface::as_raw(&*item.gfx_pso) as usize;
             let same_root = cur_gfx_root == root_raw;
             if !same_root {
-                l.SetGraphicsRootSignature(&item.gfx_root);
+                l.SetGraphicsRootSignature(&*item.gfx_root);
                 cur_gfx_root = root_raw;
                 prev_gfx = None;
                 prev_gfx_output = None;
                 prev_gfx_address = None;
             }
             if cur_gfx_pso != pso_raw {
-                l.SetPipelineState(&item.gfx_pso);
+                l.SetPipelineState(&*item.gfx_pso);
                 cur_gfx_pso = pso_raw;
             }
             let stages = item.gfx_bindings.as_slice();
@@ -2456,14 +2540,39 @@ pub(crate) fn flush_batch(
                     arena_ib_bound = true;
                 }
                 if let Some(hdrs) = bufs.fast_hdr.as_ref() {
+                    // Coalesce consecutive arena draws with identical pipeline, root,
+                    // bindings, direct_base, no pre_om changes, and no refill in between
+                    // into a single multi-draw ExecuteIndirect (ByteStride = 32).
+                    let mut run_len = 1u32;
+                    if multi_draw_enabled() && probe.is_none() {
+                        let key = ArenaMergeState::of(item);
+                        while idx < items.len() {
+                            let Some(next_idx) = draw_idx.checked_add(run_len as u16) else {
+                                break;
+                            };
+                            let next = &items[idx];
+                            if arena_mergeable(&key, &ArenaMergeState::of(next), next_idx) {
+                                run_len += 1;
+                                idx += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     note_dred(list, || format!(
-                        "mesh fast arena draw={} bank={} {}",
-                        draw_idx, arena_bank,
+                        "mesh fast arena draw={}..{} bank={} {}",
+                        draw_idx, draw_idx + run_len as u16, arena_bank,
                         item.dred_label.as_deref().unwrap_or("")
                     ));
+                    let sig = if run_len > 1 {
+                        STAT_MULTI_DRAW_MERGED.fetch_add(u64::from(run_len - 1), Ordering::Relaxed);
+                        &bufs.draw_indexed_arena_sig
+                    } else {
+                        &bufs.draw_indexed_sig
+                    };
                     l.ExecuteIndirect(
-                        &bufs.draw_indexed_sig,
-                        1,
+                        sig,
+                        run_len,
                         &hdrs[arena_bank],
                         u64::from(draw_idx) * ARENA_HDR_STRIDE,
                         None,
@@ -3894,6 +4003,8 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
     let dispatch_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, 12)?;
     let draw_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?;
     let draw_indexed_sig = create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?;
+    let draw_indexed_arena_sig =
+        create_command_signature(&h.device, D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, ARENA_HDR_STRIDE as u32)?;
 
     let full_and_jumbo = regular_slots + jumbo_slots;
     let out_va_min = slots[..full_and_jumbo].iter().map(|s| s.output_va).min().unwrap_or(0);
@@ -3980,6 +4091,7 @@ fn create_buffers(h: &Host) -> Option<Buffers> {
         dispatch_sig,
         draw_sig,
         draw_indexed_sig,
+        draw_indexed_arena_sig,
     })
 }
 
@@ -4860,6 +4972,53 @@ mod tests {
         assert!(!same_stage_bindings(&a, &b));
         assert!(same_gfx_bindings(&GfxBindings::One(a.clone()), &GfxBindings::One(a)));
         assert!(!same_gfx_bindings(&GfxBindings::Zero, &GfxBindings::One(b)));
+    }
+
+    #[test]
+    fn arena_merge_requires_identical_state_and_consecutive_draws() {
+        let stage = ResolvedStage { user_data: Some((0, InlineList::with_zeros(2))), views: InlineList::new() };
+        let bindings = GfxBindings::One(stage.clone());
+        let fast = FastDraw {
+            cs_ib_param: 1,
+            gfx_base_param: 2,
+            gfx_map_param: 3,
+            indexed: true,
+            indices_only: true,
+            compacted: true,
+        };
+        let base = ArenaMergeState {
+            arena_draw: Some(4),
+            pre_om_empty: true,
+            jumbo_ord: u16::MAX,
+            gfx_root: 0x1000,
+            gfx_pso: 0x2000,
+            gfx_srv_param: 5,
+            direct_base: 0,
+            fast: Some(fast),
+            gfx_bindings: &bindings,
+        };
+        let next = |idx: u16| ArenaMergeState { arena_draw: Some(idx), ..base };
+        assert!(arena_mergeable(&base, &next(5), 5));
+        assert!(!arena_mergeable(&base, &next(6), 5), "not consecutive");
+        assert!(!arena_mergeable(&base, &ArenaMergeState { pre_om_empty: false, ..next(5) }, 5));
+        assert!(!arena_mergeable(&base, &ArenaMergeState { jumbo_ord: 0, ..next(5) }, 5));
+        for other in [
+            ArenaMergeState { gfx_root: 0x1008, ..next(5) },
+            ArenaMergeState { gfx_pso: 0x2008, ..next(5) },
+            ArenaMergeState { gfx_srv_param: 6, ..next(5) },
+            ArenaMergeState { direct_base: 1, ..next(5) },
+        ] {
+            assert!(!arena_mergeable(&base, &other, 5));
+        }
+        let other_fast = FastDraw { gfx_base_param: 9, ..fast };
+        assert!(!arena_mergeable(&base, &ArenaMergeState { fast: Some(other_fast), ..next(5) }, 5));
+        assert!(!arena_mergeable(&base, &ArenaMergeState { fast: None, ..next(5) }, 5));
+        let mut changed = stage;
+        changed.views.push((1, 0, 256));
+        let other_bindings = GfxBindings::One(changed);
+        assert!(!arena_mergeable(&base, &ArenaMergeState { gfx_bindings: &other_bindings, ..next(5) }, 5));
+        let plain = ArenaMergeState { fast: None, ..base };
+        assert!(arena_mergeable(&plain, &ArenaMergeState { fast: None, ..next(5) }, 5));
     }
 
     #[test]

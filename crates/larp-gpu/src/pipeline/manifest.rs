@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 86] = [
+const RUNTIME_ONLY: [&str; 89] = [
     "LARP_ONE_QUEUE",
     "LARP_REFLEX_SLEEP",
     "LARP_MESH_KEEP_BATCH",
@@ -138,6 +138,9 @@ const RUNTIME_ONLY: [&str; 86] = [
     "LARP_COPY_EARLY",
     "LARP_ALTERNATE_KEYS",
     "LARP_DENORMALS",
+    "LARP_MESH_MULTI_DRAW",
+    "LARP_SIM_STEP_CAP_MS",
+    "LARP_ALIAS_TILED_KINDS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
@@ -970,6 +973,35 @@ mod tests {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
         assert!(RUNTIME_ONLY.contains(&"LARP_DENORMALS"));
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The runtime-only switches of Round 38: the multi-draw merge, the
+    /// simulation step cap and the tiled alias pool change no pipeline
+    /// description or shader translation, so turning them on or off keeps the
+    /// warm manifest.
+    #[test]
+    fn the_round_38_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [
+            ("LARP_MESH_MULTI_DRAW", "0"),
+            ("LARP_MESH_MULTI_DRAW", "1"),
+            ("LARP_SIM_STEP_CAP_MS", "150"),
+            ("LARP_SIM_STEP_CAP_MS", "off"),
+            ("LARP_ALIAS_TILED_KINDS", "0"),
+            ("LARP_ALIAS_TILED_KINDS", "1"),
+        ] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        for key in ["LARP_MESH_MULTI_DRAW", "LARP_SIM_STEP_CAP_MS", "LARP_ALIAS_TILED_KINDS"] {
+            assert!(RUNTIME_ONLY.contains(&key));
+        }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 

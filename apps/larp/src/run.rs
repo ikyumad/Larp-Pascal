@@ -307,6 +307,9 @@ pub fn run(
     // The stuck weather (the `weather_fix` option, build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::weather::install(&hash, image.base(), image.info().size_of_image as usize) };
+    // The simulation step cap (`LARP_SIM_STEP_CAP_MS`, build 1.0.2.1 only, off unless set), before the title runs.
+    // SAFETY: the mapped title image; no title thread runs yet.
+    unsafe { crate::sim_step_patch::install_from_env(image.base(), image.info().size_of_image as usize) };
     // The mouse on the world map (build 1.0.2.1 only), before the title runs.
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::mapmouse::install(image.base()) };

@@ -22,6 +22,7 @@ mod pieces;
 mod recommend;
 mod run;
 mod shader;
+mod sim_step_patch;
 mod startup_report;
 mod subrender;
 mod translate;

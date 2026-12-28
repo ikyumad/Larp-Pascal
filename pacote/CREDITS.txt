@@ -10,6 +10,11 @@ Portado do LarpCity main (Rodada 37): os 4 substitutos de compute 2dc364df5d3278
 compute_descriptor_table.hlsli; variantes fast-math (LARP_FAST_REPLACE),
 LARP_REPLACE_EXCLUDE, WAVE32_ONLY_COMPUTE e LARP_DENORMALS=flush (larpcity/larp
 8c5503e3, GPL-3.0-or-later).
+Portado do Larp-Navi v17.4 (Rodada 38): multi-draw ExecuteIndirect de stride 32 e
+handles COM sem clone (ad944c3, GPL-3.0-or-later). Portado do BudgetVice / VODKA
+0.9.1 (Rodada 38): pool de RT em tiles por tipo (LARP_ALIAS_TILED_KINDS,
+larpcity/larp#5693) e o patch do limite do passo de simulacao
+(LARP_SIM_STEP_CAP_MS, VODKA PR #5235 de VanderlanAlves), GPL-3.0-or-later.
 Os creditos do Larp-Navi seguem abaixo, sem alteracao.
 
 LARP-NAVI v16.9.1 (RDNA 1) - CREDITS / CRÉDITOS

@@ -506,9 +506,9 @@ pub(crate) struct State {
     /// when a deferred emulated mesh batch flushes, root signatures, PSOs,
     /// and topology changed on `list`.
     mesh_emu_flush_gen: (u64, u32),
-    /// Last `(list.id(), self.pipeline)` whose emulated mesh PSO/roots were
-    /// registered with `list.keep(...)` and `list.used_pipeline(...)`.
-    mesh_emu_kept: (u64, usize),
+    /// Last `(list.id(), cs_pso_raw, gfx_pso_raw)` whose emulated mesh PSO/roots
+    /// were registered with `list.keep(...)` and `list.used_pipeline(...)`.
+    mesh_emu_kept: (u64, usize, usize),
     /// The host list ([`HostList::id`]) and the view heap's table (its GPU
     /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
     /// asked the list about: a bind of the same takes no lock of the list's.
@@ -3136,7 +3136,7 @@ impl State {
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
         *mesh_emu_flush_gen = (0, 0);
-        *mesh_emu_kept = (0, 0);
+        *mesh_emu_kept = (0, 0, 0);
         *heap_tables = [(0, [0; 2], 0); 2];
         dynamic.reuse();
         held.reuse();
@@ -6822,7 +6822,11 @@ impl State {
                 gfx_bindings.push(resolved);
             }
             self.targets_used(list);
-            let kept_key = (list.id(), self.pipeline);
+            let kept_key = (
+                list.id(),
+                windows::core::Interface::as_raw(&emu.cs_pso) as usize,
+                windows::core::Interface::as_raw(&p.pso) as usize,
+            );
             if self.mesh_emu_kept != kept_key {
                 self.mesh_emu_kept = kept_key;
                 list.used_pipeline(&p.name);
@@ -6850,14 +6854,15 @@ impl State {
                     cap,
                     max_primitives: emu.info.max_primitives,
                     group_bytes: emu.info.group_bytes(),
-                    cs_pso: emu.cs_pso.clone(),
-                    cs_root: emu.cs_root.clone(),
+                    // SAFETY: `list.keep` above holds all four COM objects until `list` retires.
+                    cs_pso: unsafe { crate::mesh_emu::borrow_com(&emu.cs_pso) },
+                    cs_root: unsafe { crate::mesh_emu::borrow_com(&emu.cs_root) },
                     cs_uav_param: emu.cs_uav_param,
                     cs_base_param: emu.cs_base_param,
                     cs_map_param: emu.cs_map_param,
                     cs_binding,
-                    gfx_pso: p.pso.clone(),
-                    gfx_root: p.root.clone(),
+                    gfx_pso: unsafe { crate::mesh_emu::borrow_com(&p.pso) },
+                    gfx_root: unsafe { crate::mesh_emu::borrow_com(&p.root) },
                     gfx_srv_param: emu.gfx_srv_param,
                     gfx_bindings,
                     pre_om: Vec::new(),
@@ -6888,14 +6893,15 @@ impl State {
                         cap,
                         max_primitives: emu.info.max_primitives,
                         group_bytes: emu.info.group_bytes(),
-                        cs_pso: emu.cs_pso.clone(),
-                        cs_root: emu.cs_root.clone(),
+                        // SAFETY: `list.keep` above holds all four COM objects until `list` retires.
+                        cs_pso: unsafe { crate::mesh_emu::borrow_com(&emu.cs_pso) },
+                        cs_root: unsafe { crate::mesh_emu::borrow_com(&emu.cs_root) },
                         cs_uav_param: emu.cs_uav_param,
                         cs_base_param: emu.cs_base_param,
                         cs_map_param: emu.cs_map_param,
                         cs_binding: cs_binding.clone(),
-                        gfx_pso: p.pso.clone(),
-                        gfx_root: p.root.clone(),
+                        gfx_pso: unsafe { crate::mesh_emu::borrow_com(&p.pso) },
+                        gfx_root: unsafe { crate::mesh_emu::borrow_com(&p.root) },
                         gfx_srv_param: emu.gfx_srv_param,
                         gfx_bindings: gfx_bindings.clone(),
                         pre_om: Vec::new(),
@@ -7138,7 +7144,11 @@ impl State {
             gfx_bindings.push(resolved);
         }
         self.targets_used(list);
-        let kept_key = (list.id(), !self.pipeline);
+        let kept_key = (
+            list.id(),
+            windows::core::Interface::as_raw(&fast.cs_pso) as usize,
+            windows::core::Interface::as_raw(&fast.gfx_pso) as usize,
+        );
         if self.mesh_emu_kept != kept_key {
             self.mesh_emu_kept = kept_key;
             list.used_pipeline(&p.name);
@@ -7169,14 +7179,15 @@ impl State {
                 cap,
                 max_primitives: emu.info.max_primitives,
                 group_bytes: emu.info.fast_group_bytes(),
-                cs_pso: fast.cs_pso.clone(),
-                cs_root: fast.cs_root.clone(),
+                // SAFETY: `list.keep` above holds all four COM objects until `list` retires.
+                cs_pso: unsafe { crate::mesh_emu::borrow_com(&fast.cs_pso) },
+                cs_root: unsafe { crate::mesh_emu::borrow_com(&fast.cs_root) },
                 cs_uav_param: emu.cs_uav_param,
                 cs_base_param: emu.cs_base_param,
                 cs_map_param: emu.cs_map_param,
                 cs_binding,
-                gfx_pso: fast.gfx_pso.clone(),
-                gfx_root: fast.gfx_root.clone(),
+                gfx_pso: unsafe { crate::mesh_emu::borrow_com(&fast.gfx_pso) },
+                gfx_root: unsafe { crate::mesh_emu::borrow_com(&fast.gfx_root) },
                 gfx_srv_param: fast.gfx_srv_param,
                 gfx_bindings,
                 pre_om: Vec::new(),
@@ -7528,7 +7539,11 @@ impl State {
                 gfx_bindings.push(resolved);
             }
             self.targets_used(list);
-            let kept_key = (list.id(), self.pipeline);
+            let kept_key = (
+                list.id(),
+                windows::core::Interface::as_raw(&emu.cs_pso) as usize,
+                windows::core::Interface::as_raw(&p.pso) as usize,
+            );
             if self.mesh_emu_kept != kept_key {
                 self.mesh_emu_kept = kept_key;
                 list.used_pipeline(&p.name);
@@ -7555,14 +7570,15 @@ impl State {
                 cap,
                 max_primitives: emu.info.max_primitives,
                 group_bytes: emu.info.group_bytes(),
-                cs_pso: emu.cs_pso.clone(),
-                cs_root: emu.cs_root.clone(),
+                // SAFETY: `list.keep` above holds all four COM objects until `list` retires.
+                cs_pso: unsafe { crate::mesh_emu::borrow_com(&emu.cs_pso) },
+                cs_root: unsafe { crate::mesh_emu::borrow_com(&emu.cs_root) },
                 cs_uav_param: emu.cs_uav_param,
                 cs_base_param: emu.cs_base_param,
                 cs_map_param: emu.cs_map_param,
                 cs_binding,
-                gfx_pso: p.pso.clone(),
-                gfx_root: p.root.clone(),
+                gfx_pso: unsafe { crate::mesh_emu::borrow_com(&p.pso) },
+                gfx_root: unsafe { crate::mesh_emu::borrow_com(&p.root) },
                 gfx_srv_param: emu.gfx_srv_param,
                 gfx_bindings,
                 pre_om: Vec::new(),

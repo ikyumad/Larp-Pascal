@@ -8758,8 +8758,11 @@ impl Host {
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
-                self.copies_behind_tiles();
             }
+            // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
+            // ahead of uploads into newly created tiled alias-pool buffers.
+            crate::poolheap::send(self);
+            self.copies_behind_tiles();
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -8884,6 +8887,8 @@ impl Host {
         if up.is_empty() {
             return;
         }
+        crate::poolheap::send(self);
+        self.copies_behind_tiles();
         let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(up.len());
         for send in &up {
             copies.push(CopyRef {
@@ -8922,7 +8927,9 @@ impl Host {
             return;
         }
         let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        crate::poolheap::send(self);
         if !up.is_empty() {
+            self.copies_behind_tiles();
             let copies: Vec<CopyUp> = up
                 .iter()
                 .map(|send| CopyUp {
@@ -9241,6 +9248,7 @@ impl Host {
             return;
         }
         crate::sparse::send(self);
+        crate::poolheap::send(self);
         self.copies_behind_tiles();
         self.copy_send(number, &copies);
         crate::pieces::sent(&copies);
@@ -12134,6 +12142,9 @@ impl Host {
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
         crate::sparse::send(self);
+        // Tile mappings of the alias pool's reserved copies (`crate::poolheap`),
+        // likewise ahead of the lists (larpcity/larp#5693).
+        crate::poolheap::send(self);
         crate::submitzones::to(crate::submitzones::Place::CardBefore);
         crate::cpucensus::to(Census::CardBefore);
         let back = declared_writes(runs);
@@ -20291,6 +20302,33 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// A reserved buffer of `size` bytes (a multiple of 64 KiB) in the card's
+    /// memory, its tiles mapped by `crate::poolheap::map` (alias pool in
+    /// tiles, larpcity/larp#5693).
+    pub(crate) fn owned_title_buffer_reserved(&self, size: u64) -> Option<ID3D12Resource> {
+        let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let desc = crate::poolheap::buffer_desc(size);
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain reserved buffer; the out pointer is ours.
+        let made = unsafe {
+            device.CreateReservedResource2(
+                &desc,
+                D3D12_BARRIER_LAYOUT_UNDEFINED,
+                None,
+                None::<&ID3D12ProtectedResourceSession>,
+                None,
+                &mut buffer,
+            )
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, "host buffers: no reserved GPU-owned title buffer");
                 None
             }
         }

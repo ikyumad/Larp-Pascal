@@ -9,9 +9,13 @@ Upstream: https://github.com/kazin1898/Larp-Navi/tree/v16.9.1 and
 https://github.com/larpcity/larp
 larp.exe includes code ported from LumeGX-RDNA1
 (https://github.com/gabztoo/LumeGX-RDNA1, GPL-3.0-or-later), larp-more-better
-(https://github.com/larp-more-better/larp-more-better, GPL-3.0-or-later) and
+(https://github.com/larp-more-better/larp-more-better, GPL-3.0-or-later),
 LarpCity main (https://github.com/larpcity/larp, GPL-3.0-or-later: the 4 compute
-replacements and their fast-math variants).
+replacements and their fast-math variants), Larp-Navi v17.4
+(https://github.com/kazin1898/Larp-Navi, GPL-3.0-or-later: multi-draw
+ExecuteIndirect and zero-clone COM handles, ad944c3) and BudgetVice / VODKA 0.9.1
+(GPL-3.0-or-later: the tiled alias pool by kind, larpcity/larp#5693, and the
+simulation-step cap patch, VODKA PR #5235 by VanderlanAlves).
 Items 1 to 5 were taken unchanged from the Larp-Navi v16.9.1 package, whose author
 wrote the notes on where each file came from.
 
