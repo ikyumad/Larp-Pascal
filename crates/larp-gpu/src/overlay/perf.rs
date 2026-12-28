@@ -1,14 +1,16 @@
 //! The performance panel, in a corner of the output: the processor's and the card's names; the
 //! title's frame rate and frame time over the last second (with the rate frame generation
-//! presents at, while it runs, in brackets after the title's), the rate with frame generation,
-//! a graph of the last frames' times, and the last minute's average, slowest and fastest frames
-//! and its 1 % and 0.1 % lows; the PC's and the game's CPU, RAM, VRAM and GPU use side by side
-//! (`super::telemetry`); the card's memory (as use / the limit of the kept textures / budget)
-//! and what of it each of the layer's pools holds (`crate::hostmem`); and the host pipelines
-//! made and being made. F9 (`larp_hle`'s gameinput) goes through its sizes: small (one line
-//! painted by [`super::painted`]: the rate, the frame time and the 1 % low), medium (this panel,
-//! as text) and off. Shown from the start with `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`).
-//! The settings menu, in the middle, shows beside it.
+//! presents at, while it runs, in green beside the title's), a graph of the last frames' times,
+//! and the session's average, slowest and fastest frames and the last minute's 1 % and 0.1 %
+//! lows; the PC's and the game's CPU, RAM, VRAM and GPU use side by side (`super::telemetry`);
+//! the card's memory (as use / the limit of the kept textures / budget) and what of it each of
+//! the layer's pools holds (`crate::hostmem`); and the host pipelines made and being made. F9
+//! (`larp_hle`'s gameinput) goes through its sizes: basic (the panel up to the usage section),
+//! full (the whole panel) and off. The small panel (one line painted by [`super::painted`]: the
+//! rate, the frame time and the 1 % low) is shown only from the start with
+//! `LARP_PERF_OVERLAY=mini` or from the menu. Shown from the start with `LARP_PERF_OVERLAY`
+//! (`mini`/`small`, `basic`, or `medium`/`1`/`full`; `off`/`0`/blank for none). The settings
+//! menu, in the middle, shows beside it.
 //!
 //! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown,
 //! each of the title's frames at the host's present notes its time ([`frame`]), and four times
@@ -18,47 +20,55 @@
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-/// The panel's size: off, small or medium.
+/// The panel's size: off, small (one painted line), basic (up to the usage section) or full (the
+/// whole panel).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Size {
     Off = 0,
     Small = 1,
-    Medium = 2,
+    Basic = 2,
+    Full = 3,
 }
 
 impl Size {
     pub fn of(n: u32) -> Size {
-        match n % 3 {
+        match n % 4 {
             1 => Size::Small,
-            2 => Size::Medium,
+            2 => Size::Basic,
+            3 => Size::Full,
             _ => Size::Off,
         }
     }
 }
 
-/// Presses of F9 so far (the size is this modulo 3, [`Size::of`]), with the environment's start
-/// size; [`UNREAD`] until the environment was read.
-static TOGGLES: AtomicU32 = AtomicU32::new(UNREAD);
+/// The panel's size now, with the environment's start size; [`UNREAD`] until the environment was
+/// read.
+static SIZE: AtomicU32 = AtomicU32::new(UNREAD);
 const UNREAD: u32 = u32::MAX;
 
-/// [`TOGGLES`], read from the environment the first time.
-fn toggles() -> u32 {
-    let t = TOGGLES.load(Ordering::Acquire);
-    if t != UNREAD {
-        return t;
-    }
-    let start = match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
+/// Sessions of the panel so far: one more each time it shows after being off, so that its history
+/// starts anew then but not from size to size.
+static SESSION: AtomicU32 = AtomicU32::new(0);
+
+/// The size `LARP_PERF_OVERLAY` asks for at the start.
+fn start_size() -> Size {
+    match std::env::var("LARP_PERF_OVERLAY").unwrap_or_default().trim().to_ascii_lowercase().as_str() {
         "" | "0" | "off" => Size::Off,
         "mini" | "small" => Size::Small,
-        _ => Size::Medium,
-    };
-    let _ = TOGGLES.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
-    TOGGLES.load(Ordering::Acquire)
+        "basic" => Size::Basic,
+        _ => Size::Full,
+    }
 }
 
 /// The panel's size now.
 pub fn size() -> Size {
-    Size::of(toggles())
+    let s = SIZE.load(Ordering::Acquire);
+    if s != UNREAD {
+        return Size::of(s);
+    }
+    let start = start_size();
+    let _ = SIZE.compare_exchange(UNREAD, start as u32, Ordering::AcqRel, Ordering::Acquire);
+    Size::of(SIZE.load(Ordering::Acquire))
 }
 
 /// Whether F9 is held, as last seen.
@@ -100,39 +110,39 @@ fn poll_key() {
 /// The time between two readings of F9 by [`poll_key`].
 const POLL_EVERY_MS: u64 = 50;
 
-/// The next size: small, medium, off, and small again.
+/// The next size: basic, full, off, and basic again. The small panel is not in the cycle.
 pub fn toggle() {
-    toggles();
     // Under the sampler's lock, so that a panel being made as it is hidden
     // is not shown after.
     let _sampler = sampler::lock();
-    let now = Size::of(TOGGLES.fetch_add(1, Ordering::AcqRel).wrapping_add(1));
-    if now == Size::Off {
-        super::hide_corner();
-    }
-    super::painted::sized(now);
+    let next = match size() {
+        Size::Off | Size::Small => Size::Basic,
+        Size::Basic => Size::Full,
+        Size::Full => Size::Off,
+    };
+    show(next);
 }
 
 /// Shows the panel at `size` from now on (the settings menu): as F9 would after enough presses.
 pub fn set_size(size: Size) {
-    let t = toggles();
     let _sampler = sampler::lock();
-    let ahead = (size as u32 + 3 - t % 3) % 3;
-    if ahead == 0 {
-        return;
-    }
-    TOGGLES.store(t + ahead, Ordering::Release);
-    if size == Size::Off {
-        super::hide_corner();
-    }
-    super::painted::sized(size);
+    show(size);
 }
 
-/// Sessions of the panel so far: one more each time it shows after being off, so that its history
-/// starts anew then but not from size to size.
-fn session(t: u32) -> u32 {
-    // Each round of three presses is one session; the start size counts as the first round's.
-    t / 3
+/// Shows the panel at `to` from now on, under the sampler's lock.
+fn show(to: Size) {
+    let from = size();
+    if from == to {
+        return;
+    }
+    if from == Size::Off && to != Size::Off {
+        SESSION.fetch_add(1, Ordering::AcqRel);
+    }
+    SIZE.store(to as u32, Ordering::Release);
+    if to == Size::Off {
+        super::hide_corner();
+    }
+    super::painted::sized(to);
 }
 
 /// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
@@ -223,7 +233,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone, telemetry};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{BUSY, COPIED, Ordering, PRESENTS, SESSION, Size};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -249,7 +259,7 @@ mod sampler {
 
     /// What the panel is made from, kept while it shows.
     pub(super) struct Sampler {
-        /// The [`session`] it was started in: shown again, it starts anew.
+        /// The [`SESSION`] it was started in: shown again, it starts anew.
         session: u32,
         last: Instant,
         /// The last frames' times, milliseconds, oldest first.
@@ -285,24 +295,25 @@ mod sampler {
     /// path).
     pub(crate) fn frame() {
         super::poll_key();
-        let size = Size::of(toggles());
-        if size == Size::Off {
+        let shown = super::size();
+        if shown == Size::Off {
             return;
         }
-        if size == Size::Small {
+        if shown == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
             super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
             return;
         }
         let mut held = lock();
-        let t = TOGGLES.load(Ordering::Acquire);
-        if Size::of(t) != Size::Medium {
+        let shown = super::size();
+        if shown != Size::Basic && shown != Size::Full {
             return;
         }
+        let session = SESSION.load(Ordering::Acquire);
         let now = Instant::now();
-        if held.as_ref().is_none_or(|s| s.session != session(t)) {
+        if held.as_ref().is_none_or(|s| s.session != session) {
             *held = Some(Sampler {
-                session: session(t),
+                session,
                 last: now,
                 times: VecDeque::with_capacity(graph(COLUMNS) + 1),
                 minute: VecDeque::new(),
@@ -344,7 +355,7 @@ mod sampler {
             s.presents.pop_front();
         }
         let sample = s.sys.sample(now);
-        let panel = s.panel(&sample).fit(s.columns);
+        let panel = s.panel(&sample, shown == Size::Full).fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
     }
@@ -400,6 +411,29 @@ mod sampler {
             band: Band::Plain,
             spans: vec![span(0, text, Tone::Heading)],
         }
+    }
+
+    /// The head row: the title's rate, large, "fps", the rate frame
+    /// generation presents at in green beside it while it runs, and the
+    /// frame time.
+    pub(super) fn head(n: u32, sum: f32, shown: Option<f64>) -> Row {
+        let mut spans = Vec::new();
+        if n > 0 {
+            let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
+            let mut after = rate.chars().count() as u16 * 2 + 1;
+            spans.push(span(0, rate, Tone::Heading));
+            spans.push(span(after, "fps", Tone::Dim));
+            after += 4;
+            if let Some(shown) = shown {
+                let fg = larp_core::i18n::format("perf.fg_rate", &[&format!("{shown:.0}")]);
+                spans.push(span(after, fg, Tone::Rgb(GENERATED)));
+            }
+            spans.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
+        } else {
+            spans.push(span(0, "-", Tone::Dim));
+            spans.push(span(3, "fps", Tone::Dim));
+        }
+        Row { band: Band::Head, spans }
     }
 
     /// A frame time as the rate it makes and itself, in the columns every
@@ -498,10 +532,9 @@ mod sampler {
     }
 
     impl Sampler {
-        pub(super) fn panel(&self, sample: &telemetry::Sample) -> Panel {
+        pub(super) fn panel(&self, sample: &telemetry::Sample, full: bool) -> Panel {
             let mut rows = Vec::new();
             // The processor and the card the person is using.
-            rows.push(heading(larp_core::i18n::text("perf.models")));
             rows.push(Row {
                 band: Band::Plain,
                 spans: vec![span(0, larp_core::i18n::text("perf.processor"), Tone::Dim)],
@@ -544,24 +577,7 @@ mod sampler {
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             rows.push(heading(larp_core::i18n::text("perf.fps")));
-            let mut head = Vec::new();
-            if n > 0 {
-                let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
-                let mut after = rate.chars().count() as u16 * 2 + 1;
-                head.push(span(0, rate, Tone::Heading));
-                if let Some(shown) = shown {
-                    let shown = format!("({shown:.0})");
-                    let width = shown.chars().count() as u16;
-                    head.push(span(after, shown, Tone::Rgb(GENERATED)));
-                    after += width + 1;
-                }
-                head.push(span(after, "fps", Tone::Dim));
-                head.push(right(format!("{:.1} ms", sum / n as f32), Tone::Value));
-            } else {
-                head.push(span(0, "-", Tone::Dim));
-                head.push(span(3, "fps", Tone::Dim));
-            }
-            rows.push(Row { band: Band::Head, spans: head });
+            rows.push(head(n, sum, shown));
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -581,13 +597,6 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // Frame generation's rate, when it runs.
-            let (fg_text, fg_tone) = match (each > 1, shown) {
-                (true, Some(shown)) => (format!("{shown:.0} fps (FG {each}x)"), Tone::Value),
-                (true, None) => ("-".to_owned(), Tone::Dim),
-                (false, _) => (larp_core::i18n::text("perf.off").to_owned(), Tone::Dim),
-            };
-            rows.push(line(larp_core::i18n::text("perf.with_fg"), fg_text, fg_tone));
             // The session's frames: the average, the slowest (minimum rate)
             // and the fastest (maximum rate); then the last minute's slowest
             // hundredth and thousandth as the mean of those frames' times.
@@ -646,46 +655,49 @@ mod sampler {
             rows.push(table_row(larp_core::i18n::text("perf.gpu"), pct(gpu_pc), pct(gpu_game), Tone::Value));
             let copied_text = if copied.is_nan() { "-".to_owned() } else { format!("{copied:.0} MB") };
             rows.push(table_row(larp_core::i18n::text("perf.copy_frame"), "-", copied_text, Tone::Value));
-            rows.push(rule());
 
-            // The card's memory: in use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the layer's
-            // pools ([`memory`]); and the PC's memory shared with the card once
-            // it is used.
-            rows.push(heading(larp_core::i18n::text("perf.vram_pools")));
-            if let Some(g) = sample.vram_groups {
-                let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::last_figures().map_or(g[0][0], |f| f.target());
-                rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                memory(&mut rows, g[0][0], g[0][1]);
-                if g[1][1] >= 1 << 29 {
+            if full {
+                rows.push(rule());
+
+                // The card's memory: in use, the target the layer aims to stay under
+                // (`crate::cardmem`) and the budget, then that memory by the layer's
+                // pools ([`memory`]); and the PC's memory shared with the card once
+                // it is used.
+                rows.push(heading(larp_core::i18n::text("perf.vram_pools")));
+                if let Some(g) = sample.vram_groups {
+                    let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
+                    let target = crate::cardmem::last_figures().map_or(g[0][0], |f| f.target());
+                    rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
+                    memory(&mut rows, g[0][0], g[0][1]);
+                    if g[1][1] >= 1 << 29 {
+                        rows.push(line(
+                            larp_core::i18n::text("perf.shared"),
+                            format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
+                            over(g[1]),
+                        ));
+                    }
+                }
+                rows.push(rule());
+
+                // Host pipelines made and loaded so far; and, while any is being
+                // made, those being made now and those queued behind them (the
+                // queue's count holds both); and the process's committed private
+                // memory, labelled Commit, not RAM: it counts pages committed
+                // whether in the PC's physical memory or not, so it reads above
+                // the resident figure (`super::telemetry`'s process counters).
+                rows.push(heading(larp_core::i18n::text("perf.system")));
+                let [made, loaded, making, waiting] = crate::pipeline::host_counts();
+                rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
+                if waiting > 0 {
+                    let queued = waiting.saturating_sub(making);
                     rows.push(line(
-                        larp_core::i18n::text("perf.shared"),
-                        format!("{:.1} / {:.1} GB", gb(g[1][1]), gb(g[1][0])),
-                        over(g[1]),
+                        larp_core::i18n::text("perf.compiling"),
+                        larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
+                        Tone::Fixed,
                     ));
                 }
+                rows.push(line("Commit", format!("{:.1} GB", gb(sample.commit_game)), Tone::Value));
             }
-            rows.push(rule());
-
-            // Host pipelines made and loaded so far; and, while any is being
-            // made, those being made now and those queued behind them (the
-            // queue's count holds both); and the process's committed private
-            // memory, labelled Commit, not RAM: it counts pages committed
-            // whether in the PC's physical memory or not, so it reads above
-            // the resident figure (`super::telemetry`'s process counters).
-            rows.push(heading(larp_core::i18n::text("perf.system")));
-            let [made, loaded, making, waiting] = crate::pipeline::host_counts();
-            rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
-            if waiting > 0 {
-                let queued = waiting.saturating_sub(making);
-                rows.push(line(
-                    larp_core::i18n::text("perf.compiling"),
-                    larp_core::i18n::format("perf.compiling_detail", &[&making, &queued]),
-                    Tone::Fixed,
-                ));
-            }
-            rows.push(line("Commit", format!("{:.1} GB", gb(sample.commit_game)), Tone::Value));
             Panel { columns: COLUMNS, rows }
         }
     }
@@ -750,11 +762,12 @@ mod sampler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Tone;
     use super::*;
     use std::time::Instant;
 
-    /// Renders the medium panel with sample figures to a PPM file where
-    /// `LARP_PANEL_PICTURES` says (nothing is written without it).
+    /// Renders the basic and full panels with sample figures to PPM files
+    /// where `LARP_PANEL_PICTURES` says (nothing is written without it).
     #[test]
     fn pictures() {
         let Some(dir) = std::env::var_os("LARP_PANEL_PICTURES") else {
@@ -763,13 +776,15 @@ mod tests {
         if let Ok(lang) = std::env::var("LARP_PANEL_LANG") {
             larp_core::i18n::initialize(Some(&lang));
         }
-        let panel = sampler::test_sampler().panel(&sampler::test_sample()).fit(42);
-        let pic = super::super::raster(&panel, super::super::Look::corner(0.75));
-        let mut out = format!("P6 {} {} 255\n", pic.width, pic.height).into_bytes();
-        for p in &pic.pixels {
-            out.extend_from_slice(p);
+        for (name, full) in [("basic", false), ("full", true)] {
+            let panel = sampler::test_sampler().panel(&sampler::test_sample(), full).fit(42);
+            let pic = super::super::raster(&panel, super::super::Look::corner(0.75));
+            let mut out = format!("P6 {} {} 255\n", pic.width, pic.height).into_bytes();
+            for p in &pic.pixels {
+                out.extend_from_slice(p);
+            }
+            std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), out).expect("written");
         }
-        std::fs::write(std::path::Path::new(&dir).join("medium.ppm"), out).expect("written");
     }
 
     fn stats(mut v: Vec<f64>) -> (f64, f64, f64, f64) {
@@ -796,13 +811,13 @@ mod tests {
         let mut v = Vec::with_capacity(n);
         for _ in 0..n {
             let t = Instant::now();
-            let p = s.panel(&sample).fit(42);
+            let p = s.panel(&sample, true).fit(42);
             std::hint::black_box(&p);
             v.push(t.elapsed().as_secs_f64() * 1e6);
         }
         let (m, a, _, x) = stats(v);
         println!("== panel build (us): median {m:.1} mean {a:.1} max {x:.1}");
-        let panel = s.panel(&sample).fit(42);
+        let panel = s.panel(&sample, true).fit(42);
         let look = super::super::Look::corner(0.75);
         let mut v = Vec::with_capacity(50);
         for _ in 0..50 {
@@ -841,14 +856,14 @@ mod tests {
         println!("== panel clone (us): median {m:.1} mean {a:.1} max {x:.1}");
     }
 
-    /// Compares the present path with the panel off and on (medium): the
+    /// Compares the present path with the panel off and on (full): the
     /// per-present cost and the refresh spikes. Run with
     /// `--ignored overlay_bench_present --nocapture`.
     #[test]
     #[ignore = "benchmark: compares the present path with the panel off and on"]
     fn overlay_bench_present() {
-        let _ = super::toggles();
-        super::TOGGLES.store(Size::Off as u32, Ordering::Release);
+        let _ = super::size();
+        super::SIZE.store(Size::Off as u32, Ordering::Release);
         let t0 = Instant::now();
         let mut calls = 0u64;
         while t0.elapsed().as_secs_f64() < 1.0 {
@@ -866,7 +881,7 @@ mod tests {
             std::hint::black_box(super::super::shown());
         }
         let shown_ns = t0.elapsed().as_secs_f64() * 1e9 / 1_000_000.0;
-        super::TOGGLES.store(Size::Medium as u32, Ordering::Release);
+        super::SIZE.store(Size::Full as u32, Ordering::Release);
         let mut v = Vec::new();
         let start = Instant::now();
         let mut next = start;
@@ -879,7 +894,7 @@ mod tests {
                 std::hint::spin_loop();
             }
         }
-        super::TOGGLES.store(Size::Off as u32, Ordering::Release);
+        super::SIZE.store(Size::Off as u32, Ordering::Release);
         super::super::hide_corner();
         let refreshes = v.iter().filter(|&&us| us > 100.0).count();
         let (median, mean, p99, max) = stats(v.clone());
@@ -890,28 +905,30 @@ mod tests {
             "  panel off: frame() {off_ns:.0} ns/present; presented() {presented_ns:.1} ns; overlay::shown() {shown_ns:.1} ns"
         );
         println!(
-            "  panel on (medium): {} presents, {refreshes} refreshes; per present us: median {median:.2} mean {mean:.2} p99 {p99:.2} max {max:.2}; without the refresh {quiet_mean:.2}",
+            "  panel on (full): {} presents, {refreshes} refreshes; per present us: median {median:.2} mean {mean:.2} p99 {p99:.2} max {max:.2}; without the refresh {quiet_mean:.2}",
             v.len()
         );
     }
 
-    /// The panel shows the models, the PC's and the game's use side by side,
-    /// and the frame rates the request asked for.
+    /// The panel starts with the processor's and the card's names (no
+    /// heading above them), shows the rates and the use table in its basic
+    /// size, and the card's memory by pool and the host pipelines only in
+    /// its full size.
     #[test]
     fn panel_shows_models_use_and_rates() {
         larp_core::i18n::initialize(Some("en"));
-        let panel = sampler::test_sampler().panel(&sampler::test_sample()).fit(42);
-        let texts: Vec<String> = panel.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone())).collect();
-        let has = |want: &str| texts.iter().any(|t| t == want);
+        let sampler = sampler::test_sampler();
+        let sample = sampler::test_sample();
+        let basic = sampler.panel(&sample, false).fit(42);
+        let texts: Vec<String> = basic.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone())).collect();
+        let has = |texts: &[String], want: &str| texts.iter().any(|t| t == want);
+        assert_eq!(basic.rows[0].spans[0].text, "Processor");
         for want in [
-            "Models",
             "Processor",
             "AMD Ryzen 5 3600 6-Core Processor",
             "Graphics card",
             "NVIDIA GeForce GTX 1060 6GB",
             "FPS",
-            "With FG",
-            "off",
             "Average",
             "Min",
             "Max",
@@ -933,17 +950,89 @@ mod tests {
             "97%",
             "96%",
             "Copy/frame",
+        ] {
+            assert!(has(&texts, want), "missing {want:?} in {texts:?}");
+        }
+        for absent in ["Models", "VRAM by pool", "named by no pool", "shared", "System", "Commit"] {
+            assert!(!has(&texts, absent), "unexpected {absent:?} in {texts:?}");
+        }
+        // The session's average, slowest and fastest frames: 60 to 82 ms.
+        assert!(has(&texts, " 14 fps   71.0 ms"), "{texts:?}");
+        assert!(has(&texts, " 12 fps   82.0 ms"), "{texts:?}");
+        assert!(has(&texts, " 17 fps   60.0 ms"), "{texts:?}");
+
+        let full = sampler.panel(&sample, true).fit(42);
+        let texts: Vec<String> = full.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone())).collect();
+        assert_eq!(full.rows[0].spans[0].text, "Processor");
+        for want in [
+            "Processor",
+            "Graphics card",
+            "FPS",
+            "Usage",
+            "Copy/frame",
             "VRAM by pool",
+            "named by no pool",
+            "shared",
             "System",
+            "pipelines",
             "Commit",
             "14.7 GB",
         ] {
-            assert!(has(want), "missing {want:?} in {texts:?}");
+            assert!(has(&texts, want), "missing {want:?} in {texts:?}");
         }
-        // The session's average, slowest and fastest frames: 60 to 82 ms.
-        assert!(has(" 14 fps   71.0 ms"), "{texts:?}");
-        assert!(has(" 12 fps   82.0 ms"), "{texts:?}");
-        assert!(has(" 17 fps   60.0 ms"), "{texts:?}");
+    }
+
+    /// The head shows the rate frame generation presents at in green
+    /// beside the title's own rate, with its label; with frame generation
+    /// off, only the title's rate.
+    #[test]
+    fn head_puts_the_fg_rate_beside_the_real_one_in_green() {
+        larp_core::i18n::initialize(Some("en"));
+        let row = sampler::head(14, 1000.0, Some(26.0));
+        let spans: Vec<(&str, u16, Tone)> = row.spans.iter().map(|s| (s.text.as_str(), s.column, s.tone)).collect();
+        assert_eq!(
+            spans,
+            vec![
+                ("14", 0, Tone::Heading),
+                ("fps", 5, Tone::Dim),
+                ("26 fps with FG", 9, Tone::Rgb([132, 204, 148])),
+                ("71.4 ms", 35, Tone::Value),
+            ]
+        );
+        let row = sampler::head(14, 1000.0, None);
+        let spans: Vec<(&str, u16, Tone)> = row.spans.iter().map(|s| (s.text.as_str(), s.column, s.tone)).collect();
+        assert_eq!(
+            spans,
+            vec![
+                ("14", 0, Tone::Heading),
+                ("fps", 5, Tone::Dim),
+                ("71.4 ms", 35, Tone::Value),
+            ]
+        );
+    }
+
+    /// F9 goes through the basic panel, the full panel and off; the small
+    /// panel is not in the cycle.
+    #[test]
+    fn f9_goes_through_basic_full_and_off() {
+        super::SIZE.store(Size::Off as u32, Ordering::Release);
+        super::toggle();
+        assert_eq!(super::size(), Size::Basic);
+        super::toggle();
+        assert_eq!(super::size(), Size::Full);
+        super::toggle();
+        assert_eq!(super::size(), Size::Off);
+        super::set_size(Size::Small);
+        assert_eq!(super::size(), Size::Small);
+        super::toggle();
+        assert_eq!(super::size(), Size::Basic);
+        super::set_size(Size::Off);
+        assert_eq!(super::size(), Size::Off);
+        assert_eq!(Size::of(0), Size::Off);
+        assert_eq!(Size::of(1), Size::Small);
+        assert_eq!(Size::of(2), Size::Basic);
+        assert_eq!(Size::of(3), Size::Full);
+        assert_eq!(Size::of(4), Size::Off);
     }
 
     /// Prints two samples 300 ms apart, to check the figures on this PC.

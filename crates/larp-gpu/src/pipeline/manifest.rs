@@ -1123,7 +1123,7 @@ mod tests {
             p.identity()
         };
         let base = with(None);
-        for value in ["0", "off", "mini", "small", "1", "medium"] {
+        for value in ["0", "off", "mini", "small", "basic", "1", "medium", "full"] {
             assert_eq!(
                 with(Some(("LARP_PERF_OVERLAY", value))),
                 base,
