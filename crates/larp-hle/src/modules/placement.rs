@@ -352,9 +352,103 @@ fn current_thread() -> *mut c_void {
     host!("kernel32.dll", "GetCurrentThread": extern "system" fn() -> *mut c_void)()
 }
 
+/// MXCSR flush-to-zero (results) and denormals-are-zero (inputs) bits.
+const FTZ_DAZ: u32 = 0x8000 | 0x0040;
+
+/// `LARP_DENORMALS` (`keep` or `flush`), as [`larp_core::switch::word`] reads
+/// it: defaults to `keep` (`false`); only `"flush"` opts into MXCSR
+/// `FTZ | DAZ`. Unknown non-empty values warn and keep the default.
+fn parse_denormals(value: Option<&std::ffi::OsStr>) -> bool {
+    matches!(
+        larp_core::switch::word_in("LARP_DENORMALS", value, &["flush", "keep"]),
+        Some("flush")
+    )
+}
+
+/// Whether LARP-owned title and XMA decoder threads opt into FTZ_DAZ: off (keep) by default;
+/// `LARP_DENORMALS=flush` enables it.
+fn flush_denormals() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let flush = parse_denormals(std::env::var_os("LARP_DENORMALS").as_deref());
+        if flush {
+            tracing::info!(
+                flush,
+                "LARP title/audio threads: flushing x86_64 denormal floats to zero (MXCSR FTZ|DAZ; LARP_DENORMALS=flush)"
+            );
+        } else {
+            tracing::info!(
+                flush,
+                "LARP title/audio threads: keeping default IEEE denormal float mode (LARP_DENORMALS=flush opts in)"
+            );
+        }
+        flush
+    })
+}
+
+/// Sets `x86_64` `MXCSR` flush-to-zero and denormals-are-zero (`FTZ | DAZ`) on
+/// the calling thread when opted in via `LARP_DENORMALS=flush`; a no-op under
+/// the default `keep` mode.
+pub(crate) fn apply_thread_denormal_mode() {
+    if !flush_denormals() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let mut csr = 0u32;
+        // SAFETY: reads and updates this thread's SSE control word; only FTZ/DAZ bits are set.
+        unsafe {
+            std::arch::asm!("stmxcsr [{}]", in(reg) &raw mut csr, options(nostack));
+            csr |= FTZ_DAZ;
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &raw const csr, options(nostack));
+        }
+    }
+}
+
+/// Sets flush-to-zero and denormals-are-zero on a suspended thread's
+/// floating-point context (`SetThreadContext`) before resuming, preserving the
+/// caller's Win32 start routine.
+#[cfg(target_arch = "x86_64")]
+fn set_thread_float_mode(thread: *mut c_void) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT, CONTEXT_FLOATING_POINT_AMD64, GetThreadContext, SetThreadContext,
+    };
+
+    #[repr(C, align(16))]
+    struct AlignedContext(CONTEXT);
+
+    // SAFETY: `CONTEXT` is plain data; 16-byte alignment is required by `GetThreadContext`.
+    let mut ctx = AlignedContext(unsafe { std::mem::zeroed() });
+    ctx.0.ContextFlags = CONTEXT_FLOATING_POINT_AMD64;
+    // SAFETY: `thread` is a live suspended thread handle and `ctx` is 16-byte aligned.
+    if unsafe { GetThreadContext(thread, &raw mut ctx.0) } == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "thread float mode: GetThreadContext failed"
+        );
+        return;
+    }
+    ctx.0.MxCsr |= FTZ_DAZ;
+    // SAFETY: `FltSave` is the active union member when `CONTEXT_FLOATING_POINT_AMD64` is set.
+    unsafe { ctx.0.Anonymous.FltSave.MxCsr |= FTZ_DAZ };
+    // SAFETY: `ctx` was initialized by `GetThreadContext` and remains 16-byte aligned.
+    if unsafe { SetThreadContext(thread, &raw const ctx.0) } == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "thread float mode: SetThreadContext failed"
+        );
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn set_thread_float_mode(_thread: *mut c_void) {}
+
 /// Binds the calling thread, one that runs title code, where the title's
-/// threads run (the module's text). Called first by such a thread.
+/// threads run (the module's text), and applies opt-in `LARP_DENORMALS=flush`
+/// MXCSR bits when enabled ([`apply_thread_denormal_mode`]). Called first by
+/// such a thread.
 pub fn title_thread() {
+    apply_thread_denormal_mode();
     bind(current_thread(), Side::Title);
 }
 
@@ -398,14 +492,21 @@ pub extern "system" fn CreateThread(
     id: *mut u32,
 ) -> *mut c_void {
     let create = host!("kernel32.dll", "CreateThread": extern "system" fn(*const c_void, usize, *const c_void, *mut c_void, u32, *mut u32) -> *mut c_void);
-    if bound_to().is_none() {
+    let need_bind = bound_to().is_some();
+    let need_float = !start.is_null() && flush_denormals();
+    if !need_bind && !need_float {
         return create(attributes, stack, start, parameter, flags, id);
     }
     let thread = create(attributes, stack, start, parameter, flags | CREATE_SUSPENDED, id);
     if thread.is_null() {
         return thread;
     }
-    bind(thread, Side::Title);
+    if need_bind {
+        bind(thread, Side::Title);
+    }
+    if need_float {
+        set_thread_float_mode(thread);
+    }
     if flags & CREATE_SUSPENDED == 0 {
         host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
     }
@@ -559,8 +660,23 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_mode};
+    use super::{CONSOLE_PROCESSORS, Mode, largest_cache_mask, parse_denormals, parse_mode};
     use std::ffi::OsStr;
+
+    #[test]
+    fn denormals_switch_defaults_to_keep_and_allows_flush() {
+        let flush = |v: &str| parse_denormals(Some(OsStr::new(v)));
+        assert!(!parse_denormals(None), "unset keeps the default IEEE mode");
+        assert!(!flush(""), "empty keeps the default");
+        assert!(!flush("keep"));
+        assert!(!flush("KEEP"));
+        assert!(flush("flush"));
+        assert!(flush("FLUSH"));
+        assert!(flush(" Flush\r"));
+        for bad in ["1", "on", "off", "flushing", "\"flush\""] {
+            assert!(!flush(bad), "{bad:?} is not a word of LARP_DENORMALS");
+        }
+    }
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {

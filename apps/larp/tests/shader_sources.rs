@@ -42,3 +42,34 @@ fn a_full_listing_keeps_every_path() {
     let listed = shader_sources::collect_paths(sources, paths.clone().into_iter().map(Ok)).unwrap();
     assert_eq!(listed, paths);
 }
+
+#[test]
+fn mentions_follows_includes_and_finds_the_fast_math_define() {
+    let root = std::env::temp_dir().join(format!(
+        "larp-mentions-test-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock after Unix epoch")
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&root).expect("temporary test directory");
+    std::fs::write(root.join("a.hlsl"), "#include \"b.hlsli\"\n").unwrap();
+    std::fs::write(root.join("b.hlsli"), "#include \"c.hlsli\"\n").unwrap();
+    std::fs::write(root.join("c.hlsli"), "#define LARP_FAST_REPLACE 1\n").unwrap();
+    let source = std::fs::read_to_string(root.join("a.hlsl")).unwrap();
+    let mut read = |p: &std::path::Path| std::fs::read_to_string(p).ok();
+    assert!(shader_sources::mentions(&source, &root, "LARP_FAST_REPLACE", &mut read));
+    assert!(!shader_sources::mentions(&source, &root, "LARP_OTHER", &mut read));
+    let _ = std::fs::remove_dir_all(&root);
+    // The real sources: the two FinalGather replacements include fast_math.hlsli.
+    let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+    let mentions = |name: &str| {
+        let source = std::fs::read_to_string(sources.join(name)).unwrap();
+        shader_sources::mentions(&source, &sources, "LARP_FAST_REPLACE", &mut |p| std::fs::read_to_string(p).ok())
+    };
+    assert!(mentions("2dc364df5d3278b8.compute.hlsl"));
+    assert!(mentions("940c2635dc1312f4.compute.hlsl"));
+    assert!(!mentions("34fb51b8a0312e82.compute.hlsl"));
+    assert!(!mentions("f0c91b4d2578f5bf.compute.hlsl"));
+}

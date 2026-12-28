@@ -5,6 +5,11 @@ Larp Pascal: ikyumad (https://github.com/ikyumad/Larp-Pascal), com desenvolvimen
 assistido por Claude (Anthropic).
 Base direta: Larp-Navi v16.9.1 e partes da v17.0, de Caique V (kazin1898),
 https://github.com/kazin1898/Larp-Navi, GPL-3.0-or-later. O launcher tambem vem da v17.0.
+Portado do LarpCity main (Rodada 37): os 4 substitutos de compute 2dc364df5d3278b8,
+940c2635dc1312f4, 34fb51b8a0312e82 e f0c91b4d2578f5bf, com fast_math.hlsli e
+compute_descriptor_table.hlsli; variantes fast-math (LARP_FAST_REPLACE),
+LARP_REPLACE_EXCLUDE, WAVE32_ONLY_COMPUTE e LARP_DENORMALS=flush (larpcity/larp
+8c5503e3, GPL-3.0-or-later).
 Os creditos do Larp-Navi seguem abaixo, sem alteracao.
 
 LARP-NAVI v16.9.1 (RDNA 1) - CREDITS / CRÉDITOS

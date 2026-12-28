@@ -171,6 +171,8 @@ struct File {
     /// Sidecar `-Od` build for drivers whose compiler OOMs on the `-O3` binary.
     od: Option<Box<File>>,
     no_ray: Option<Box<File>>,
+    /// Relaxed-arithmetic build (`fast/`), loaded only with `LARP_FAST_REPLACE=1`.
+    fast: Option<Box<File>>,
 }
 
 /// The usable files of the folder, or why the folder was not read.
@@ -195,7 +197,7 @@ static READ_IDENTITY: OnceLock<[u8; 32]> = OnceLock::new();
 /// and why the folder was not read, and what it holds ([`READ_IDENTITY`]).
 pub(crate) fn identity() -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
-    hash.update(&[u8::from(switched_off())]);
+    hash.update(&[u8::from(switched_off()), u8::from(fast_enabled())]);
     // The hashes `read` leaves to the translated game shaders.
     let native = std::env::var("LARP_NATIVE_SHADERS").unwrap_or_default();
     let mut native: Vec<&str> = native.split_ascii_whitespace().collect();
@@ -231,7 +233,16 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         hash.update(bytes);
     };
     part(dir.as_os_str().as_encoded_bytes());
-    for sub in ["", "heap-2097152", "nvidia-od", "nvidia-od/heap-2097152", "no-ray", "no-ray/heap-2097152"] {
+    for sub in [
+        "",
+        "heap-2097152",
+        "nvidia-od",
+        "nvidia-od/heap-2097152",
+        "no-ray",
+        "no-ray/heap-2097152",
+        "fast",
+        "fast/heap-2097152",
+    ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
             part(format!("{sub}: none").as_bytes());
@@ -288,10 +299,89 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
     )
 }
 
+/// Compute replacements that require a wave32 host: their code indexes
+/// table-backed handles without the scalarization a wave64 host would need.
+const WAVE32_ONLY_COMPUTE: &[&str] = &[
+    "2dc364df5d3278b8",
+    "940c2635dc1312f4",
+    "df11dcd012cd7382",
+    "e535cfd7baac93b8",
+    "f0c91b4d2578f5bf",
+];
+
+fn wave_profile_allowed(hash: &str, stage: &str, host_wave32: bool) -> bool {
+    host_wave32 || stage != "compute" || !WAVE32_ONLY_COMPUTE.contains(&hash)
+}
+
+/// `LARP_REPLACE_EXCLUDE`: the programs that run their translation although the folder has a
+/// replacement, for telling on a tester's card whether a lost device is the replacement's.
+fn excluded() -> &'static [ReplacementHash] {
+    static EXCLUDED: OnceLock<Vec<ReplacementHash>> = OnceLock::new();
+    EXCLUDED.get_or_init(|| {
+        let value = std::env::var("LARP_REPLACE_EXCLUDE").unwrap_or_default();
+        let (hashes, unknown) = read_excluded(&value);
+        if !unknown.is_empty() {
+            tracing::warn!(?unknown, "LARP_REPLACE_EXCLUDE: neither `ray-walks` nor a hash of 16 hex digits, ignored");
+        }
+        if !hashes.is_empty() {
+            let programs = hashes.iter().map(|h| format!("{:016x}", h.0)).collect::<Vec<_>>().join(",");
+            tracing::info!(programs, "shader replacements left out, their translations are used (LARP_REPLACE_EXCLUDE)");
+        }
+        hashes
+    })
+}
+
+/// The programs `value` names, and its words that name none. `ray-walks` is every program whose
+/// walks through ray tracing structures the translator turns into host ray queries itself
+/// (`larp_shader::emit::sites`).
+fn read_excluded(value: &str) -> (Vec<ReplacementHash>, Vec<&str>) {
+    let (mut hashes, mut unknown) = (Vec::new(), Vec::new());
+    for word in value.split([',', ' ']).map(str::trim).filter(|w| !w.is_empty()) {
+        if word.eq_ignore_ascii_case("ray-walks") {
+            hashes.extend((0..).map_while(larp_shader::emit::sites::program_hash).map(ReplacementHash));
+        } else if let Some(hash) = ReplacementHash::parse(&word.trim_start_matches("0x").to_ascii_lowercase()) {
+            hashes.push(hash);
+        } else {
+            unknown.push(word);
+        }
+    }
+    (hashes, unknown)
+}
+
+/// The loader and warm manifest must agree on the literal fast-math opt-in.
+pub(crate) fn fast_enabled() -> bool {
+    fast_value(std::env::var_os("LARP_FAST_REPLACE").as_deref())
+}
+
+/// Whether a `LARP_FAST_REPLACE` value is the literal `"1"` (no padding,
+/// quotes or other words).
+fn fast_value(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|v| v == std::ffi::OsStr::new("1"))
+}
+
+fn log_fast_variants(files: &HashMap<(ReplacementHash, &'static str), File>) {
+    let loaded = files.values().filter(|file| file.fast.is_some()).count();
+    let raw = std::env::var_os("LARP_FAST_REPLACE").unwrap_or_default();
+    if !matches!(raw.to_str(), Some("1" | "0" | "")) {
+        tracing::info!(
+            "shader replacements: fast variants off (ignored LARP_FAST_REPLACE={raw:?}, expected exactly \"1\")"
+        );
+    } else {
+        let state = if loaded > 0 { "on" } else { "off" };
+        tracing::info!("shader replacements: fast variants {state} ({loaded} loaded, LARP_FAST_REPLACE={raw:?})");
+    }
+}
+
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
+    if !wave_profile_allowed(hash, stage, larp_shader::emit::host_uses_wave32()) {
+        return None;
+    }
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
-    let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage))
+    let key = ReplacementHash::parse(hash)?;
+    if excluded().contains(&key) {
+        return None;
+    }
+    files().get(&(key, stage))
 }
 
 fn pick_rt_variant(file: &File, missed: bool) -> Option<&File> {
@@ -317,6 +407,13 @@ fn pick_heap_variant<'a>(hash: &str, stage: &str, file: &'a File) -> Option<&'a 
     Some(file)
 }
 
+/// The relaxed-arithmetic build to use for `base` on a heap known to be wide
+/// or not: its `fast` build when loaded and able to serve the heap, else the
+/// plain build.
+fn fast_or_base<'a>(wide: bool, base: &'a File) -> &'a File {
+    base.fast.as_deref().filter(|f| !wide || f.wide.is_some()).unwrap_or(base)
+}
+
 /// The usable file for program `hash` of `stage`.
 fn file(hash: &str, stage: &str) -> Option<&'static File> {
     entry(hash, stage)
@@ -328,23 +425,24 @@ fn file(hash: &str, stage: &str) -> Option<&'static File> {
 /// `translate`, before any program is translated; each stops on the error,
 /// which names the folders looked for.
 pub fn open() -> Result<(), String> {
-    FOLDER
-        .get_or_init(|| {
-            if switched_off() {
-                tracing::info!(
-                    "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
-                );
-                return Ok(HashMap::new());
-            }
-            folder().and_then(|dir| {
-                // Before the files load: an edit while reading changes this, so it fails closed.
-                let _ = READ_IDENTITY.set(folder_identity(&dir));
-                read(&dir).map(compact)
-            })
+    let result = FOLDER.get_or_init(|| {
+        if switched_off() {
+            tracing::info!(
+                "shader replacements: off (LARP_SHADER_REPLACE=0), every shader is the translation's"
+            );
+            return Ok(HashMap::new());
+        }
+        folder().and_then(|dir| {
+            // Before the files load: an edit while reading changes this, so it fails closed.
+            let _ = READ_IDENTITY.set(folder_identity(&dir));
+            read(&dir).map(compact)
         })
-        .as_ref()
-        .map(|_| ())
-        .map_err(Clone::clone)
+    });
+    if let Ok(files) = result {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| log_fast_variants(files));
+    }
+    result.as_ref().map(|_| ()).map_err(Clone::clone)
 }
 
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
@@ -571,7 +669,7 @@ fn read(dir: &Path) -> Result<HashMap<(String, &'static str), File>, String> {
             }
         }
     }
-    attach_variants(dir, &mut files, &mut refused);
+    attach_variants(dir, &mut files, &mut refused, fast_enabled());
     REFUSED.fetch_add(refused, Relaxed);
     tracing::info!(
         folder = %dir.display(),
@@ -638,7 +736,7 @@ fn compact(
 
 /// A variant inherits the portable file's interface and structure views.
 /// Only installed replacements qualify, so removing one also removes its variant.
-fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64) {
+fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>, refused: &mut u64, fast: bool) {
     for file in files.values_mut() {
         let fname = file
             .path
@@ -661,6 +759,18 @@ fn attach_variants(dir: &Path, files: &mut HashMap<(String, &'static str), File>
             )
             .map(Box::new);
             file.od = Some(Box::new(od));
+        }
+        if fast
+            && let Some(mut relaxed) = load_variant(&dir.join("fast").join(&fname), file, "fast", refused)
+        {
+            relaxed.wide = load_variant(
+                &dir.join("fast").join("heap-2097152").join(&fname),
+                file,
+                "fast wide",
+                refused,
+            )
+            .map(Box::new);
+            file.fast = Some(Box::new(relaxed));
         }
     }
 }
@@ -924,6 +1034,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         wide: None,
         od: None,
         no_ray: None,
+        fast: None,
     };
     Ok(((hash, stage), file))
 }
@@ -1140,7 +1251,9 @@ fn initialized_nvidia_shadow_info<T>(
 /// declares added to the interface. The file's path when it did.
 pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static Path> {
     let base = entry(hash, stage)?;
-    let o3_variant = pick_rt_variant(base, larp_shader::emit::sites::missed()).and_then(|f| pick_heap_variant(hash, stage, f));
+    let wide = larp_shader::emit::view_heap_limit() == (1 << 21) - 1;
+    let o3_variant = pick_rt_variant(fast_or_base(wide, base), larp_shader::emit::sites::missed())
+        .and_then(|f| pick_heap_variant(hash, stage, f));
     if o3_variant.is_none() && larp_shader::emit::sites::missed() && (!base.views.is_empty() || base.heap) {
         tracing::info!(hash, stage, "shader replacement passed over: matching no-ray variant unavailable, using translator clean misses");
     }
@@ -1478,6 +1591,7 @@ mod tests {
             wide: None,
             od: None,
             no_ray: None,
+            fast: None,
         };
         let mut base = make(true);
         assert!(std::ptr::eq(pick_rt_variant(&base, false).unwrap(), &base));
@@ -1487,6 +1601,61 @@ mod tests {
         assert!(std::ptr::eq(pick_rt_variant(&base, false).unwrap(), &base));
         let plain = make(false);
         assert!(std::ptr::eq(pick_rt_variant(&plain, true).unwrap(), &plain));
+    }
+
+    #[test]
+    fn wave32_only_compute_replacements_are_skipped_on_wave64_hosts() {
+        for hash in ["2dc364df5d3278b8", "940c2635dc1312f4", "df11dcd012cd7382", "e535cfd7baac93b8", "f0c91b4d2578f5bf"] {
+            assert!(super::wave_profile_allowed(hash, "compute", true), "{hash}");
+            assert!(!super::wave_profile_allowed(hash, "compute", false), "{hash}");
+            assert!(super::wave_profile_allowed(hash, "pixel", false), "{hash}");
+        }
+        assert!(super::wave_profile_allowed("191ecaed66eea3b1", "compute", false));
+        assert!(super::wave_profile_allowed("34fb51b8a0312e82", "compute", false));
+    }
+
+    #[test]
+    fn fast_variants_are_chosen_only_when_loaded_and_able_to_serve_the_heap() {
+        use super::{File, fast_or_base};
+        let make = |path: &str, wide: bool| File {
+            path: std::path::PathBuf::from(path),
+            bytes: vec![],
+            digest_set: false,
+            bindings: vec![],
+            views: vec![],
+            heap: false,
+            interface: None,
+            structured: vec![],
+            wide: wide.then(|| Box::new(File {
+                path: std::path::PathBuf::from(format!("{path}.wide")),
+                bytes: vec![],
+                digest_set: false,
+                bindings: vec![],
+                views: vec![],
+                heap: false,
+                interface: None,
+                structured: vec![],
+                wide: None,
+                od: None,
+                no_ray: None,
+                fast: None,
+            })),
+            od: None,
+            no_ray: None,
+            fast: None,
+        };
+        let plain = make("base", false);
+        assert!(std::ptr::eq(fast_or_base(false, &plain), &plain));
+        assert!(std::ptr::eq(fast_or_base(true, &plain), &plain));
+        let mut with_fast = make("base", false);
+        with_fast.fast = Some(Box::new(make("fast", false)));
+        assert!(std::ptr::eq(fast_or_base(false, &with_fast), with_fast.fast.as_deref().unwrap()));
+        assert!(std::ptr::eq(fast_or_base(true, &with_fast), &with_fast), "no wide fast build: plain wide");
+        let mut with_wide_fast = make("base", false);
+        with_wide_fast.fast = Some(Box::new(make("fast", true)));
+        assert!(std::ptr::eq(fast_or_base(false, &with_wide_fast), with_wide_fast.fast.as_deref().unwrap()));
+        assert!(std::ptr::eq(fast_or_base(true, &with_wide_fast), with_wide_fast.fast.as_deref().unwrap()));
+        assert!(with_wide_fast.fast.as_deref().unwrap().wide.is_some(), "the wide fast build serves the wide heap");
     }
 
     #[test]
@@ -1701,6 +1870,77 @@ mod env_tests {
             let err = structured(&path).unwrap_err();
             assert!(err.contains(why), "{text:?}: {err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_replace_is_the_literal_one() {
+        use std::ffi::OsStr;
+        assert!(super::fast_value(Some(OsStr::new("1"))));
+        for v in ["0", "", "1 ", " 1", "on", "true", "yes", "01", "\"1\""] {
+            assert!(!super::fast_value(Some(OsStr::new(v))), "{v:?}");
+        }
+        assert!(!super::fast_value(None));
+    }
+
+    #[test]
+    fn replacements_are_excluded_by_name() {
+        assert!(super::read_excluded(" ").0.is_empty());
+        let (walks, unknown) = super::read_excluded("Ray-Walks");
+        assert!(unknown.is_empty());
+        assert!(walks.iter().all(|h| larp_shader::emit::sites::listed(h.0)));
+        assert!(walks.contains(&super::ReplacementHash(0x3592_426e_3e91_42d8)));
+        let (named, unknown) = super::read_excluded("0xB58EB3CA6EE46427, 191ecaed66eea3b1,shadows");
+        assert_eq!(
+            named,
+            [super::ReplacementHash(0xb58e_b3ca_6ee4_6427), super::ReplacementHash(0x191e_caed_66ee_a3b1)]
+        );
+        assert_eq!(unknown, ["shadows"]);
+    }
+
+    #[test]
+    fn folder_identity_covers_the_fast_variants() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-shader-replace-fast-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fast").join("heap-2097152")).unwrap();
+        std::fs::write(dir.join("2dc364df5d3278b8.compute.dxil"), b"base").unwrap();
+        let base = super::folder_identity(&dir);
+        std::fs::write(dir.join("fast").join("2dc364df5d3278b8.compute.dxil"), b"fast").unwrap();
+        let with_fast = super::folder_identity(&dir);
+        assert_ne!(base, with_fast);
+        std::fs::write(dir.join("fast").join("heap-2097152").join("2dc364df5d3278b8.compute.dxil"), b"wide").unwrap();
+        assert_ne!(with_fast, super::folder_identity(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fast_variants_load_only_when_asked_and_inherit_the_base() {
+        let sources = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("larp-fast-variants-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(dir.join("fast").join("heap-2097152")).unwrap();
+        std::fs::create_dir_all(dir.join("heap-2097152")).unwrap();
+        let name = "6318f669e4f17d65.pixel.dxil";
+        for to in [
+            dir.join(name),
+            dir.join("heap-2097152").join(name),
+            dir.join("fast").join(name),
+            dir.join("fast").join("heap-2097152").join(name),
+        ] {
+            std::fs::copy(sources.join(name), to).unwrap();
+        }
+        let mut files = super::read(&dir).expect("the folder reads");
+        let mut refused = 0;
+        super::attach_variants(&dir, &mut files, &mut refused, false);
+        let file = files.get(&("6318f669e4f17d65".to_owned(), "pixel")).unwrap();
+        assert!(file.fast.is_none());
+        assert!(file.wide.is_some());
+        super::attach_variants(&dir, &mut files, &mut refused, true);
+        let file = files.get(&("6318f669e4f17d65".to_owned(), "pixel")).unwrap();
+        let fast = file.fast.as_deref().expect("fast variant loaded");
+        assert!(fast.path.components().any(|c| c.as_os_str() == "fast"), "{}", fast.path.display());
+        assert!(fast.wide.is_some());
+        assert_eq!(refused, 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

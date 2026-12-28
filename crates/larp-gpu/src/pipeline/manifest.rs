@@ -51,7 +51,7 @@ const STALE: &str = "another build's, replaced at the next save";
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, stall and crash diagnostics, and this switch
 /// itself.
-const RUNTIME_ONLY: [&str; 85] = [
+const RUNTIME_ONLY: [&str; 86] = [
     "LARP_ONE_QUEUE",
     "LARP_REFLEX_SLEEP",
     "LARP_MESH_KEEP_BATCH",
@@ -137,9 +137,13 @@ const RUNTIME_ONLY: [&str; 85] = [
     "LARP_MIP_REST_COPY",
     "LARP_COPY_EARLY",
     "LARP_ALTERNATE_KEYS",
+    "LARP_DENORMALS",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
+/// Raw spellings already represented by the resolved translation settings.
+/// `LARP_FAST_REPLACE` is keyed by its effective mode ([`Parts::fast_replace`]).
+const TRANSLATION_SETTINGS_ENV: &[&str] = &["LARP_FAST_REPLACE"];
 /// Nor do these folders and files, which say where larp keeps or finds
 /// things outside the title's pipelines: its data, the blobs' folder (which
 /// is in the identity as the folder itself), captures, the input script,
@@ -473,6 +477,8 @@ struct Parts {
     diagnostics: bool,
     /// The shader replacements (`crate::shader_replace::identity`).
     replacements: [u8; 32],
+    /// Whether the relaxed-arithmetic replacements are in use (`LARP_FAST_REPLACE=1`).
+    fast_replace: bool,
     /// The NVIDIA driver's version and whether the GPU is a Blackwell
     /// (they choose a replacement's variant).
     driver: Option<u32>,
@@ -512,6 +518,10 @@ impl Parts {
             part(key);
             part(value);
         }
+        // Leave the exact-mode byte stream unchanged.
+        if self.fast_replace {
+            part(b"LARP_FAST_REPLACE=1");
+        }
         *hash.finalize().as_bytes()
     }
 }
@@ -532,6 +542,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
         translation: translation_settings(),
         diagnostics: cfg!(feature = "diagnostics"),
         replacements: crate::shader_replace::identity(),
+        fast_replace: crate::shader_replace::fast_enabled(),
         driver: host.and_then(|h| h.nvidia_driver_version()),
         blackwell: host.is_some_and(|h| h.is_nvidia_blackwell()),
         // After the host is made: its device primes the samplers.
@@ -694,7 +705,10 @@ fn affects_blobs(key: &OsStr) -> bool {
 /// Those of `vars` that [`affects_blobs`], sorted by name and value.
 fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, Vec<u8>)> {
     let mut env: Vec<_> = vars
-        .filter(|(key, _)| affects_blobs(key))
+        .filter(|(key, _)| {
+            affects_blobs(key)
+                && !TRANSLATION_SETTINGS_ENV.iter().any(|&name| key.eq_ignore_ascii_case(name))
+        })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
         .collect();
     env.sort();
@@ -712,6 +726,7 @@ mod tests {
             translation: [2; 32],
             diagnostics: false,
             replacements: [3; 32],
+            fast_replace: false,
             driver: Some(61664),
             blackwell: false,
             samplers: b"title places",
@@ -760,12 +775,13 @@ mod tests {
     #[test]
     fn every_part_changes_the_identity() {
         type Flip = fn(&mut Parts);
-        let flips: [(&str, Flip); 15] = [
+        let flips: [(&str, Flip); 16] = [
             ("dir", |p| p.dir.push(b'2')),
             ("exe", |p| p.exe[31] ^= 1),
             ("translation settings", |p| p.translation[0] ^= 1),
             ("diagnostics", |p| p.diagnostics = true),
             ("replacements", |p| p.replacements[5] ^= 1),
+            ("fast replace", |p| p.fast_replace = true),
             ("driver version", |p| p.driver = Some(61665)),
             ("driver unknown", |p| p.driver = None),
             ("blackwell", |p| p.blackwell = true),
@@ -913,6 +929,47 @@ mod tests {
         ] {
             assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
         }
+        assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// `LARP_FAST_REPLACE` is keyed by its effective mode: only the literal
+    /// `"1"` changes the identity, and the raw spelling is left to
+    /// [`Parts::fast_replace`] so `=0` and unset keep the same manifest.
+    #[test]
+    fn fast_replace_is_keyed_by_its_effective_mode() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        assert_eq!(with(Some(("LARP_FAST_REPLACE", "0"))), base);
+        assert_eq!(with(Some(("LARP_FAST_REPLACE", "1 "))), base);
+        let mut fast = parts();
+        fast.fast_replace = true;
+        assert_ne!(fast.identity(), base);
+        let mut recording = parts();
+        recording.env.extend(blob_env([(OsString::from("LARP_FAST_REPLACE"), OsString::from("1"))].into_iter()));
+        assert_eq!(recording.env, parts().env, "the raw spelling is not a blob env entry");
+    }
+
+    /// The runtime-only switches of Round 37: flushing denormal floats to
+    /// zero changes no pipeline description or shader translation, so turning
+    /// it on keeps the warm manifest.
+    #[test]
+    fn the_round_37_switches_keep_the_warm_manifest() {
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let base = with(None);
+        for (key, value) in [("LARP_DENORMALS", "flush"), ("LARP_DENORMALS", "keep"), ("LARP_DENORMALS", "bogus")] {
+            assert_eq!(with(Some((key, value))), base, "{key}={value} changed the identity");
+        }
+        assert!(RUNTIME_ONLY.contains(&"LARP_DENORMALS"));
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
     }
 

@@ -25,6 +25,19 @@ the entire `target/shader-replace/` tree, including the subdirectory and the bin
 Both layouts keep the layer's fixed-size slot shift and stride arrays. Their bounds are independent of
 the descriptor heap layout.
 
+## Relaxed-arithmetic builds (`fast/`)
+
+A source that mentions `LARP_FAST_REPLACE` (itself or through an include, as `fast_math.hlsli` does) is
+compiled twice: the precise build into the folder and, with `-DLARP_FAST_REPLACE=1`, into `fast/` (and
+`fast/heap-2097152/` for the wide heap). With `LARP_FAST_REPLACE=1` (the literal value; any other value is
+ignored with a log line) the loader takes the `fast/` build when it exists, falling back to the plain build
+when it has no build for the active heap. The fast build drops `precise` and the zero guard of the legacy
+multiply (`fast_math.hlsli`), so the image must be checked with photos; without the variable the precise
+build is used. `LARP_REPLACE_EXCLUDE=<hash>[,<hash>...]` (or `ray-walks`) leaves those programs' replacements
+out and runs their translations. Compute replacements that need a wave32 host (`WAVE32_ONLY_COMPUTE` in
+`shader_replace.rs`: `2dc364df5d3278b8`, `940c2635dc1312f4`, `df11dcd012cd7382`, `e535cfd7baac93b8`,
+`f0c91b4d2578f5bf`) are not used on a wave64 host.
+
 ## Prebuilt replacements
 
 `6318f669e4f17d65.pixel` (PS_CompositeNMB, the full-screen composite) is the **translation itself**

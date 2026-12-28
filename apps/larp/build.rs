@@ -20,7 +20,9 @@
 //! `-Qstrip_reflect` drops the reflection part, which no runtime reads;
 //! `-Qstrip_debug` defensively ensures no debug container section is emitted
 //! (without `-Zi`/`-Zs`, current SDK 10.0.26100 emits none, keeping `.dxil`
-//! outputs byte-for-byte identical).
+//! outputs byte-for-byte identical). A source that mentions
+//! `LARP_FAST_REPLACE` (itself or through an include) is also compiled with
+//! `-DLARP_FAST_REPLACE=1` into `fast/` (and `fast/heap-2097152/`).
 //!
 //! The script runs again when anything under `shaders/` changes, when the
 //! resolved dxc.exe does (with `DXC`, and `PATH` and `PATHEXT` when the
@@ -164,6 +166,9 @@ fn dxc() -> PathBuf {
     dxc_path::on_path(&name, &path, pathext.as_deref(), Path::is_file).unwrap_or_else(|| name.into())
 }
 
+/// The define of a replacement's relaxed-arithmetic build (`fast/`).
+const FAST_DEFINE: &str = "LARP_FAST_REPLACE=1";
+
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(
@@ -174,6 +179,7 @@ fn compile(
     heap_size: Option<u32>,
     opt_flag: &str,
     no_ray: bool,
+    define: Option<&str>,
 ) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let mut command = Command::new(dxc);
@@ -185,6 +191,9 @@ fn compile(
     }
     if no_ray {
         command.arg("-DLARP_NO_RAY_TRACING=1");
+    }
+    if let Some(define) = define {
+        command.arg(format!("-D{define}"));
     }
     let run = command
         .arg(from)
@@ -261,7 +270,7 @@ fn replacements() {
         include = include.max(modified(&compiler));
     }
     let mut failed: Vec<String> = Vec::new();
-    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool)> = Vec::new();
+    let mut jobs: Vec<(&Path, PathBuf, &'static str, Option<u32>, &'static str, bool, Option<&str>)> = Vec::new();
     for path in &files {
         let (Some(name), Some(kind)) =
             (path.file_stem().and_then(|s| s.to_str()), path.extension().and_then(|e| e.to_str()))
@@ -320,25 +329,34 @@ fn replacements() {
         });
         let needs_nvidia_od = name == "191ecaed66eea3b1.compute";
         let needs_no_ray = matches!(name, "07c93bfb77fecebb.compute" | "002e93a6cc2aa355.compute" | "0e64f14fae060d04.compute" | "96ccb14ef981fd85.compute" | "dbdbf36298727135.compute" | "f22a76fcb967ee59.compute" | "b58eb3ca6ee46427.compute" | "f607780aa8e502d0.compute");
-        let variants: Vec<(PathBuf, Option<u32>, &str, bool)> = [
-            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false),
+        let needs_fast = shader_sources::mentions(&source, &sources, "LARP_FAST_REPLACE", &mut |include| {
+            std::fs::read_to_string(include).ok()
+        });
+        let variants: Vec<(PathBuf, Option<u32>, &str, bool, Option<&str>)> = [
+            (out.clone(), uses_layout.then_some(1_000_000), "-O3", false, None),
         ]
         .into_iter()
-        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false)))
-        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false)))
+        .chain(uses_layout.then(|| (out.join("heap-2097152"), Some(2_097_152), "-O3", false, None)))
+        .chain(needs_nvidia_od.then(|| (out.join("nvidia-od"), uses_layout.then_some(1_000_000), "-Od", false, None)))
         .chain((needs_nvidia_od && uses_layout).then(|| {
-            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false)
+            (out.join("nvidia-od").join("heap-2097152"), Some(2_097_152), "-Od", false, None)
         }))
-        .chain(needs_no_ray.then(|| (out.join("no-ray"), uses_layout.then_some(1_000_000), "-O3", true)))
-        .chain((needs_no_ray && uses_layout).then(|| (out.join("no-ray").join("heap-2097152"), Some(2_097_152), "-O3", true)))
+        .chain(needs_no_ray.then(|| (out.join("no-ray"), uses_layout.then_some(1_000_000), "-O3", true, None)))
+        .chain((needs_no_ray && uses_layout).then(|| (out.join("no-ray").join("heap-2097152"), Some(2_097_152), "-O3", true, None)))
+        .chain(needs_fast.then(|| {
+            (out.join("fast"), uses_layout.then_some(1_000_000), "-O3", false, Some(FAST_DEFINE))
+        }))
+        .chain((needs_fast && uses_layout).then(|| {
+            (out.join("fast").join("heap-2097152"), Some(2_097_152), "-O3", false, Some(FAST_DEFINE))
+        }))
         .collect();
-        for (dir, heap_size, opt_flag, no_ray) in variants {
+        for (dir, heap_size, opt_flag, no_ray, define) in variants {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
             let to = dir.join(format!("{name}.dxil"));
             if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
                 continue;
             }
-            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, no_ray));
+            jobs.push((path.as_path(), to, profile, heap_size, opt_flag, no_ray, define));
         }
     }
     if !jobs.is_empty() {
@@ -353,10 +371,10 @@ fn replacements() {
                 scope.spawn(|| {
                     loop {
                         let index = next.fetch_add(1, Ordering::Relaxed);
-                        let Some(&(from, ref to, profile, heap_size, opt_flag, no_ray)) = jobs.get(index) else {
+                        let Some(&(from, ref to, profile, heap_size, opt_flag, no_ray, define)) = jobs.get(index) else {
                             break;
                         };
-                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, no_ray) {
+                        if let Err(e) = compile(&compiler, from, to, profile, heap_size, opt_flag, no_ray, define) {
                             compile_failed.lock().unwrap().push((index, e));
                         }
                     }

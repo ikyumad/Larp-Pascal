@@ -26,3 +26,38 @@ pub(crate) fn collect_paths(
         )
     })
 }
+
+/// Whether `source` or any file it includes (recursively, by `#include
+/// "..."`) contains `needle`.
+pub(crate) fn mentions(
+    source: &str,
+    dir: &Path,
+    needle: &str,
+    read: &mut dyn FnMut(&Path) -> Option<String>,
+) -> bool {
+    let mut seen: Vec<PathBuf> = Vec::new();
+    let mut pending: Vec<(String, PathBuf)> = vec![(source.to_owned(), dir.to_owned())];
+    while let Some((text, at)) = pending.pop() {
+        if text.contains(needle) {
+            return true;
+        }
+        for line in text.lines() {
+            let Some(rest) = line.trim_start().strip_prefix("#include") else {
+                continue;
+            };
+            let Some(name) = rest.trim().strip_prefix('"').and_then(|r| r.split('"').next()) else {
+                continue;
+            };
+            let path = at.join(name);
+            if seen.contains(&path) {
+                continue;
+            }
+            seen.push(path.clone());
+            if let Some(included) = read(&path) {
+                let parent = path.parent().map_or_else(|| at.clone(), Path::to_path_buf);
+                pending.push((included, parent));
+            }
+        }
+    }
+    false
+}
