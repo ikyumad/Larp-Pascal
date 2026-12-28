@@ -1,8 +1,8 @@
 # table entries whose buffer views are read as structured (stride 16) twins
 # root parameter  dword in the table
-0 128
-0 192
-1 96
-1 1280
-1 1312
-1 1344
+0 32
+0 48
+1 24
+1 320
+1 328
+1 336

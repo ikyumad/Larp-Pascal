@@ -18,6 +18,7 @@ mod font;
 pub mod perf;
 mod painted;
 pub mod panels;
+mod telemetry;
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

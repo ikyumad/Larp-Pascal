@@ -1954,7 +1954,7 @@ mod env_tests {
         }
         let files = super::read(&dir).expect("the folder reads");
         let file = files.get(&("6318f669e4f17d65".to_owned(), "pixel")).expect("6318f669e4f17d65.pixel is loaded");
-        assert_eq!(file.structured, vec![(0, 128), (0, 192), (1, 96), (1, 1280), (1, 1312), (1, 1344)]);
+        assert_eq!(file.structured, vec![(0, 32), (0, 48), (1, 24), (1, 320), (1, 328), (1, 336)]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

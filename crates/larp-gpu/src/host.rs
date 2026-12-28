@@ -19913,6 +19913,18 @@ impl Host {
         Some([all(&own), all(&shared)])
     }
 
+    /// The adapter's name, its own memory in bytes and its LUID as `(high, low)`, as the
+    /// system's GPU counters name it (`luid_0x<high>_0x<low>`); `None` if the system does
+    /// not name it.
+    pub(crate) fn adapter_info(&self) -> Option<(String, u64, [u32; 2])> {
+        let adapter = self.adapter.as_ref()?;
+        // SAFETY: plain DXGI descriptor query on live adapter.
+        let desc = unsafe { adapter.GetDesc1() }.ok()?;
+        let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+        let name = String::from_utf16_lossy(&desc.Description[..end]).trim().to_owned();
+        Some((name, desc.DedicatedVideoMemory as u64, [desc.AdapterLuid.HighPart as u32, desc.AdapterLuid.LowPart]))
+    }
+
     /// Logs [`Self::video_memory_groups`], with `when` it is said.
     pub(crate) fn log_video_memory(&self, when: &str) {
         let Some([own, shared]) = self.video_memory_groups() else {

@@ -1,19 +1,20 @@
-//! The performance panel, in a corner of the output: the title's frame rate and frame time over
-//! the last second (with the rate frame generation presents at, while it runs, in brackets after
-//! the title's) and a graph of the last frames' times, the same pair for the slowest hundredth and
-//! thousandth of the last minute's frames and for its longest frame, how busy the card is and what
-//! a frame copies, the process's and the card's memory (the card's as use / the limit of the kept
-//! textures / budget), what of the card's memory each of the layer's pools holds
-//! (`crate::hostmem`), and the host pipelines made and being made. F9 (`larp_hle`'s gameinput)
-//! goes through its sizes: small (one line painted by [`super::painted`]: the rate, the frame time
-//! and the 1 % low), medium (this panel, as text) and off. Shown from the start with
-//! `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`). The settings menu, in the middle, shows
-//! beside it.
+//! The performance panel, in a corner of the output: the processor's and the card's names; the
+//! title's frame rate and frame time over the last second (with the rate frame generation
+//! presents at, while it runs, in brackets after the title's), the rate with frame generation,
+//! a graph of the last frames' times, and the last minute's average, slowest and fastest frames
+//! and its 1 % and 0.1 % lows; the PC's and the game's CPU, RAM, VRAM and GPU use side by side
+//! (`super::telemetry`); the card's memory (as use / the limit of the kept textures / budget)
+//! and what of it each of the layer's pools holds (`crate::hostmem`); and the host pipelines
+//! made and being made. F9 (`larp_hle`'s gameinput) goes through its sizes: small (one line
+//! painted by [`super::painted`]: the rate, the frame time and the 1 % low), medium (this panel,
+//! as text) and off. Shown from the start with `LARP_PERF_OVERLAY` (`mini`, or `1` or `medium`).
+//! The settings menu, in the middle, shows beside it.
 //!
-//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown, each of the title's frames at the host's present
-//! notes its time ([`frame`]), and four times a second the panel is made anew from counts kept
-//! elsewhere: atomics, the frame line's per-second figures ([`second`]) and the system's memory
-//! queries; no lock of the submission path is taken.
+//! Hidden, a present reads one atomic here (and, at most every 50 ms, F9: [`poll_key`]). Shown,
+//! each of the title's frames at the host's present notes its time ([`frame`]), and four times
+//! a second the panel is made anew from counts kept elsewhere: atomics, the frame line's
+//! per-second figures ([`second`]) and the system's queries (`super::telemetry`, sampled only
+//! there); no lock of the submission path is taken.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
@@ -220,7 +221,7 @@ mod sampler {
     use std::sync::{Mutex, MutexGuard};
     use std::time::{Duration, Instant};
 
-    use super::super::{Band, Panel, Row, Span, Tone};
+    use super::super::{Band, Panel, Row, Span, Tone, telemetry};
     use crate::hostmem::{Place, Pool};
     use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
 
@@ -228,7 +229,10 @@ mod sampler {
     /// laid against it, and [`Panel::fit`] widens the panel when a
     /// translated label needs more. The graph has a bar for each three
     /// pixels of the width before scaling ([`graph`] frames).
-    const COLUMNS: u16 = 30;
+    const COLUMNS: u16 = 42;
+    /// The column the PC's value ends at in the usage table (the game's
+    /// ends at [`COLUMNS`]).
+    const PC_END: u16 = 26;
     /// The frames the graph has bars for at a panel `columns` wide.
     fn graph(columns: u16) -> usize {
         usize::from(columns) * 4
@@ -261,6 +265,14 @@ mod sampler {
         /// narrow again as a row comes and goes or a figure loses a digit,
         /// which would move every value at the refresh.
         columns: u16,
+        /// The session's frames so far: count, total milliseconds, shortest
+        /// and longest frame, for the average, minimum and maximum rates.
+        session_frames: u64,
+        session_ms: f64,
+        session_shortest: f32,
+        session_longest: f32,
+        /// The PC's and this process's figures, sampled only at the refresh.
+        sys: telemetry::Sampler,
     }
 
     static SAMPLER: Mutex<Option<Sampler>> = Mutex::new(None);
@@ -298,6 +310,11 @@ mod sampler {
                 refreshed: None,
                 presents: VecDeque::with_capacity(PRESENT_SAMPLES + 1),
                 columns: COLUMNS,
+                session_frames: 0,
+                session_ms: 0.0,
+                session_shortest: f32::INFINITY,
+                session_longest: 0.0,
+                sys: telemetry::Sampler::new(),
             });
         }
         let s = held.as_mut().expect("made above");
@@ -312,6 +329,10 @@ mod sampler {
             while s.minute.len() > 1 && s.minute_ms - s.minute[0] >= LOWS_OVER_MS {
                 s.minute_ms -= s.minute.pop_front().unwrap_or(0.0);
             }
+            s.session_frames += 1;
+            s.session_ms += f64::from(ms);
+            s.session_shortest = s.session_shortest.min(ms);
+            s.session_longest = s.session_longest.max(ms);
         }
         s.last = now;
         if s.refreshed.is_some_and(|at| now.duration_since(at) < REFRESH) {
@@ -322,7 +343,8 @@ mod sampler {
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
-        let panel = s.panel().fit(s.columns);
+        let sample = s.sys.sample(now);
+        let panel = s.panel(&sample).fit(s.columns);
         s.columns = panel.columns;
         super::super::show_in_corner(panel);
     }
@@ -341,6 +363,12 @@ mod sampler {
         span(COLUMNS.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
     }
 
+    /// A span that ends at `end`.
+    fn at(end: u16, text: impl Into<String>, tone: Tone) -> Span {
+        let text = text.into();
+        span(end.saturating_sub(larp_core::i18n::display_width(&text) as u16), text, tone)
+    }
+
     /// A row of a label at the left and its value at the right.
     fn line(label: &str, value: impl Into<String>, tone: Tone) -> Row {
         Row {
@@ -349,10 +377,35 @@ mod sampler {
         }
     }
 
+    /// A row of the usage table: a label at the left, the PC's value ending
+    /// at [`PC_END`] and the game's at the panel's right edge.
+    fn table_row(label: &str, pc: impl Into<String>, game: impl Into<String>, tone: Tone) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, label, Tone::Dim), at(PC_END, pc, tone), right(game, tone)],
+        }
+    }
+
+    /// A thin line across the panel, between sections.
+    fn rule() -> Row {
+        Row {
+            band: Band::Rule,
+            spans: Vec::new(),
+        }
+    }
+
+    /// A section's heading.
+    fn heading(text: &str) -> Row {
+        Row {
+            band: Band::Plain,
+            spans: vec![span(0, text, Tone::Heading)],
+        }
+    }
+
     /// A frame time as the rate it makes and itself, in the columns every
     /// such row shares: "<rate> fps  <time> ms", the time with a decimal
     /// under 100 ms.
-    fn rate_and_time(ms: f32) -> String {
+    pub(super) fn rate_and_time(ms: f32) -> String {
         let time = if ms < 99.95 { format!("{ms:.1}") } else { format!("{ms:.0}") };
         format!("{:>3.0} fps {time:>6} ms", 1000.0 / ms.max(0.001))
     }
@@ -445,12 +498,33 @@ mod sampler {
     }
 
     impl Sampler {
-        fn panel(&self) -> Panel {
+        pub(super) fn panel(&self, sample: &telemetry::Sample) -> Panel {
+            let mut rows = Vec::new();
+            // The processor and the card the person is using.
+            rows.push(heading(larp_core::i18n::text("perf.models")));
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, larp_core::i18n::text("perf.processor"), Tone::Dim)],
+            });
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, sample.cpu_name, Tone::Value)],
+            });
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, larp_core::i18n::text("perf.graphics"), Tone::Dim)],
+            });
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![span(0, sample.gpu_name, Tone::Value)],
+            });
+            rows.push(rule());
+
             // The title's frames: the last second's rate, large, and its
             // frame time; after the rate, in brackets, what the swap chain
             // was given while frame generation runs.
             let (mut n, mut sum) = (0u32, 0.0f32);
-            for &ms in self.times.iter().rev() {
+            for &ms in self.minute.iter().rev() {
                 if sum >= RATE_OVER_MS {
                     break;
                 }
@@ -469,6 +543,7 @@ mod sampler {
                 }
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
+            rows.push(heading(larp_core::i18n::text("perf.fps")));
             let mut head = Vec::new();
             if n > 0 {
                 let rate = format!("{:.0}", n as f32 * 1000.0 / sum);
@@ -486,7 +561,7 @@ mod sampler {
                 head.push(span(0, "-", Tone::Dim));
                 head.push(span(3, "fps", Tone::Dim));
             }
-            let mut rows = vec![Row { band: Band::Head, spans: head }];
+            rows.push(Row { band: Band::Head, spans: head });
             // The frames' times, a bar each, the top of the graph the
             // longest (at least 33.3 ms, a frame at 30 fps); one more than
             // half again as long as the median is a hitch.
@@ -506,46 +581,81 @@ mod sampler {
                 band: Band::Bars(bars),
                 spans: Vec::new(),
             });
-            // The last minute's frames: the slowest hundredth and the
-            // slowest thousandth of them, each as the mean of those
-            // frames' times (at least one frame), and the longest.
-            if let Some([one, tenth, longest]) = super::frame_lows(self.minute.iter().copied()) {
+            // Frame generation's rate, when it runs.
+            let (fg_text, fg_tone) = match (each > 1, shown) {
+                (true, Some(shown)) => (format!("{shown:.0} fps (FG {each}x)"), Tone::Value),
+                (true, None) => ("-".to_owned(), Tone::Dim),
+                (false, _) => (larp_core::i18n::text("perf.off").to_owned(), Tone::Dim),
+            };
+            rows.push(line(larp_core::i18n::text("perf.with_fg"), fg_text, fg_tone));
+            // The session's frames: the average, the slowest (minimum rate)
+            // and the fastest (maximum rate); then the last minute's slowest
+            // hundredth and thousandth as the mean of those frames' times.
+            let (avg, slowest, fastest) = if self.session_frames == 0 {
+                (None, None, None)
+            } else {
+                let mean = (self.session_ms / self.session_frames as f64) as f32;
+                (Some(mean), Some(self.session_longest), Some(self.session_shortest))
+            };
+            for (key, ms) in [("perf.avg", avg), ("perf.min", slowest), ("perf.max", fastest)] {
+                rows.push(match ms {
+                    Some(ms) => line(larp_core::i18n::text(key), rate_and_time(ms), Tone::Value),
+                    None => line(larp_core::i18n::text(key), "-", Tone::Dim),
+                });
+            }
+            if let Some([one, tenth, _]) = super::frame_lows(self.minute.iter().copied()) {
                 rows.push(line(larp_core::i18n::text("perf.1pct_low"), rate_and_time(one), Tone::Value));
                 rows.push(line(larp_core::i18n::text("perf.01pct_low"), rate_and_time(tenth), Tone::Value));
-                rows.push(line(larp_core::i18n::text("perf.longest"), rate_and_time(longest), Tone::Dim));
             } else {
-                for key in ["perf.1pct_low", "perf.01pct_low", "perf.longest"] {
+                for key in ["perf.1pct_low", "perf.01pct_low"] {
                     rows.push(line(larp_core::i18n::text(key), "-", Tone::Dim));
                 }
             }
-            // The card's last second, from the frame line.
-            let [busy, copied] =
-                [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
-            if !copied.is_nan() {
-                let busy = if busy.is_nan() {
-                    "-".to_owned()
-                } else {
-                    format!("{busy:.0}%")
-                };
-                rows.push(line(
-                    "GPU",
-                    format!("{busy}  {copied:.0} MB/frame"),
-                    Tone::Value,
-                ));
-            }
-            // Memory: the process's committed private memory, labelled
-            // Commit, not RAM: it counts pages committed whether in the PC's
-            // physical memory or not, so it reads above the resident figure
-            // (`crate::host::private_bytes`: one counter, no walk of the
-            // working set on the present thread); the card's own memory in
-            // use, the target the layer aims to stay under
-            // (`crate::cardmem`) and the budget, then that memory by the
-            // layer's pools ([`memory`]); and the PC's memory shared with
-            // the card once it is used.
-            rows.push(line("Commit", format!("{:.1} GB", gb(crate::host::private_bytes())), Tone::Value));
-            if let Some(g) = crate::host::host().and_then(|h| h.video_memory_groups()) {
+            rows.push(rule());
+
+            // The PC's and the game's use, side by side.
+            rows.push(Row {
+                band: Band::Plain,
+                spans: vec![
+                    span(0, larp_core::i18n::text("perf.usage"), Tone::Heading),
+                    at(PC_END, larp_core::i18n::text("perf.pc"), Tone::Dim),
+                    right(larp_core::i18n::text("perf.game"), Tone::Dim),
+                ],
+            });
+            let pct = |v: Option<f32>| v.map_or_else(|| "-".to_owned(), |v| format!("{v:.0}%"));
+            rows.push(table_row(larp_core::i18n::text("perf.cpu"), pct(sample.cpu_pc), pct(sample.cpu_game), Tone::Value));
+            let ram_pc = if sample.ram_total > 0 {
+                format!("{:.1}/{:.1} GB", gb(sample.ram_used), gb(sample.ram_total))
+            } else {
+                "-".to_owned()
+            };
+            let ram_game = if sample.ram_game > 0 { format!("{:.1} GB", gb(sample.ram_game)) } else { "-".to_owned() };
+            rows.push(table_row(larp_core::i18n::text("perf.ram"), ram_pc, ram_game, Tone::Value));
+            let vram_pc = match (sample.vram_pc, sample.vram_total) {
+                (Some(used), total) if total > 0 => format!("{:.1}/{:.1} GB", gb(used), gb(total)),
+                _ => "-".to_owned(),
+            };
+            let vram_game = if sample.vram_game > 0 { format!("{:.1} GB", gb(sample.vram_game)) } else { "-".to_owned() };
+            rows.push(table_row(larp_core::i18n::text("perf.vram"), vram_pc, vram_game, Tone::Value));
+            // The card's busy share: the system's GPU counters when they answer, else the
+            // layer's own card clock (`perf::second`'s figure).
+            let [busy, copied] = [&BUSY, &COPIED].map(|v| f32::from_bits(v.load(Ordering::Relaxed)));
+            let busy = (!busy.is_nan()).then_some(busy);
+            let gpu_pc = sample.gpu_pc.or(busy);
+            let gpu_game = sample.gpu_game.or(busy);
+            rows.push(table_row(larp_core::i18n::text("perf.gpu"), pct(gpu_pc), pct(gpu_game), Tone::Value));
+            let copied_text = if copied.is_nan() { "-".to_owned() } else { format!("{copied:.0} MB") };
+            rows.push(table_row(larp_core::i18n::text("perf.copy_frame"), "-", copied_text, Tone::Value));
+            rows.push(rule());
+
+            // The card's memory: in use, the target the layer aims to stay under
+            // (`crate::cardmem`) and the budget, then that memory by the layer's
+            // pools ([`memory`]); and the PC's memory shared with the card once
+            // it is used.
+            rows.push(heading(larp_core::i18n::text("perf.vram_pools")));
+            if let Some(g) = sample.vram_groups {
                 let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
-                let target = crate::cardmem::figures().map_or(g[0][0], |f| f.target());
+                let target = crate::cardmem::last_figures().map_or(g[0][0], |f| f.target());
                 rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
                 memory(&mut rows, g[0][0], g[0][1]);
                 if g[1][1] >= 1 << 29 {
@@ -556,9 +666,15 @@ mod sampler {
                     ));
                 }
             }
+            rows.push(rule());
+
             // Host pipelines made and loaded so far; and, while any is being
             // made, those being made now and those queued behind them (the
-            // queue's count holds both).
+            // queue's count holds both); and the process's committed private
+            // memory, labelled Commit, not RAM: it counts pages committed
+            // whether in the PC's physical memory or not, so it reads above
+            // the resident figure (`super::telemetry`'s process counters).
+            rows.push(heading(larp_core::i18n::text("perf.system")));
             let [made, loaded, making, waiting] = crate::pipeline::host_counts();
             rows.push(line(larp_core::i18n::text("perf.pipelines"), format!("{}", made + loaded), Tone::Value));
             if waiting > 0 {
@@ -569,7 +685,272 @@ mod sampler {
                     Tone::Fixed,
                 ));
             }
+            rows.push(line("Commit", format!("{:.1} GB", gb(sample.commit_game)), Tone::Value));
             Panel { columns: COLUMNS, rows }
         }
+    }
+
+    /// A sampler with a minute of synthetic frame times (60 to 82 ms), for
+    /// the picture and bench tests.
+    #[cfg(test)]
+    pub(super) fn test_sampler() -> Sampler {
+        let mut s = Sampler {
+            session: 0,
+            last: Instant::now(),
+            times: VecDeque::new(),
+            minute: VecDeque::new(),
+            minute_ms: 0.0,
+            refreshed: Some(Instant::now()),
+            presents: VecDeque::new(),
+            columns: COLUMNS,
+            session_frames: 0,
+            session_ms: 0.0,
+            session_shortest: f32::INFINITY,
+            session_longest: 0.0,
+            sys: telemetry::Sampler::new(),
+        };
+        for i in 0..600 {
+            let ms = 60.0 + ((i * 37) % 23) as f32;
+            s.times.push_back(ms);
+            while s.times.len() > graph(s.columns) {
+                s.times.pop_front();
+            }
+            s.minute.push_back(ms);
+            s.minute_ms += ms;
+            s.session_frames += 1;
+            s.session_ms += f64::from(ms);
+            s.session_shortest = s.session_shortest.min(ms);
+            s.session_longest = s.session_longest.max(ms);
+        }
+        s
+    }
+
+    /// Sample figures for the picture and bench tests.
+    #[cfg(test)]
+    pub(super) fn test_sample() -> telemetry::Sample {
+        telemetry::Sample {
+            cpu_pc: Some(23.0),
+            cpu_game: Some(18.0),
+            ram_used: 9_900_000_000,
+            ram_total: 17_000_000_000,
+            ram_game: 4_400_000_000,
+            commit_game: 15_800_000_000,
+            vram_game: 5_150_000_000,
+            vram_budget: 5_400_000_000,
+            vram_total: 6_442_450_944,
+            vram_pc: Some(5_300_000_000),
+            gpu_pc: Some(97.0),
+            gpu_game: Some(96.0),
+            vram_groups: Some([[5_400_000_000, 5_150_000_000, 0, 0], [7_800_000_000, 1_100_000_000, 0, 0]]),
+            cpu_name: "AMD Ryzen 5 3600 6-Core Processor",
+            gpu_name: "NVIDIA GeForce GTX 1060 6GB",
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    /// Renders the medium panel with sample figures to a PPM file where
+    /// `LARP_PANEL_PICTURES` says (nothing is written without it).
+    #[test]
+    fn pictures() {
+        let Some(dir) = std::env::var_os("LARP_PANEL_PICTURES") else {
+            return;
+        };
+        if let Ok(lang) = std::env::var("LARP_PANEL_LANG") {
+            larp_core::i18n::initialize(Some(&lang));
+        }
+        let panel = sampler::test_sampler().panel(&sampler::test_sample()).fit(42);
+        let pic = super::super::raster(&panel, super::super::Look::corner(0.75));
+        let mut out = format!("P6 {} {} 255\n", pic.width, pic.height).into_bytes();
+        for p in &pic.pixels {
+            out.extend_from_slice(p);
+        }
+        std::fs::write(std::path::Path::new(&dir).join("medium.ppm"), out).expect("written");
+    }
+
+    fn stats(mut v: Vec<f64>) -> (f64, f64, f64, f64) {
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let median = v[v.len() / 2];
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let p99 = v[(v.len() * 99 / 100).min(v.len() - 1)];
+        (median, mean, p99, *v.last().unwrap_or(&0.0))
+    }
+
+    /// Measures the system calls, the panel build, the raster and the
+    /// encode: the cost of one refresh (4 Hz) and of the picture made from
+    /// it. Run with `--ignored overlay_bench_refresh --nocapture`.
+    #[test]
+    #[ignore = "benchmark: measures the panel's sampling and refresh cost"]
+    fn overlay_bench_refresh() {
+        let n = 200;
+        println!("== system calls (us): median / mean / max");
+        for (name, m, a, x) in super::super::telemetry::bench_calls(n) {
+            println!("  {name:<44} {m:8.1} {a:8.1} {x:8.1}");
+        }
+        let sample = sampler::test_sample();
+        let s = sampler::test_sampler();
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            let t = Instant::now();
+            let p = s.panel(&sample).fit(42);
+            std::hint::black_box(&p);
+            v.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let (m, a, _, x) = stats(v);
+        println!("== panel build (us): median {m:.1} mean {a:.1} max {x:.1}");
+        let panel = s.panel(&sample).fit(42);
+        let look = super::super::Look::corner(0.75);
+        let mut v = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = Instant::now();
+            let p = super::super::raster(&panel, look);
+            std::hint::black_box(&p);
+            v.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let (m, a, _, x) = stats(v);
+        let pic = super::super::raster(&panel, look);
+        println!(
+            "== raster (us): median {m:.1} mean {a:.1} max {x:.1}; panel {} cols x {} rows, picture {}x{}",
+            panel.columns,
+            panel.rows.len(),
+            pic.width,
+            pic.height
+        );
+        let mut buf = vec![0u8; pic.width as usize * pic.height as usize * 4];
+        let mut v = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = Instant::now();
+            // SAFETY: the buffer holds the picture's rows.
+            unsafe { super::super::encode(&pic, super::super::Texel::Rgba8, buf.as_mut_ptr(), pic.width as usize * 4) };
+            v.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let (m, a, _, x) = stats(v);
+        println!("== encode (us): median {m:.1} mean {a:.1} max {x:.1}; upload {} KB", buf.len() / 1024);
+        let mut v = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t = Instant::now();
+            let c = panel.clone();
+            std::hint::black_box(&c);
+            v.push(t.elapsed().as_secs_f64() * 1e6);
+        }
+        let (m, a, _, x) = stats(v);
+        println!("== panel clone (us): median {m:.1} mean {a:.1} max {x:.1}");
+    }
+
+    /// Compares the present path with the panel off and on (medium): the
+    /// per-present cost and the refresh spikes. Run with
+    /// `--ignored overlay_bench_present --nocapture`.
+    #[test]
+    #[ignore = "benchmark: compares the present path with the panel off and on"]
+    fn overlay_bench_present() {
+        let _ = super::toggles();
+        super::TOGGLES.store(Size::Off as u32, Ordering::Release);
+        let t0 = Instant::now();
+        let mut calls = 0u64;
+        while t0.elapsed().as_secs_f64() < 1.0 {
+            super::frame();
+            calls += 1;
+        }
+        let off_ns = t0.elapsed().as_secs_f64() * 1e9 / calls as f64;
+        let t0 = Instant::now();
+        for _ in 0..1_000_000 {
+            std::hint::black_box(super::presented());
+        }
+        let presented_ns = t0.elapsed().as_secs_f64() * 1e9 / 1_000_000.0;
+        let t0 = Instant::now();
+        for _ in 0..1_000_000 {
+            std::hint::black_box(super::super::shown());
+        }
+        let shown_ns = t0.elapsed().as_secs_f64() * 1e9 / 1_000_000.0;
+        super::TOGGLES.store(Size::Medium as u32, Ordering::Release);
+        let mut v = Vec::new();
+        let start = Instant::now();
+        let mut next = start;
+        while start.elapsed().as_secs_f64() < 2.0 {
+            let t = Instant::now();
+            super::frame();
+            v.push(t.elapsed().as_secs_f64() * 1e6);
+            next += std::time::Duration::from_millis(1);
+            while Instant::now() < next {
+                std::hint::spin_loop();
+            }
+        }
+        super::TOGGLES.store(Size::Off as u32, Ordering::Release);
+        super::super::hide_corner();
+        let refreshes = v.iter().filter(|&&us| us > 100.0).count();
+        let (median, mean, p99, max) = stats(v.clone());
+        let quiet: Vec<f64> = v.iter().copied().filter(|&us| us < 100.0).collect();
+        let quiet_mean = quiet.iter().sum::<f64>() / quiet.len().max(1) as f64;
+        println!("== present path:");
+        println!(
+            "  panel off: frame() {off_ns:.0} ns/present; presented() {presented_ns:.1} ns; overlay::shown() {shown_ns:.1} ns"
+        );
+        println!(
+            "  panel on (medium): {} presents, {refreshes} refreshes; per present us: median {median:.2} mean {mean:.2} p99 {p99:.2} max {max:.2}; without the refresh {quiet_mean:.2}",
+            v.len()
+        );
+    }
+
+    /// The panel shows the models, the PC's and the game's use side by side,
+    /// and the frame rates the request asked for.
+    #[test]
+    fn panel_shows_models_use_and_rates() {
+        larp_core::i18n::initialize(Some("en"));
+        let panel = sampler::test_sampler().panel(&sampler::test_sample()).fit(42);
+        let texts: Vec<String> = panel.rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone())).collect();
+        let has = |want: &str| texts.iter().any(|t| t == want);
+        for want in [
+            "Models",
+            "Processor",
+            "AMD Ryzen 5 3600 6-Core Processor",
+            "Graphics card",
+            "NVIDIA GeForce GTX 1060 6GB",
+            "FPS",
+            "With FG",
+            "off",
+            "Average",
+            "Min",
+            "Max",
+            "1% low",
+            "0.1% low",
+            "Usage",
+            "PC",
+            "Game",
+            "CPU",
+            "23%",
+            "18%",
+            "RAM",
+            "9.2/15.8 GB",
+            "4.1 GB",
+            "VRAM",
+            "4.9/6.0 GB",
+            "4.8 GB",
+            "GPU",
+            "97%",
+            "96%",
+            "Copy/frame",
+            "VRAM by pool",
+            "System",
+            "Commit",
+            "14.7 GB",
+        ] {
+            assert!(has(want), "missing {want:?} in {texts:?}");
+        }
+        // The session's average, slowest and fastest frames: 60 to 82 ms.
+        assert!(has(" 14 fps   71.0 ms"), "{texts:?}");
+        assert!(has(" 12 fps   82.0 ms"), "{texts:?}");
+        assert!(has(" 17 fps   60.0 ms"), "{texts:?}");
+    }
+
+    #[test]
+    fn rate_and_time_formats_the_rate_and_the_time() {
+        assert_eq!(sampler::rate_and_time(71.4), " 14 fps   71.4 ms");
+        assert_eq!(sampler::rate_and_time(100.0), " 10 fps    100 ms");
+        assert_eq!(sampler::rate_and_time(16.6667), " 60 fps   16.7 ms");
+        assert_eq!(sampler::rate_and_time(0.0), "1000000 fps    0.0 ms");
     }
 }

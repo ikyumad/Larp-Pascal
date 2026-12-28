@@ -203,6 +203,33 @@ fn mode() -> Option<(u32, u32, u32)> {
     (mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0).then_some((mode.dmPelsWidth, mode.dmPelsHeight, hz))
 }
 
+/// The processor's name as it gives it (CPUID's brand string), or `None` if
+/// the processor does not give one.
+#[cfg(target_arch = "x86_64")]
+pub fn cpu_name() -> Option<String> {
+    use std::arch::x86_64::__cpuid;
+    if __cpuid(0x8000_0000).eax < 0x8000_0004 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(48);
+    for leaf in 0x8000_0002u32..=0x8000_0004 {
+        let r = __cpuid(leaf);
+        for reg in [r.eax, r.ebx, r.ecx, r.edx] {
+            bytes.extend_from_slice(&reg.to_le_bytes());
+        }
+    }
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    let name = String::from_utf8_lossy(&bytes[..end]);
+    // The string is padded, and some have runs of spaces inside.
+    let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!name.is_empty()).then_some(name)
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn cpu_name() -> Option<String> {
+    None
+}
+
 /// This PC. Cheap enough for a start (one DXGI factory), and never fails:
 /// what cannot be read is left at "not known".
 #[cfg(windows)]
