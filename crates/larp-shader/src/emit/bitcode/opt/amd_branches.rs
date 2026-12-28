@@ -229,6 +229,8 @@ mod tests {
         m.optimise_with_branches(
             FOLD | FACTS,
             AmdBranches::for_shader(amd, 0xdd24ff46af3ae6ee),
+            false,
+            false,
         );
         (m, blocks)
     }
@@ -333,7 +335,7 @@ mod tests {
             m.emit_dx_op(emit, "barrier", Attr::NoUnwind, void, 80, &[one]);
             m.terminate(emit, Term::Br(skip));
             m.terminate(skip, Term::Ret);
-            m.optimise_with_branches(FOLD, AmdBranches::for_shader(true, 0x795eb95b2e490311));
+            m.optimise_with_branches(FOLD, AmdBranches::for_shader(true, 0x795eb95b2e490311), false, false);
             assert!(
                 matches!(m.term(entry), Some(Term::CondBr(c, t, f)) if (c, t, f) == (has_items, emit, skip)),
                 "use_select={use_select}"

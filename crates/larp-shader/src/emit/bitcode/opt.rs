@@ -63,6 +63,8 @@ use crate::emit::shader::{
 };
 
 mod amd_branches;
+#[path = "d2.rs"]
+mod d2;
 use amd_branches::AmdBranches;
 
 /// Dead-code elimination.
@@ -434,6 +436,8 @@ enum CoalesceHandle {
     /// `SLOT_MEMORY` (`t254`, 64 KiB pages) or a direct `heap_view_slot()`
     /// heap raw SRV: coalesce strictly inside one 16B-aligned granule.
     AlignedGranule16,
+    /// A raw view selected at runtime. Only D2 checks intervening effects.
+    DynamicView,
 }
 
 /// Precomputed per-function category for [`Module::usage`].
@@ -710,16 +714,23 @@ pub(super) fn effect(f: &Func) -> Effect {
 
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
-    pub(crate) fn optimise(&mut self, passes: u32) {
+    #[cfg(test)]
+    fn optimise(&mut self, passes: u32) {
+        self.optimise_shader(passes, false, false);
+    }
+
+    /// Run the selected passes, then the optional D2 memory optimizations
+    /// before the final removal of dead instructions and declarations.
+    pub(crate) fn optimise_shader(&mut self, passes: u32, mesh: bool, d2: bool) {
         let branches = AmdBranches::for_host(
             crate::emit::amd_branches(),
             crate::emit::host_is_amd(),
             crate::emit::by_hash::current_hash(),
         );
-        self.optimise_with_branches(passes, branches);
+        self.optimise_with_branches(passes, branches, mesh, d2);
     }
 
-    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches) {
+    fn optimise_with_branches(&mut self, passes: u32, branches: AmdBranches, mesh: bool, d2: bool) {
         let mut ped_search = branches.ped_search && passes & FACTS != 0;
         let plain_branches = branches.plain_branches && passes & FOLD != 0;
         if passes & (MODULE & !DEAD & !WIDE) != 0 {
@@ -825,6 +836,16 @@ impl Module {
         }
         if passes & (LOADS | DEAD) == (LOADS | DEAD) {
             self.narrow_raw_loads();
+        }
+        if d2 && passes & LOADS != 0 {
+            // Segment at the original barriers, even redundant ones.
+            let widened = self.deschoist_merge_srv_loads();
+            let pruned = mesh && self.pass_barrier();
+            if widened || pruned {
+                if pruned && passes & DEAD == 0 {
+                    self.drop_unused_functions();
+                }
+            }
         }
         if passes & DEAD != 0 {
             self.drop_dead();
@@ -4968,18 +4989,20 @@ impl Module {
         let Op::Call(f, args) = &self.insts[i as usize].op else {
             return None;
         };
-        if !raw_buf_load_fn[*f as usize] || args.len() != 6 {
+        if !raw_buf_load_fn[*f as usize] {
             return None;
         }
-        if self.int_k(args[0]) != Some((32, 139)) {
+        let mask = self.raw_load_mask(args)?;
+        Some(((*f, args[1], args[2], args[3]), mask))
+    }
+
+    fn raw_load_mask(&self, args: &[V]) -> Option<u8> {
+        if args.len() != 6 || self.int_k(args[0]) != Some((32, 139)) {
             return None;
         }
         let (_, m) = self.int_k(args[4])?;
-        let m = m as u8;
-        if m == 0 || m > 15 {
-            return None;
-        }
-        Some(((*f, args[1], args[2], args[3]), m))
+        let mask = u8::try_from(m).ok()?;
+        (1..=15).contains(&mask).then_some(mask)
     }
 
     /// One walk over the dominator tree. Returns whether anything changed.
@@ -5402,13 +5425,102 @@ impl Module {
         }
     }
 
-    /// Classifies handles provably safe from straddling for same-BB scalar
-    /// `rawBufferLoad.i32(mask=1)` coalescing.
+    /// Whether `h` is a handle of a view the program cannot write through
+    /// (a shader resource or constant buffer view), and not one of the
+    /// title's memory ([`SLOT_MEMORY`]).
+    fn read_only_handle(&self, h: V) -> bool {
+        let V::Inst(id) = h else { return false };
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        let field = |c: V, n: usize| match c {
+            V::Const(c) => match &self.consts[c as usize].1 {
+                Const::Aggregate(fields) => {
+                    fields.get(n).and_then(|&x| self.int_k(V::Const(x))).map(|(_, x)| x)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        match self.funcs[*f as usize].name.as_str() {
+            // Resource properties: the kind in bits 0-7 (1-13: textures,
+            // buffers, constant buffers), bits 12-14 a view written through.
+            "dx.op.annotateHandle" => {
+                let (Some(&inner), Some(&props)) = (args.get(1), args.get(2)) else {
+                    return false;
+                };
+                if !field(props, 0).is_some_and(|k| k & 0x7000 == 0 && (1..=13).contains(&(k & 0xff)))
+                {
+                    return false;
+                }
+                match inner {
+                    V::Inst(i) if matches!(&self.insts[i as usize].op, Op::Call(g, _)
+                        if self.funcs[*g as usize].name == "dx.op.createHandleFromBinding") =>
+                    {
+                        self.read_only_handle(inner)
+                    }
+                    // Reject heap handles (`createHandleFromHeap`) and other dynamic
+                    // sources conservatively: a heap SRV can alias a writable UAV.
+                    _ => false,
+                }
+            }
+            // The binding: (first, last, space, class), class 0 an SRV and 2
+            // a CBV.
+            "dx.op.createHandleFromBinding" => {
+                let Some(&bind) = args.get(1) else { return false };
+                let memory = u64::from(SLOT_MEMORY);
+                matches!(field(bind, 3), Some(0 | 2))
+                    && !(field(bind, 2) == Some(u64::from(ROOT_CBV_SPACE))
+                        && field(bind, 0).is_some_and(|first| first <= memory)
+                        && field(bind, 1).is_some_and(|last| memory <= last))
+            }
+            _ => false,
+        }
+    }
+
+    fn root_srv_slot(&self, made: &[V]) -> Option<u64> {
+        self.binding_slot(made, ROOT_CBV_SPACE, 0)
+    }
+
+    fn binding_slot(&self, made: &[V], space: u32, class: u64) -> Option<u64> {
+        let V::Const(bind) = *made.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        if field(2)? != u64::from(space) || field(3)? != class {
+            return None;
+        }
+        field(0)
+    }
+
+    fn raw_table_slot(&self, i: u32, ff: &FixedFuncs) -> Option<u64> {
+        let Op::Call(f, a) = &self.insts[i as usize].op else { return None };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.i32" || a.len() != 6
+            || self.coalesce_handle_kind(a[1], ff, None, true) != Some(CoalesceHandle::HostTable)
+        {
+            return None;
+        }
+        let V::Inst(ann) = a[1] else { return None };
+        let Op::Call(_, args) = &self.insts[ann as usize].op else { return None };
+        let V::Inst(binding) = args[1] else { return None };
+        let Op::Call(_, made) = &self.insts[binding as usize].op else { return None };
+        self.root_srv_slot(made)
+    }
+
+    /// Classifies raw SRV handles by the bounds within which a widened
+    /// read cannot straddle a table or view boundary.
     fn coalesce_handle_kind(
         &self,
         h: V,
         ff: &FixedFuncs,
         heap_fn: Option<u32>,
+        require_raw_binding: bool,
     ) -> Option<CoalesceHandle> {
         let call = |v: V, expected_fn: Option<u32>| -> Option<&[V]> {
             let target = expected_fn?;
@@ -5420,21 +5532,26 @@ impl Module {
         };
         let annotated = call(h, ff.annotate)?;
         let raw_h = *annotated.get(1)?;
-        if let Some(made) = call(raw_h, ff.binding) {
-            let V::Const(bind) = *made.get(1)? else {
+        let binding = call(raw_h, ff.binding);
+        // The scalar pass trusts the fixed table binding. D2 also needs
+        // the raw SRV annotation there because it can move a read past stores.
+        if binding.is_none() || require_raw_binding {
+            let V::Const(props) = *annotated.get(2)? else {
                 return None;
             };
-            let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
                 return None;
             };
-            let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
-                Const::Int(x) => Some(x as u64 & 0xffff_ffff),
-                _ => None,
+            let props0 = match self.consts[*fields.first()? as usize].1 {
+                Const::Int(x) => x as u64 & 0xffff_ffff,
+                _ => return None,
             };
-            if field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0 {
+            if props0 != 11 {
                 return None;
             }
-            let slot = field(0)?;
+        }
+        if let Some(made) = binding {
+            let slot = self.root_srv_slot(made)?;
             if slot == u64::from(SLOT_TABLES)
                 || slot == u64::from(SLOT_SHIFTS)
                 || slot == u64::from(SLOT_STRIDES)
@@ -5447,21 +5564,8 @@ impl Module {
             return None;
         }
         if let Some(made) = call(raw_h, heap_fn) {
-            // Must be view heap (`sampler == false`) and raw SRV (`props0 == 11`, not UAV).
+            // Only the view heap, never a sampler.
             if self.int_k(*made.get(2)?) != Some((1, 0)) {
-                return None;
-            }
-            let V::Const(props) = *annotated.get(2)? else {
-                return None;
-            };
-            let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
-                return None;
-            };
-            let props0 = match self.consts[*fields.first()? as usize].1 {
-                Const::Int(x) => x as u64 & 0xffff_ffff,
-                _ => return None,
-            };
-            if props0 != 11 {
                 return None;
             }
             let heap_slot = u64::from(heap_view_slot());
@@ -5479,6 +5583,10 @@ impl Module {
             }
             if self.int_k(idx) == Some((32, heap_slot)) {
                 return Some(CoalesceHandle::AlignedGranule16);
+            }
+            // Only D2 supplies both the heap function and strict binding checks.
+            if require_raw_binding {
+                return Some(CoalesceHandle::DynamicView);
             }
         }
         None
@@ -5689,7 +5797,7 @@ impl Module {
                 {
                     continue;
                 }
-                let Some(kind) = self.coalesce_handle_kind(args[1], &ff, heap_fn) else {
+                let Some(kind) = self.coalesce_handle_kind(args[1], &ff, heap_fn, false) else {
                     continue;
                 };
                 let orig_align = self.int_k(args[5]).map_or(4, |(_, a)| a as u32);
@@ -11909,7 +12017,7 @@ mod pr3145_tests {
 
     fn check_ped_searches(passes: u32, inverted: bool) {
         let (mut m, heap_args) = ped_searches(inverted, true, false);
-        m.optimise_with_branches(passes, AmdBranches::for_shader(true, PED_VELOCITY));
+        m.optimise_with_branches(passes, AmdBranches::for_shader(true, PED_VELOCITY), false, false);
         let writes = ped_writes(&m);
         let [(1, first), (2, second)] = writes[..] else {
             panic!("expected only the loop and work stores [1, 2], got {writes:?}");
@@ -11956,7 +12064,7 @@ mod pr3145_tests {
             (ALL, true, PED_VELOCITY, true, true),
         ] {
             let (mut m, _) = ped_searches(false, repeat, bypass);
-            m.optimise_with_branches(passes, AmdBranches::for_shader(amd, hash));
+            m.optimise_with_branches(passes, AmdBranches::for_shader(amd, hash), false, false);
             let writes = ped_writes(&m);
             assert!(
                 matches!(writes[..], [(1, _), (2, _), (3, _)]),

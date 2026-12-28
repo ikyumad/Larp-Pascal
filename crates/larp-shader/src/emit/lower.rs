@@ -732,6 +732,7 @@ struct MeshAllocPlan {
 }
 
 struct Lower<'a> {
+    fast_buf_addr: bool,
     s: Shader,
     x: &'a Parts<'a>,
     mesh_emu: Option<MeshEmuState>,
@@ -824,6 +825,14 @@ struct Lower<'a> {
     /// used when `MESH_FAST_COMPACT` is active: `emit_indices_emu` stores the lane's final primitive
     /// word here and `LaneExit::End` compacts live triangles once per lane at wave reconvergence.
     mesh_compact_slot: Option<V>,
+    /// Multi-wave FastMesh workgroup-contiguous LDS compaction `(lds_base, wave_size, num_waves)`:
+    /// each workgroup reserves one contiguous slice in `fast_arena` via a single `InterlockedAdd`
+    /// instead of one per wave, preserving RDNA 1 NGG post-transform vertex cache locality across
+    /// waves of the same meshlet.
+    mesh_compact_lds: Option<(u32, u32, u32)>,
+    /// Shared epilogue block for `mesh_compact_lds` so every exit (including `abort_block`) hits
+    /// both workgroup barriers uniformly before returning.
+    mesh_compact_exit: Option<usize>,
     /// `v_mbcnt_lo_u32_b32(-1, 0)` result -> `every_lane`, so a chained
     /// `v_mbcnt_hi_u32_b32(-1, lo)` simplifies directly to `lane` when `lane < 64`.
     mbcnt_lo_all: HashMap<V, bool>,
@@ -5572,6 +5581,14 @@ pub fn host_nvidia() -> bool {
     HOST_NVIDIA.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether NVIDIA raw loads may share shifted addresses or clamp before adding
+/// (`LARP_FAST_BUF_ADDR`). Part of the translation: the shader cache and the warm
+/// manifest key on it.
+pub fn fast_buf_addr() -> bool {
+    static FAST: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_nvidia() && *FAST.get_or_init(|| larp_core::switch::on("LARP_FAST_BUF_ADDR"))
+}
+
 static PS_KEEP_WATERFALL_DEFAULT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -6417,6 +6434,7 @@ impl<'a> Lower<'a> {
         let mut mesh_emu = None;
         let mut vs = None;
         let mut mesh_alloc = None;
+        let mut mesh_compact_lds = None;
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             if super::mesh_emulation() || mesh_fast_translation() {
@@ -6548,6 +6566,35 @@ impl<'a> Lower<'a> {
                 s.lds_dwords = slot + 2;
             }
         }
+        // Workgroup-contiguous LDS compaction for multi-wave FastMesh CS: keeps all
+        // triangles of a meshlet contiguous in `fast_arena` (1 atomic per meshlet
+        // instead of 1 per wave), preserving RDNA 1 NGG vertex reuse across waves.
+        // On a wave32 host a console wave64 shader has `s.wave_size = None`; the
+        // epilogue runs on the host wave, so `w` falls back to the host wave size.
+        let host_wave = if host_uses_wave32() { 32 } else { 64 };
+        let w = s.wave_size.unwrap_or(host_wave);
+        if MESH_FAST_COMPACT.get()
+            && vs.is_none()
+            && let Some(me) = mesh_emu.as_ref()
+            && me.threads > w
+            && me.threads % w == 0
+        {
+            let num_waves = me.threads / w;
+            let has_body_barrier = p.blocks.iter().enumerate().any(|(b, blk)| {
+                !no_barrier.contains(&b) && blk.insts.iter().any(|i| i.name() == "s_barrier")
+            });
+            const MAX_CS_LDS_DWORDS: u32 = 8192;
+            if !has_body_barrier
+                && num_waves <= 16
+                && s.lds_dwords
+                    .checked_add(num_waves)
+                    .is_some_and(|n| n <= MAX_CS_LDS_DWORDS)
+            {
+                let base = s.lds_dwords;
+                s.lds_dwords += num_waves;
+                mesh_compact_lds = Some((base, w, num_waves));
+            }
+        }
         let vs_all = if vs.is_some() { all_lane_blocks(x.st) } else { None };
         let own_bits: super::own_bits::OwnBits = match &exchange {
             Some((_, false, _)) if !LOCAL_WAVES.get() => {
@@ -6586,6 +6633,7 @@ impl<'a> Lower<'a> {
         }
         let cur = s.entry;
         Lower {
+            fast_buf_addr: fast_buf_addr(),
             s,
             x,
             bad,
@@ -6657,6 +6705,8 @@ impl<'a> Lower<'a> {
             wave64_ballots: HashMap::new(),
             guard_depth: 0,
             mesh_compact_slot: None,
+            mesh_compact_lds,
+            mesh_compact_exit: None,
             halves,
             wave_base: None,
             flat: None,
@@ -7554,6 +7604,11 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
+        if let Some(exit_bb) = self.mesh_compact_exit {
+            self.cur = exit_bb;
+            self.emit_mesh_compact_lds_epilogue();
+            self.s.m.terminate(self.cur, Term::Ret);
+        }
         debug_assert!(self.mesh_alloc.is_none() || self.mesh_counts.is_some());
         if self.split_join_needed.get() {
             return Err(unsupported(0, LANE_MASK));
@@ -7573,6 +7628,12 @@ impl<'a> Lower<'a> {
             self.s.pair_lanes(MEETING_MODE).map_err(|w| unsupported(0, w))?;
         }
         let user_data = self.user_reads.values().copied().collect();
+        if host_nvidia() && super::shader_d2() {
+            self.s.m.table_offsets = self.user_reads.values()
+                .filter(|u| u.root == RootType::Table)
+                .map(|u| u.index)
+                .collect();
+        }
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
@@ -10796,10 +10857,22 @@ impl<'a> Lower<'a> {
         let align4 = self.s.m.i32(4);
         let (local_group, prim, corner, culled, group_base) = if MESH_VS_INDEXED.get() {
             // indexed: the vertex itself; no primitive or corner (the plan has no output that
-            // needs them), and culled primitives are degenerate in the index buffer
-            let mv = self.s.m.i32(max_vertices);
-            let local_group = self.s.m.bin(e, Bin::UDiv, vid, mv);
-            let v = self.s.m.bin(e, Bin::URem, vid, mv);
+            // needs them), and culled primitives are degenerate in the index buffer.
+            // Indices are packed with power-of-two stride `max_vertices.next_power_of_two()`
+            // (<= 256, max ID <= 0x00FF_FFFF) so RDNA 1 decodes `(local_group, v)` in
+            // 1-cycle shift + mask instead of software UDiv/URem.
+            let stride = max_vertices.next_power_of_two();
+            let shift = stride.trailing_zeros();
+            let (local_group, v) = if shift == 0 {
+                (vid, k0)
+            } else {
+                let sh = self.s.m.i32(shift);
+                let mask = self.s.m.i32(stride - 1);
+                (
+                    self.s.m.bin(e, Bin::LShr, vid, sh),
+                    self.s.m.bin(e, Bin::And, vid, mask),
+                )
+            };
             self.flat = Some(v);
             let group_base = self.s.m.bin(e, Bin::Mul, local_group, gb);
             (local_group, k0, k0, self.s.m.bool(false), group_base)
@@ -10950,8 +11023,13 @@ impl<'a> Lower<'a> {
     fn mesh_ib_first_vertex(&mut self) -> V {
         let local_group = self.mesh_emu_vals().local_group;
         let mv = self.mesh_emu.as_ref().expect("mesh emu").max_vertices;
-        let mv = self.s.m.i32(mv);
-        self.s.m.bin(self.cur, Bin::Mul, local_group, mv)
+        let shift = mv.next_power_of_two().trailing_zeros();
+        if shift == 0 {
+            local_group
+        } else {
+            let sh = self.s.m.i32(shift);
+            self.s.m.bin(self.cur, Bin::Shl, local_group, sh)
+        }
     }
 
     /// The mesh vertex mode's index buffer (`u1` in `MESH_EMU_SPACE`): the triangle of primitive
@@ -14783,7 +14861,7 @@ impl<'a> Lower<'a> {
     /// Loads `count` consecutive dwords from raw buffer `h` starting at byte
     /// `addr` (with optional bounded view `shift` or root `direct_shift <= 15`),
     /// chunking into up to 4-dword (`mask = 15`, 128-bit) `rawBufferLoad.i32`
-    /// calls with 1 `shifted_bounded()` wrap check per chunk.
+    /// calls. A shared shifted base needs a proof for the last chunk too.
     fn raw_buffer_load_dwords(
         &mut self,
         h: V,
@@ -14793,24 +14871,58 @@ impl<'a> Lower<'a> {
         count: u32,
     ) -> Vec<V> {
         let b = self.cur;
+        let direct = shift.is_none() && direct_shift.is_some();
+        let last_max = if count > 4 || direct {
+            count
+                .checked_sub(1)
+                .and_then(|n| (n / 4).checked_mul(16))
+                .and_then(|last| self.s.m.known_u32_max(addr, 12).checked_add(last))
+        } else {
+            None
+        };
+        let shared = if self.fast_buf_addr
+            && let Some((bias, max)) = shift
+            && last_max
+                .and_then(|last| last.checked_add(max))
+                .is_some_and(|end| end <= 0x7fff_ffc0)
+        {
+            Some(self.s.m.bin(b, Bin::Add, addr, bias))
+        } else {
+            None
+        };
+        let addr = shared.unwrap_or(addr);
+        // Only the fast path pre-clamps. Default DXIL preserves wrapping chunk offsets.
+        // A direct bias applies even to the first chunk. SMEM loads at most
+        // 16 dwords, so a clamped base has room for 48 bytes plus that bias.
+        // A table shift has its own overflow check in raw_load_address.
+        let bias_max = if direct { 15 } else { 0 };
+        let bounded = if self.fast_buf_addr
+            && (count > 4 || direct)
+            && last_max.and_then(|last| last.checked_add(bias_max)).is_none()
+        {
+            let cap = self.s.m.i32(0x7fff_ffc0);
+            self.s.op(b, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[addr, cap])
+        } else {
+            addr
+        };
         let mut out = Vec::with_capacity(count as usize);
         let mut k = 0u32;
         while k < count {
             let n = (count - k).min(4);
             let a = if k == 0 {
-                addr
+                if direct { bounded } else { addr }
             } else {
                 let off = self.s.m.i32(4 * k);
-                self.s.m.bin(b, Bin::Add, addr, off)
+                self.s.m.bin(b, Bin::Add, bounded, off)
             };
-            let off_max = self.s.m.known_u32_max(a, 12);
             let (a, proven) = match (shift, direct_shift) {
-                (Some((shift, shift_max)), _) => (
-                    self.shifted_bounded(a, shift, shift_max),
-                    off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max),
-                ),
-                (None, Some(bias)) => (self.s.m.bin(b, Bin::Add, a, bias), off_max <= 0x7fff_ffb0),
-                (None, None) => (a, off_max <= 0x7fff_ffc0),
+                _ if shared.is_some() => (a, true),
+                (Some((shift, shift_max)), _) => self.raw_load_address(a, shift, shift_max),
+                (None, Some(bias)) => {
+                    let proven = self.s.m.known_u32_max(a, 12) <= 0x7fff_ffb0;
+                    (self.s.m.bin(b, Bin::Add, a, bias), proven)
+                }
+                (None, None) => (a, self.s.m.known_u32_max(a, 12) <= 0x7fff_ffc0),
             };
             let mask = (1u8 << n) - 1;
             let r = self.s.raw_buffer_load_i32(b, h, a, mask, 4, proven);
@@ -15185,17 +15297,43 @@ impl<'a> Lower<'a> {
         self.s.m.extract(c, r, 0)
     }
 
+    /// Final byte address for a raw load, with no further offset arithmetic.
+    /// For shift <= cap < 2^31, any wrapping off exceeds cap, so the old
+    /// fallback min(off, cap) is cap too. Moving the clamp before the add
+    /// gives min(off, cap - shift) + shift without ever wrapping.
+    fn raw_load_address(&mut self, off: V, shift: V, shift_max: u32) -> (V, bool) {
+        const CAP: u32 = 0x7fff_ffc0;
+        let c = self.cur;
+        let max = self.s.m.known_u32_max(off, 12);
+        if !self.fast_buf_addr {
+            return (self.shifted_bounded(off, shift, shift_max), max <= CAP.saturating_sub(shift_max));
+        }
+        if let Some(sum) = max.checked_add(shift_max) {
+            return (self.s.m.bin(c, Bin::Add, off, shift), sum <= CAP);
+        }
+        if shift_max <= CAP {
+            let cap = self.s.m.i32(CAP);
+            let room = self.s.m.bin(c, Bin::Sub, cap, shift);
+            let i32t = self.s.t.i32;
+            let bounded = self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[off, room]);
+            return (self.s.m.bin(c, Bin::Add, bounded, shift), true);
+        }
+        (self.shifted_guarded(off, shift), false)
+    }
+
     /// The byte offset `off` through a raw view that begins `shift` bytes
     /// early (bounded by `shift_max`), in the current block: `off + shift`, or
     /// `off` itself where the sum passes 2^32.
     fn shifted_bounded(&mut self, off: V, shift: V, shift_max: u32) -> V {
+        if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
+            return self.s.m.bin(self.cur, Bin::Add, off, shift);
+        }
+        self.shifted_guarded(off, shift)
+    }
+
+    fn shifted_guarded(&mut self, off: V, shift: V) -> V {
         let c = self.cur;
         let biased = self.s.m.bin(c, Bin::Add, off, shift);
-        // `off <= u32::MAX - shift_max` guarantees `off + shift <= u32::MAX`
-        // (cannot wrap 32 bits).
-        if self.s.m.known_u32_max(off, 12) <= u32::MAX - shift_max {
-            return biased;
-        }
         let wrapped = self.s.m.cmp(c, pred::IULT, biased, shift);
         self.s.m.select(c, wrapped, off, biased)
     }
@@ -19741,9 +19879,13 @@ impl<'a> Lower<'a> {
         let mut raw_in_bounds = false;
         if (!typed || format.is_some()) && index.is_none() {
             if let Some((shift, shift_max)) = self.view_shift_bounded(src, !uav)? {
-                let off_max = self.s.m.known_u32_max(off, 12);
-                raw_in_bounds = off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max);
-                off = self.shifted_bounded(off, shift, shift_max);
+                if !typed && narrow.is_none() && !store && atomic.is_none() && !d16 {
+                    (off, raw_in_bounds) = self.raw_load_address(off, shift, shift_max);
+                } else {
+                    let off_max = self.s.m.known_u32_max(off, 12);
+                    raw_in_bounds = off_max <= 0x7fff_ffc0u32.saturating_sub(shift_max);
+                    off = self.shifted_bounded(off, shift, shift_max);
+                }
             } else if let Some(bias) = root_bias {
                 let off_max = self.s.m.known_u32_max(off, 12);
                 raw_in_bounds = off_max <= 0x7fff_ffb0;
@@ -20528,13 +20670,7 @@ impl<'a> Lower<'a> {
         if MESH_INDEX_ONLY.get() {
             if MESH_FAST_COMPACT.get() {
                 let c = self.cur;
-                let eq01 = self.s.m.cmp(c, pred::EQ, corners[0], corners[1]);
-                let eq12 = self.s.m.cmp(c, pred::EQ, corners[1], corners[2]);
-                let eq20 = self.s.m.cmp(c, pred::EQ, corners[2], corners[0]);
-                let degen = self.s.m.bin(c, Bin::Or, eq01, eq12);
-                let degen = self.s.m.bin(c, Bin::Or, degen, eq20);
-                let dead = self.s.m.bin(c, Bin::Or, culled, degen);
-                let final_word = self.s.m.select(c, dead, cull_word, x);
+                let final_word = self.s.m.select(c, culled, cull_word, x);
                 let slot = self.mesh_compact_slot.expect("mesh compact slot");
                 self.s.m.store(c, slot, final_word);
             } else {
@@ -20627,6 +20763,152 @@ impl<'a> Lower<'a> {
             &[arena, store_addr, undef_i, tri[0], tri[1], tri[2], undef_i, mask3, k4],
         );
         self.cur = join_bb;
+        self.s.flags |= flags::WAVE_OPS;
+        self.end_guarded(live_at, &[]);
+    }
+
+    fn mesh_compact_exit_block(&mut self) -> usize {
+        if let Some(bb) = self.mesh_compact_exit {
+            return bb;
+        }
+        let bb = self.s.m.new_block();
+        self.mesh_compact_exit = Some(bb);
+        bb
+    }
+
+    /// Workgroup-contiguous LDS compaction epilogue for multi-wave FastMesh compute shaders:
+    /// each wave stores its live triangle count (`WaveAllBitCount`) into LDS, thread 0 sums the
+    /// `W` waves and performs ONE single `InterlockedAdd` on `u1+0` for the entire meshlet, then
+    /// every live lane writes its triangle contiguously into `fast_arena` (`u0`).
+    fn emit_mesh_compact_lds_epilogue(&mut self) {
+        let Some(slot) = self.mesh_compact_slot else {
+            return;
+        };
+        let Some((lds_base, wave_size, num_waves)) = self.mesh_compact_lds else {
+            self.emit_mesh_compact_epilogue();
+            return;
+        };
+        let c = self.cur;
+        let i32t = self.s.t.i32;
+        let void = self.s.t.void;
+        let zero = self.s.m.i32(0);
+        let three = self.s.m.i32(3);
+        let packed = self.s.m.load(c, slot);
+        let live = self.s.m.cmp(c, pred::SGE, packed, zero);
+
+        // Evaluated uniformly across all lanes in the wave (before live guard).
+        let lane_off = self.s.op(c, "wavePrefixOp", Attr::NoUnwind, i32t, 136, &[live]);
+        let wave_tris = self.s.op(c, "waveAllOp", Attr::NoUnwind, i32t, 135, &[live]);
+
+        let flat = self.mesh_thread();
+        let w_shift = self.s.m.i32(wave_size.trailing_zeros());
+        let w_mask = self.s.m.i32(wave_size - 1);
+        let wave_id = self.s.m.bin(c, Bin::LShr, flat, w_shift);
+        let lane_in_wave = self.s.m.bin(c, Bin::And, flat, w_mask);
+        let is_wave_lead = self.s.m.cmp(c, pred::EQ, lane_in_wave, zero);
+
+        let lds = self.s.lds();
+        let base_v = self.s.m.i32(lds_base);
+        let my_lds_idx = self.s.m.bin(c, Bin::Add, base_v, wave_id);
+
+        // Step A: each wave's lane 0 writes its live triangle count to LDS[base + wave_id].
+        let store_bb = self.s.m.new_block();
+        let sync1_bb = self.s.m.new_block();
+        self.s.m.terminate(c, Term::CondBr(is_wave_lead, store_bb, sync1_bb));
+        let my_store_ptr = self.s.m.element(store_bb, lds, my_lds_idx);
+        self.s.m.store(store_bb, my_store_ptr, wave_tris);
+        self.s.m.terminate(store_bb, Term::Br(sync1_bb));
+
+        // Barrier 1: wait for all waves in the meshlet to publish their triangle counts.
+        let mode = self.s.m.i32(MEETING_MODE);
+        self.s.op(sync1_bb, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+
+        // Step B: thread 0 computes prefix offsets over the W waves, executes ONE atomic add
+        // on `u1+0` for the whole meshlet, and writes each wave's starting index back to LDS.
+        let is_t0 = self.s.m.cmp(sync1_bb, pred::EQ, flat, zero);
+        let t0_bb = self.s.m.new_block();
+        let sync2_bb = self.s.m.new_block();
+        self.s.m.terminate(sync1_bb, Term::CondBr(is_t0, t0_bb, sync2_bb));
+
+        let mut prefixes = Vec::with_capacity(num_waves as usize);
+        let mut total_tris = zero;
+        for wi in 0..num_waves {
+            let idx_v = self.s.m.i32(lds_base + wi);
+            let p_w = self.s.m.element(t0_bb, lds, idx_v);
+            let cnt = self.s.m.load(t0_bb, p_w);
+            prefixes.push(total_tris);
+            total_tris = if wi == 0 {
+                cnt
+            } else {
+                self.s.m.bin(t0_bb, Bin::Add, total_tris, cnt)
+            };
+        }
+
+        let has_any = self.s.m.cmp(t0_bb, pred::IUGT, total_tris, zero);
+        let t0_atomic_bb = self.s.m.new_block();
+        self.s.m.terminate(t0_bb, Term::CondBr(has_any, t0_atomic_bb, sync2_bb));
+
+        let arena = self.s.emu_uav_handle();
+        let hdr = self.s.emu_uav1_handle();
+        let undef_i = self.s.m.undef(i32t);
+        let group_indices = self.s.m.bin(t0_atomic_bb, Bin::Mul, total_tris, three);
+        let old_idx = self.s.op(
+            t0_atomic_bb,
+            "atomicBinOp.i32",
+            Attr::NoUnwind,
+            i32t,
+            78,
+            &[hdr, zero, zero, undef_i, undef_i, group_indices],
+        );
+        let k8 = self.s.m.i32(8);
+        let start_ret = self.s.raw_buffer_load_i32(t0_atomic_bb, hdr, k8, 1, 4, true);
+        let start_idx = self.s.m.extract(t0_atomic_bb, start_ret, 0);
+        let group_base = self.s.m.bin(t0_atomic_bb, Bin::Add, start_idx, old_idx);
+        for (wi, &pref) in prefixes.iter().enumerate() {
+            let w_base = if wi == 0 {
+                group_base
+            } else {
+                let w_off = self.s.m.bin(t0_atomic_bb, Bin::Mul, pref, three);
+                self.s.m.bin(t0_atomic_bb, Bin::Add, group_base, w_off)
+            };
+            let idx_v = self.s.m.i32(lds_base + wi as u32);
+            let p_w = self.s.m.element(t0_atomic_bb, lds, idx_v);
+            self.s.m.store(t0_atomic_bb, p_w, w_base);
+        }
+        self.s.m.terminate(t0_atomic_bb, Term::Br(sync2_bb));
+
+        // Barrier 2: wait for thread 0 to publish per-wave base offsets.
+        self.s.op(sync2_bb, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+
+        // Step C: live lanes scatter triangles contiguously into `fast_arena` (`u0`).
+        self.cur = sync2_bb;
+        let live_at = self.begin_guarded(Some(live));
+        let first = self.mesh_ib_first_vertex();
+        let lc = self.cur;
+        let my_read_ptr = self.s.m.element(lc, lds, my_lds_idx);
+        let wave_base = self.s.m.load(lc, my_read_ptr);
+        let lane_idx = self.s.m.bin(lc, Bin::Mul, lane_off, three);
+        let dst_idx = self.s.m.bin(lc, Bin::Add, wave_base, lane_idx);
+        let k2 = self.s.m.i32(2);
+        let store_addr = self.s.m.bin(lc, Bin::Shl, dst_idx, k2);
+        let mask = self.s.m.i32(super::corner_index_mask());
+        let mut tri = [first; 3];
+        for (k, out) in tri.iter_mut().enumerate() {
+            let shift = self.s.m.i32(10 * k as u32);
+            let i = self.s.m.bin(lc, Bin::LShr, packed, shift);
+            let i = self.s.m.bin(lc, Bin::And, i, mask);
+            *out = self.s.m.bin(lc, Bin::Add, first, i);
+        }
+        let k4 = self.s.m.i32(4);
+        let mask3 = self.s.m.i8(0b111);
+        self.s.op(
+            lc,
+            "rawBufferStore.i32",
+            Attr::NoUnwind,
+            void,
+            140,
+            &[arena, store_addr, undef_i, tri[0], tri[1], tri[2], undef_i, mask3, k4],
+        );
         self.s.flags |= flags::WAVE_OPS;
         self.end_guarded(live_at, &[]);
     }
@@ -20970,10 +21252,14 @@ impl<'a> Lower<'a> {
                     self.s
                         .op(self.cur, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
                 }
-                if self.mesh_compact_slot.is_some() {
-                    self.emit_mesh_compact_epilogue();
+                if self.mesh_compact_lds.is_some() {
+                    Term::Br(self.mesh_compact_exit_block())
+                } else {
+                    if self.mesh_compact_slot.is_some() {
+                        self.emit_mesh_compact_epilogue();
+                    }
+                    Term::Ret
                 }
-                Term::Ret
             }
             LaneExit::Indirect => return Err(unsupported(offset, "an indirect jump")),
         };
@@ -21109,7 +21395,12 @@ impl<'a> Lower<'a> {
             self.s
                 .op(a, "discard", Attr::NoUnwind, self.s.t.void, 82, &[t]);
         }
-        self.s.m.terminate(a, Term::Ret);
+        if self.mesh_compact_lds.is_some() {
+            let exit = self.mesh_compact_exit_block();
+            self.s.m.terminate(a, Term::Br(exit));
+        } else {
+            self.s.m.terminate(a, Term::Ret);
+        }
         self.abort = Some(a);
         a
     }
@@ -21909,6 +22200,31 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32]) -> super::Lowered {
+        lower_image_cs_with(&[], load, body)
+    }
+
+    fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32]) -> super::Lowered {
+        let native = image_program(&[prelude, &image, body].concat());
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let stage_io = io::raise(&p, &native).expect("io::raise");
+        super::lower(&super::Parts {
+            native: &native,
+            p: &p,
+            st: &st,
+            io: &stage_io,
+            res: &res,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            prims: Vec::new(),
+            mesh_stride: 0,
+        })
+        .expect("lower")
+    }
+
+    fn image_program(body: &[u32]) -> NativeProgram {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -21918,12 +22234,11 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
 
-        let native = NativeProgram {
+        NativeProgram {
             stage: HwStage::Cs,
             wave64: false,
             vgprs: 8,
@@ -21980,24 +22295,121 @@ mod int_image_load_tests {
                 threads: [1, 1, 1],
             }),
             code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
-        };
-        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
-        let st = structure::structure(&p).expect("structure");
-        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
-            .expect("resource::track");
-        let stage_io = io::raise(&p, &native).expect("io::raise");
-        super::lower(&super::Parts {
+        }
+    }
+
+    fn with_compute_lower(f: impl FnOnce(&mut super::Lower<'_>)) {
+        let native = image_program(&[]);
+        let p = ir::build(&native.code, native.wave64, native.vgprs).unwrap();
+        let st = structure::structure(&p).unwrap();
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st)).unwrap();
+        let stage_io = io::raise(&p, &native).unwrap();
+        let parts = super::Parts {
             native: &native,
             p: &p,
             st: &st,
             io: &stage_io,
             res: &res,
-            inputs: Vec::new(),
-            outputs: Vec::new(),
-            prims: Vec::new(),
+            inputs: vec![],
+            outputs: vec![],
+            prims: vec![],
             mesh_stride: 0,
-        })
-        .expect("lower")
+        };
+        let fixed = super::Fixed::new(&parts);
+        let bad = Default::default();
+        let empty = Default::default();
+        let mut l = super::Lower::new(&parts, &fixed, &bad, &empty, &empty, &empty);
+        l.cur = l.s.entry;
+        f(&mut l);
+    }
+
+    #[test]
+    fn fast_buffer_addresses_keep_clamped_loads_out_of_the_view_prefix() {
+        use crate::emit::bitcode::{Bin, Module, Op, V, pred};
+
+        // Evaluate the emitted byte address including the final rawBufferLoad
+        // clamp. An unknown input forces the runtime overflow path.
+        fn eval(m: &Module, v: V, input: V, off: u32) -> u32 {
+            if v == input {
+                return off;
+            }
+            if let Some((_, k)) = m.int_k(v) {
+                return k as u32;
+            }
+            let V::Inst(i) = v else { panic!("unexpected address operand {v:?}") };
+            let get = |x| eval(m, x, input, off);
+            match m.inst_op(i) {
+                Op::Bin(Bin::Add, a, b) => get(*a).wrapping_add(get(*b)),
+                Op::Bin(Bin::Sub, a, b) => get(*a).wrapping_sub(get(*b)),
+                Op::Cmp(pred::IULT, a, b) => u32::from(get(*a) < get(*b)),
+                Op::Select(c, a, b) => get(if get(*c) != 0 { *a } else { *b }),
+                Op::Call(f, args)
+                    if m.func_name(*f) == "dx.op.binary.i32"
+                        && m.int_k(args[0]) == Some((32, 40)) =>
+                {
+                    get(args[1]).min(get(args[2]))
+                }
+                op => panic!("unexpected address operation {op:?}"),
+            }
+        }
+
+        const CAP: u32 = 0x7fff_ffc0;
+        for fast in [false, true] {
+            with_compute_lower(|l| {
+                l.fast_buf_addr = fast;
+                let input = l.s.m.undef(l.s.t.i32);
+                let handle = l.s.m.undef(l.s.t.handle);
+                let shift = l.s.m.i32(16);
+                let bias = l.s.m.i32(4);
+                for (base, count, direct) in [
+                    (None, 4, false), (None, 8, false), (None, 16, false),
+                    (Some(CAP - 24), 8, false), (Some(32), 8, false),
+                    (None, 4, true), (None, 8, true), (None, 16, true),
+                ] {
+                    let addr = base.map_or(input, |k| l.s.m.i32(k));
+                    let start = l.s.m.block_body(l.cur).len();
+                    let table = (!direct).then_some((shift, 16));
+                    l.raw_buffer_load_dwords(handle, addr, table, direct.then_some(bias), count);
+                    let m = &l.s.m;
+                    let calls = &m.block_body(l.cur)[start..];
+                    let loads: Vec<_> = calls.iter().filter_map(|&i| match m.inst_op(i) {
+                        Op::Call(f, args) if m.func_name(*f) == "dx.op.rawBufferLoad.i32" => {
+                            Some(args[2])
+                        }
+                        _ => None,
+                    }).collect();
+                    assert_eq!(loads.len(), (count / 4) as usize);
+                    if let Some(base) = base {
+                        // Only the small case can reuse the first chunk's shifted address.
+                        let V::Inst(last) = loads[1] else { panic!("missing second address") };
+                        let shared = matches!(m.inst_op(last), Op::Bin(Bin::Add, a, _) if *a == loads[0]);
+                        assert_eq!(shared, fast && base == 32);
+                        let got = loads.iter().map(|&v| eval(m, v, input, base)).collect::<Vec<_>>();
+                        assert_eq!(got, [base + 16, (base + 32).min(CAP)]);
+                    } else {
+                        if !direct {
+                            let guarded = calls.iter().any(|&i| matches!(m.inst_op(i), Op::Select(..)));
+                            assert_eq!(guarded, !fast);
+                        }
+                        let delta = if direct { 4 } else { 16 };
+                        for off in [0, CAP - 20, CAP - 16, CAP - 12, CAP - 4, CAP, 0xffff_fff0, 0xffff_fffc, u32::MAX] {
+                            for (chunk, &address) in loads.iter().enumerate() {
+                                let chunk_offset = 16 * chunk as u32;
+                                let expected = if fast {
+                                    off.saturating_add(chunk_offset).saturating_add(delta)
+                                } else {
+                                    // Default DXIL guards only the table shift against overflow.
+                                    let a = off.wrapping_add(chunk_offset);
+                                    if direct { a.wrapping_add(delta) } else { a.checked_add(delta).unwrap_or(a) }
+                                }.min(CAP);
+                                assert_eq!(eval(m, address, input, off), expected,
+                                    "fast={fast}, off={off:#x}, shift={delta}, chunk={chunk}");
+                            }
+                        }
+                    }
+                }
+            });
+        }
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero

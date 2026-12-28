@@ -10,6 +10,9 @@ thread_local! {
     /// `(sampler, nonuniform)` of each view-heap handle made on this thread
     /// ([`Shader::heap_handle`]), for tests.
     pub(crate) static HEAP_HANDLES: std::cell::RefCell<Vec<(bool, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// [`Module::listing`] of the last module finished on this thread, after
+    /// its clean-up, for tests.
+    pub(crate) static LISTING: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Where the shader reads its user data: `b0` in this space.
@@ -111,6 +114,12 @@ pub const CONSTANTS_IN_HEAP: u32 = 1 << 31;
 /// bytes reads what lies after them in the title's memory. At no entry of
 /// [`super::HostShader::slot_views`].
 pub const BYTES_IN_HEAP: u32 = CONSTANTS_IN_HEAP;
+
+/// The bit of a buffer view's dword in a table's list ([`SLOT_TABLES`])
+/// that says the view's bytes lie in the heap view at the byte position
+/// its low 26 bits name, in units of 4 bytes ([`BYTES_IN_HEAP`]'s form
+/// for a view with a byte offset instead of a 16-byte one).
+pub const BYTES_PLACE: u32 = 0x3000_0000;
 
 /// The most bytes the view at [`heap_view_slot`] may show: a list's dword
 /// names an offset in 28 bits of 16 bytes ([`CONSTANTS_IN_HEAP`]), and the
@@ -1081,7 +1090,7 @@ impl Shader {
         self.m.set_allow_fmad_contract(fast_fp);
         let passes = super::shader_opt() & super::bitcode::opt::MODULE;
         if passes != 0 {
-            self.m.optimise(passes);
+            self.m.optimise_shader(passes, self.mesh.is_some(), super::shader_d2());
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::ROVS, used.rovs),
@@ -1106,6 +1115,8 @@ impl Shader {
         } else if self.m.usage().native_16bit {
             self.flags |= flags::NATIVE_16BIT_OPS;
         }
+        #[cfg(test)]
+        LISTING.with(|l| l.replace(self.m.listing()));
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {

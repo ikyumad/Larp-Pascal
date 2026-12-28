@@ -104,12 +104,24 @@ fn build() -> &'static [u8; 32] {
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
         for name in larp_shader::SWITCHES {
+            // Keyed by their resolved value below: `LARP_FAST_BUF_ADDR` is
+            // NVIDIA-only and `LARP_SHADER_D2` needs the LOADS pass, so an
+            // off word must not change the identity.
+            if matches!(*name, "LARP_FAST_BUF_ADDR" | "LARP_SHADER_D2") {
+                continue;
+            }
             hash.update(name.as_bytes());
             hash.update(b"=");
             if let Some(value) = std::env::var_os(name) {
                 hash.update(value.as_encoded_bytes());
             }
             hash.update(&[0]);
+        }
+        if larp_shader::emit::fast_buf_addr() {
+            hash.update(b"LARP_FAST_BUF_ADDR=1\0");
+        }
+        if larp_shader::emit::shader_d2() {
+            hash.update(b"LARP_SHADER_D2=1\0");
         }
         // And `LARP_NO_LIVE_QUADS` as it comes out on this host, an AMD card's default
         // included (the host device is made by now, as for the fences above): nothing when

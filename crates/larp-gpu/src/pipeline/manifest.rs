@@ -572,12 +572,27 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// ([`Parts::exe`]). Not `build`'s hash itself: that file is left as it is.
 /// An input added to `build` is to be added here.
 fn translation_settings() -> [u8; 32] {
-    translation_settings_for(larp_shader::emit::host_float_bits())
+    translation_settings_with(
+        larp_shader::emit::host_float_bits(),
+        larp_shader::emit::fast_buf_addr(),
+        larp_shader::emit::shader_d2(),
+    )
 }
 
 /// [`translation_settings`], with the host's float bits given so a test can
 /// prove they change the identity.
+#[cfg(test)]
 fn translation_settings_for(float_bits: u32) -> [u8; 32] {
+    translation_settings_with(
+        float_bits,
+        larp_shader::emit::fast_buf_addr(),
+        larp_shader::emit::shader_d2(),
+    )
+}
+
+/// [`translation_settings`], with the host's float bits and the round 39
+/// translator switches given so a test can prove each changes the identity.
+fn translation_settings_with(float_bits: u32, fast_buf_addr: bool, shader_d2: bool) -> [u8; 32] {
     let mut hash = blake3::Hasher::new();
     hash.update(&larp_shader::emit::loop_limit().to_le_bytes());
     // The view heap's limits follow from the host's regions, known once
@@ -625,6 +640,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
+        // Keyed by their resolved value below: `LARP_FAST_BUF_ADDR` is
+        // NVIDIA-only and `LARP_SHADER_D2` needs the LOADS pass, so an off
+        // word must not change the identity.
+        if matches!(*name, "LARP_FAST_BUF_ADDR" | "LARP_SHADER_D2") {
+            continue;
+        }
         hash.update(&(name.len() as u64).to_le_bytes());
         hash.update(name.as_bytes());
         match std::env::var_os(name) {
@@ -638,6 +659,12 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
                 hash.update(&[0]);
             }
         }
+    }
+    if fast_buf_addr {
+        hash.update(b"LARP_FAST_BUF_ADDR=1\0");
+    }
+    if shader_d2 {
+        hash.update(b"LARP_SHADER_D2=1\0");
     }
     *hash.finalize().as_bytes()
 }
@@ -710,6 +737,7 @@ fn blob_env(vars: impl Iterator<Item = (OsString, OsString)>) -> Vec<(Vec<u8>, V
     let mut env: Vec<_> = vars
         .filter(|(key, _)| {
             affects_blobs(key)
+                && !larp_shader::SWITCHES.iter().any(|&name| key.eq_ignore_ascii_case(name))
                 && !TRANSLATION_SETTINGS_ENV.iter().any(|&name| key.eq_ignore_ascii_case(name))
         })
         .map(|(key, value)| (key.as_encoded_bytes().to_vec(), value.as_encoded_bytes().to_vec()))
@@ -1003,6 +1031,39 @@ mod tests {
             assert!(RUNTIME_ONLY.contains(&key));
         }
         assert_ne!(with(Some(("LARP_RESOLUTION", "3840x2160"))), base);
+    }
+
+    /// The translator switches of Round 39: `LARP_FAST_BUF_ADDR` and
+    /// `LARP_SHADER_D2` change the translated code, so each keys the
+    /// translation identity by its resolved value; the raw spelling is not a
+    /// blob env entry, and an off word keeps the identity.
+    #[test]
+    fn the_round_39_translator_switches_key_the_translation() {
+        let base = translation_settings_with(0, false, false);
+        assert_eq!(base, translation_settings_with(0, false, false));
+        assert_ne!(base, translation_settings_with(0, true, false));
+        assert_ne!(base, translation_settings_with(0, false, true));
+        assert_ne!(
+            translation_settings_with(0, true, false),
+            translation_settings_with(0, false, true)
+        );
+        for key in ["LARP_FAST_BUF_ADDR", "LARP_SHADER_D2"] {
+            assert!(larp_shader::SWITCHES.contains(&key), "{key} is not a translator switch");
+            assert!(affects_blobs(OsStr::new(key)), "{key} is left out of the identity");
+            assert!(!RUNTIME_ONLY.contains(&key), "{key} is listed as runtime-only");
+            let env = blob_env([(OsString::from(key), OsString::from("1"))].into_iter());
+            assert!(env.is_empty(), "{key} is a raw blob env entry: {env:?}");
+        }
+        // The raw word does not change the identity: the resolved value does.
+        let with = |extra: Option<(&str, &str)>| {
+            let mut p = parts();
+            let vars = [("LARP_SHADER_REPLACE", "1")].into_iter().chain(extra);
+            p.env = blob_env(vars.map(|(k, v)| (OsString::from(k), OsString::from(v))));
+            p.identity()
+        };
+        let plain = with(None);
+        assert_eq!(with(Some(("LARP_FAST_BUF_ADDR", "1"))), plain);
+        assert_eq!(with(Some(("LARP_SHADER_D2", "1"))), plain);
     }
 
     /// No runtime knob, by name or prefix, leaves out of the identity a

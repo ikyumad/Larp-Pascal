@@ -129,7 +129,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use f16native::{F16Native, f16_native, f16_native_live, f16_native_setting};
 pub use sampler::StaticSampler;
-pub use lower::{bvh_fences_enabled, coherent_views_enabled, f16_hw_cvt_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, native_f16_enabled, packed_shifts_enabled, ps_keep_waterfall_enabled, rdna_float_bits, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_ps_keep_waterfall_default};
+pub use lower::{bvh_fences_enabled, coherent_views_enabled, f16_hw_cvt_enabled, fast_buf_addr, heap_first_lane_enabled, host_float_bits, host_is_amd, host_is_rdna2, host_nvidia, host_uses_wave32, native_f16_enabled, packed_shifts_enabled, ps_keep_waterfall_enabled, rdna_float_bits, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna2, set_ps_keep_waterfall_default};
 pub use mesh_emu::{INDIRECT_SLOT_MAP_FLAG, MeshEmu, MeshOutput, mesh_position_guard_enabled, unpack_vertex_shader};
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -341,6 +341,16 @@ pub fn shader_opt() -> u32 {
     } else {
         passes.radeon
     }
+}
+
+/// Whether the D2 memory optimisations run (`LARP_SHADER_D2`): wide raw SRV
+/// loads across the table's view shifts and mesh barrier pruning. Needs the
+/// [`bitcode::opt::LOADS`] pass. Part of the translation: the shader cache
+/// keys on it.
+pub fn shader_d2() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    shader_opt() & bitcode::opt::LOADS != 0
+        && *ENABLED.get_or_init(|| larp_core::switch::on("LARP_SHADER_D2"))
 }
 
 struct ShaderPasses {

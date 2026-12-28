@@ -74,6 +74,7 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/bitcode/loops.rs"),
         include_str!("emit/bitcode/opt.rs"),
         include_str!("emit/bitcode/opt/amd_branches.rs"),
+        include_str!("emit/bitcode/d2.rs"),
         include_str!("emit/by_hash.rs"),
         include_str!("emit/container.rs"),
         include_str!("emit/f16native.rs"),
@@ -137,6 +138,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_BVH_FENCES",
     "LARP_COHERENT_VIEWS",
     "LARP_DEFER_DISCARDS",
+    "LARP_FAST_BUF_ADDR",
     "LARP_HEAP_FIRST_LANE",
     "LARP_HOST_WAVE",
     "LARP_EMULATE_BARYCENTRICS",
@@ -163,6 +165,7 @@ pub const SWITCHES: &[&str] = &[
     "LARP_F16_NATIVE",
     "LARP_KILLS_GO_ON",
     "LARP_LOOP_SHAPE",
+    "LARP_SHADER_D2",
     "LARP_SHADER_LOOP_LIMIT",
     "LARP_SHADER_OPT",
 ];

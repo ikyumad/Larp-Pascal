@@ -805,6 +805,11 @@ mod tests {
 
     fn fixture_fast_mesh_sized<F>(wave64: bool, lds_bytes: u32, (max_vertices, max_primitives): (u32, u32), body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
     where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
+        fixture_fast_mesh_threads(wave64, lds_bytes, (max_vertices, max_primitives, if wave64 { 64 } else { 32 }), body, f)
+    }
+
+    fn fixture_fast_mesh_threads<F>(wave64: bool, lds_bytes: u32, (max_vertices, max_primitives, threads): (u32, u32, u32), body: &[u32], f: F) -> Result<super::super::HostShader, ShaderError>
+    where F: FnOnce(&crate::dxbc::Container<'_>, &crate::native::NativeProgram, &crate::ir::Program, &crate::structure::Structured, &crate::io::Io, &crate::resource::Resources) -> Result<super::super::HostShader, ShaderError> {
         use crate::native::{HwStage, MeshIo, NativeProgram, StageIo};
         let mut words = Vec::new();
         for (reg, value) in [0u32, 0, 0, 1.0f32.to_bits(), 0x0020_0400].into_iter().enumerate() {
@@ -814,7 +819,7 @@ mod tests {
         words.extend([0xf800_00cf, 0x0302_0100, 0xf800_0941, 4, 0xbf81_0000]);
         let native = NativeProgram {
             stage: HwStage::Ms, wave64, vgprs: 8, layout: Vec::new(), used: Vec::new(),
-            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads: if wave64 { 64 } else { 32 }, max_vertices, max_primitives, topology: 2, lds_bytes }),
+            io: StageIo::Ms(MeshIo { outputs: Vec::new(), clip_cntl: 0, threads, max_vertices, max_primitives, topology: 2, lds_bytes }),
             code: words.into_iter().flat_map(u32::to_le_bytes).collect(),
         };
         let sig = super::super::container::signature(&[SigElement {
@@ -904,6 +909,65 @@ mod tests {
         validator
             .validate(&mut dup.dxil)
             .expect("dxil.dll validates multi-export compacted FastMesh CS");
+        assert!(!lower::mesh_fast_translation());
+    }
+
+    #[test]
+    fn fast_mesh_compacted_multiwave_emits_workgroup_lds_compaction() {
+        use super::super::{emit, lower, validator::Validator};
+        let mut validator = Validator::load(Validator::default_path().as_deref())
+            .expect("dxil.dll validator available");
+        let dxc = std::env::var("DXC").ok();
+        // (wave64, forced wave32 host, max_vertices, max_primitives, threads)
+        for (wave64, forced32, max_vertices, max_primitives, threads) in [
+            (false, false, 64, 126, 128),
+            (true, true, 64, 126, 128),
+            (false, false, 48, 126, 128),
+        ] {
+            let run = || {
+                lower::with_mesh_fast_compact(|| {
+                    lower::with_mesh_vertex_indexed(|| {
+                        lower::with_mesh_index_only(|| {
+                            fixture_fast_mesh_threads(wave64, 0, (max_vertices, max_primitives, threads), &[], emit)
+                        })
+                    })
+                })
+            };
+            let mut compacted = if forced32 {
+                lower::with_forced_wave32(run)
+            } else {
+                run()
+            }
+            .expect("multi-wave workgroup-compacted index compute");
+            validator
+                .validate(&mut compacted.dxil)
+                .unwrap_or_else(|e| panic!("wave64 {wave64}, forced32 {forced32}, max_vertices {max_vertices}: {e:?}"));
+            if let Some(dxc) = &dxc {
+                let tmp = std::env::temp_dir().join(format!(
+                    "larp_fast_mesh_lds_compacted_{wave64}_{forced32}_{max_vertices}.dxil"
+                ));
+                std::fs::write(&tmp, &compacted.dxil).expect("write temp dxil");
+                let out = std::process::Command::new(dxc)
+                    .args(["-dumpbin", tmp.to_str().unwrap()])
+                    .output()
+                    .expect("dxc -dumpbin");
+                let _ = std::fs::remove_file(&tmp);
+                let asm = String::from_utf8_lossy(&out.stdout);
+                assert!(asm.contains("WavePrefixBitCount"), "missing WavePrefixBitCount:\n{asm}");
+                assert!(asm.contains("WaveAllBitCount"), "missing WaveAllBitCount:\n{asm}");
+                assert!(asm.contains("dx.op.barrier"), "missing dx.op.barrier:\n{asm}");
+                assert_eq!(
+                    asm.matches("dx.op.atomicBinOp.i32").count(),
+                    1,
+                    "expected 1 workgroup atomicBinOp.i32 (wave64 {wave64}, forced32 {forced32}, max_vertices {max_vertices}):\n{asm}"
+                );
+                assert_eq!(
+                    asm.matches("call void @dx.op.rawBufferStore.i32").count(),
+                    1,
+                    "expected 1 compacted rawBufferStore.i32 (wave64 {wave64}, forced32 {forced32}, max_vertices {max_vertices}):\n{asm}"
+                );
+            }
+        }
         assert!(!lower::mesh_fast_translation());
     }
 
