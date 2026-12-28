@@ -946,6 +946,64 @@ mod tests {
         assert!(has(" 17 fps   60.0 ms"), "{texts:?}");
     }
 
+    /// Prints two samples 300 ms apart, to check the figures on this PC.
+    /// Run with `--ignored overlay_sample_prints --nocapture`.
+    #[test]
+    #[ignore = "manual: prints the PC's and this process's figures"]
+    fn overlay_sample_prints() {
+        let mut s = super::super::telemetry::Sampler::new();
+        let a = s.sample(Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let b = s.sample(Instant::now());
+        // The GPU counters' query is primed on its own thread (the first collect can take ~0.5 s).
+        let mut c = b.clone();
+        for _ in 0..40 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            c = s.sample(Instant::now());
+            if c.gpu_pc.is_some() || c.vram_pc.is_some() {
+                break;
+            }
+        }
+        println!(
+            "first:  cpu_pc={:?} cpu_game={:?} ram={}/{} game={} commit={} vram={}/{} total={} vram_pc={:?} gpu_pc={:?} gpu_game={:?} groups={:?} cpu={:?} gpu={:?}",
+            a.cpu_pc,
+            a.cpu_game,
+            a.ram_used,
+            a.ram_total,
+            a.ram_game,
+            a.commit_game,
+            a.vram_game,
+            a.vram_budget,
+            a.vram_total,
+            a.vram_pc,
+            a.gpu_pc,
+            a.gpu_game,
+            a.vram_groups,
+            a.cpu_name,
+            a.gpu_name
+        );
+        println!(
+            "second: cpu_pc={:?} cpu_game={:?} ram={}/{} game={} commit={} vram={}/{} total={} vram_pc={:?} gpu_pc={:?} gpu_game={:?} groups={:?}",
+            b.cpu_pc,
+            b.cpu_game,
+            b.ram_used,
+            b.ram_total,
+            b.ram_game,
+            b.commit_game,
+            b.vram_game,
+            b.vram_budget,
+            b.vram_total,
+            b.vram_pc,
+            b.gpu_pc,
+            b.gpu_game,
+            b.vram_groups
+        );
+        println!(
+            "later:  cpu_pc={:?} cpu_game={:?} vram_pc={:?} gpu_pc={:?} gpu_game={:?}",
+            c.cpu_pc, c.cpu_game, c.vram_pc, c.gpu_pc, c.gpu_game
+        );
+    }
+
     #[test]
     fn rate_and_time_formats_the_rate_and_the_time() {
         assert_eq!(sampler::rate_and_time(71.4), " 14 fps   71.4 ms");
