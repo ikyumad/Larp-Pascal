@@ -56,8 +56,11 @@ O log fica em logs\play.log e é reescrito a cada partida.
 
 5. DICAS
 --------
-- F10 abre o menu gráfico, F9 mostra o painel de desempenho. Nos presets nativos, o
-  launcher volta as opções do F10 ao padrão a cada partida.
+- F10 abre o menu gráfico. F9 liga o painel de desempenho em 3 estados (básico,
+  completo e desligado). Nos presets nativos, o launcher volta as opções do F10 ao
+  padrão a cada partida.
+- O botão ↻ Atualizar do launcher baixa e instala a última release do GitHub, conferindo
+  o SHA-256 e preservando seus arquivos (user.env, user.ps1, settings.ini, saves, cache e logs).
 - O detalhe dos objetos segue a resolução interna (mais rápido). Para o detalhe
   original, desmarque em Avançado.
 - O botão com o globo troca o idioma do launcher.
@@ -71,10 +74,21 @@ O log fica em logs\play.log e é reescrito a cada partida.
 6. LIMITES ATUAIS
 -----------------
 - 30 FPS nativos ainda não são alcançados na GTX 1060. É a meta do projeto. Espere
-  cerca de 13 a 16 FPS reais em 1080p com XeSS Qualidade.
+  cerca de 13 a 16 FPS reais em 1080p com XeSS Qualidade. Com XeSS Balanceado, a
+  medição de 29/12 ficou em 12,6 a 15,0 FPS reais no mundo (cerca de 26 a 30 na tela
+  com XeSS-FG 2x).
+- O processador é o gargalo, junto com a placa de vídeo: no PC de desenvolvimento, o
+  Ryzen 5 3600 chega a 100% durante o jogo, e a GTX 1060 6 GB também. Numa máquina
+  melhor (placa de vídeo e processador mais fortes) o desempenho pode ser melhor.
+- Testou numa máquina melhor? Conte como foi numa issue do GitHub:
+  https://github.com/ikyumad/Larp-Pascal/issues (placa, processador, RAM, opções do
+  launcher e FPS).
+- Falta memória de vídeo: o jogo ocupa quase toda a placa de 6 GB (cerca de 5,0 a
+  5,3 GB de um orçamento de 5,0 a 5,2 GB em 1080p, com cerca de 1,1 GB na memória
+  compartilhada) e 16 GB de RAM ficam perto do limite. Desligar a geração de quadros
+  XeSS-FG libera cerca de 200 MB.
 - Sem ray tracing, a luz indireta é um substituto mais uniforme que o do console. Ela
   leva até uns 20 segundos para se ajustar ao entrar num lugar bem mais claro ou escuro.
-- A placa e o processador limitam quase por igual.
 
 
 7. CRÉDITOS E LICENÇAS
