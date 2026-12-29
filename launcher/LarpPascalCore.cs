@@ -1,18 +1,23 @@
 ﻿// Codigo comum do Larp Pascal.exe. Adaptado do Larp-Navi v17.0 (kazin1898, GPL) pelo adapt.py.
-// Gera user.env, aplica settings.ini/settings.mode (sem nunca tocar em saves) e inicia bin\launch.ps1.
+// Gera user.env, aplica settings.ini/settings.mode (sem nunca tocar em saves), inicia bin\launch.ps1
+// e atualiza o pacote pela ultima release do GitHub (ikyumad/Larp-Pascal).
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Drawing;
 using System.Globalization;
 using System.IO;
+using System.Net;
 using System.Reflection;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Windows.Forms;
 
-// Configuracao completa da v17:
-//   Preset: 1 = RDNA 1 Otimizado, 2 = Series S Nativo, 3 = Series X Nativo
+// Configuracao completa:
+//   Preset: 1 = Leve, 2 = Series S Nativo, 3 = Series X Nativo, 4 = Performance
 //   Resolution: "1280x720", "1664x936", "1920x1080", "2560x1440"
 //   UpscalerEngine: "xess", "fsr", "off" (TAAU nativo)
 //   UpscalerScale: "ultra performance", "performance", "balanced", "quality", "ultra quality", "native", "default"
@@ -55,7 +60,7 @@ sealed class Escolha
         bool oneQueue = false,
         bool cardTimes = false)
     {
-        if (preset < 1 || preset > 3) throw new ArgumentException("preset vai de 1 a 3, nao " + preset);
+        if (preset < 1 || preset > 4) throw new ArgumentException("preset vai de 1 a 4, nao " + preset);
         if (fg < 0 || fg > 8) throw new ArgumentException("frame gen vai de 0 a 8, nao " + fg);
 
         Preset = preset;
@@ -84,8 +89,9 @@ sealed class Escolha
         switch (preset)
         {
             case 1: PresetMode = "rdna1"; PresetLabel = "Leve - Series S com cortes"; ConsoleArg = "-SeriesS"; break;
-            case 2: PresetMode = "stock_s"; PresetLabel = "Xbox Series S NATIVO - Sem cortes"; ConsoleArg = "-SeriesS"; break;
-            default: PresetMode = "stock_x"; PresetLabel = "Xbox Series X NATIVO - Sem cortes"; ConsoleArg = ""; break;
+            case 2: PresetMode = "stock_s"; PresetLabel = "Xbox Series S NATIVO - Igual ao console"; ConsoleArg = "-SeriesS"; break;
+            case 3: PresetMode = "stock_x"; PresetLabel = "Xbox Series X NATIVO - Sem cortes"; ConsoleArg = ""; break;
+            default: PresetMode = "performance"; PresetLabel = "Performance - Tudo no low"; ConsoleArg = "-SeriesS"; break;
         }
 
         if (UpscalerEngine == "off")
@@ -112,7 +118,7 @@ sealed class Escolha
         }
     }
 
-    // Construtor de compatibilidade com teclas legadas (preset 1-3, upscaler 1-8, fg 0-8).
+    // Construtor de compatibilidade com teclas legadas (preset 1-4, upscaler 1-8, fg 0-8).
     public static Escolha FromLegacy(int preset, int upscaler, int fg, bool semMouse = false, string resolution = "1920x1080", bool skipUntouchedLists = true)
     {
         if (upscaler < 1 || upscaler > 8) throw new ArgumentException("upscaler vai de 1 a 8, nao " + upscaler);
@@ -241,8 +247,11 @@ sealed class Escolha
 
 static class LarpCore
 {
-    public const string AppVersion = "v1.0";
+    public const string AppVersion = "v1.2";
+    public const string RepoOwner = "ikyumad";
+    public const string RepoName = "Larp-Pascal";
     public const string StockIniLine = "; Preset NATIVO do console - todas as opcoes graficas no padrao original";
+    public const string StockSIni = "; Preset NATIVO do console - todas as opcoes graficas no padrao original\r\n[untested]\r\nobject_detail_distance = 0.5\r\ntexture_upgrades_a_frame = 5\r\n";
 
     static readonly string[] Comuns =
     {
@@ -287,17 +296,135 @@ static class LarpCore
         "LARP_MESH_EMU_JUMBO_MB=8",
         "LARP_MESH_SPLIT_POOL=1",
         "LARP_COALESCE_LAYER_LISTS=1",
+        // Braco testado em 29/12 (Rodada 43, 15 min): Present sem espera do vsync (quebra a trava de 14 FPS),
+        // flush de denormais, teto do passo de simulacao (evita camera lenta abaixo de 15 FPS) e tradutor da Rodada 39.
+        "LARP_NO_TEARING=1",
+        "LARP_DENORMALS=flush",
+        "LARP_SIM_STEP_CAP_MS=150",
+        "LARP_FAST_BUF_ADDR=1",
+        "LARP_SHADER_D2=1",
     };
 
+    // Leve: so cortes de desempenho/LOD; o mundo (multidao, transito, NPCs) fica 100%.
     static readonly string[] SoRdna1 =
     {
         "LARP_SKIP_SHADOW_MESH=keep=3",
         "LARP_SKIP_SHADOW_VS=keep=3",
         "LARP_DYN_LOD=22,28,0.50,0.75",
         "LARP_MIP_BIAS=auto-soft",
+    };
+
+    // Performance: o mais leve possivel; inclui os cortes de mundo que sairam do Leve.
+    static readonly string[] SoPerformance =
+    {
+        "LARP_SKIP_SHADOW_MESH=keep=1",
+        "LARP_SKIP_SHADOW_VS=keep=1",
+        "LARP_DYN_LOD=22,28,0.50,0.75",
+        "LARP_MIP_BIAS=auto-soft",
         "LARP_CROWD_DENSITY=0.15",
         "LARP_TRAFFIC_DENSITY=0.20",
     };
+
+    static readonly string[] PerformanceIniLines =
+    {
+        "; Preset PERFORMANCE - o mais leve possivel (todas as opcoes no low)",
+        "[picture]",
+        "frame_rate = 30",
+        "upscaler = default",
+        "upscaler_mode = default",
+        "upscaler_sharpening = off",
+        "frame_generation = off",
+        "frame_generator = default",
+        "reflex = off",
+        "texture_detail = 2 levels down",
+        "motion_blur = off",
+        "directional_shadow_quality = low",
+        "lighting_quality = low",
+        "mirror_quality = low",
+        "particle_quality = low",
+        "subsurface_scatter_quality = low",
+        "async_compute_enabled = off",
+        "alpha_transmission = low",
+        "decal_quality = low",
+        "fur_display_quality = low",
+        "grass_lod = 0.25",
+        "pom_quality = low",
+        "shadow_soft_shadows = low",
+        "ssro_sample_count = 1",
+        "vehicle_hd_count = 0",
+        "water_lighting_quality = low",
+        "lens_flares = off",
+        "film_grain = off",
+        "vignette = off",
+        "[untested]",
+        "global_illumination_quality = low",
+        "bvh_quality = low",
+        "local_shadow_quality = low",
+        "reflection_quality = low",
+        "tessellation = low",
+        "texture_quality = low",
+        "volumetrics_quality = low",
+        "water_quality = low",
+        "damage_models_enabled = off",
+        "decoration_texture_shift = 3",
+        "deepsurface_quality = low",
+        "directional_screen_space_shadow_quality = 0",
+        "hair_gpu_memory_budget = low",
+        "hair_simulation_quality = low",
+        "object_detail_distance = 0.5",
+        "texture_distance_all = 0.25",
+        "texture_distance_high_mat = 0.0625",
+        "texture_distance_medium_mat = 0.125",
+        "texture_distance_low_mat = 0.25",
+        "texture_distance_buildings = 0.25",
+        "texture_distance_objects = 0.25",
+        "texture_distance_hd_models = 0.25",
+        "texture_distance_lone_hd = 0.25",
+        "texture_distance_distant = 0.5",
+        "texture_distance_far_1 = 1",
+        "texture_distance_far_2 = 2",
+        "texture_distance_far_3 = 4",
+        "texture_distance_far_4 = 8",
+        "small_cull_threshold = 4",
+        "texture_upgrades_a_frame = 5",
+        "texture_streaming_quality = low",
+        "lens_flares_screen_res_div_exponent = 4",
+        "people_texture_limit = low",
+        "people_props_texture_limit = low",
+        "rt_directional_shadows = low",
+        "rt_local_shadows = low",
+        "rt_lod_light_shadows = off",
+        "rt_dynamic_shadows = off",
+        "shadow_alpha_shadow_quality = low",
+        "shadow_alpha_tinted_shadows = off",
+        "shadow_grass_shadows = low",
+        "shadow_long_shadows = off",
+        "shadow_particle_shadows = on",
+        "tree_quality = low",
+        "tree_tessellation_enabled = off",
+        "imposter_quality = low",
+        "vehicle_lod_bias = -1",
+        "vehicle_texture_limit = low",
+        "volumetrics_lighting_quality = low",
+        "volumetrics_raymarch_resolution_unclamped = off",
+        "water_reflection_res_x = 256",
+        "water_reflection_res_y = 128",
+        "water_reflection_ssr = off",
+        "water_simulation_quality = low",
+        "water_surface_wave_sim_quality = low",
+        "water_tessellation_quality = low",
+        "weapon_texture_limit = low",
+        "world_height_shadow_quality = 0",
+        "map_msaa = off",
+        "vrs_enabled = off",
+        "timecycle_quality = low",
+        "texture_level_bias = 1",
+    };
+
+    static string PerformanceIni()
+    {
+        return string.Join("\r\n", PerformanceIniLines) + "\r\n";
+    }
 
     [DllImport("user32.dll")]
     static extern bool AllowSetForegroundWindow(int processId);
@@ -392,11 +519,18 @@ static class LarpCore
         var l = new List<string>();
         l.Add(cabecalho);
         l.Add("# " + e.Resumo);
-        l.AddRange(Comuns);
+        foreach (string line in Comuns)
+        {
+            if (e.PresetMode == "performance" && line.StartsWith("LARP_SKIP_NORT_PROBES=", StringComparison.Ordinal))
+                l.Add("LARP_SKIP_NORT_PROBES=1");
+            else
+                l.Add(line);
+        }
         l.Add("LARP_OPT_SKIP_UNTOUCHED_LISTS=" + (e.SkipUntouchedLists ? "1" : "0"));
         if (e.OneQueue) l.Add("LARP_ONE_QUEUE=1");
         l.Add("LARP_CARD_TIMES=0");
         if (e.PresetMode == "rdna1") l.AddRange(SoRdna1);
+        else if (e.PresetMode == "performance") l.AddRange(SoPerformance);
         l.Add("LARP_RESOLUTION=" + e.Resolution);
         if (e.UpscalerEngine == "off")
             l.Add("LARP_UPSCALER=off");
@@ -410,11 +544,18 @@ static class LarpCore
             l.Add("LARP_FRAME_GENERATION=off");
             l.Add("LARP_XESS_FG=");
         }
+        else if (e.FgGen == "xess")
+        {
+            // Caminho testado (29/12): LARP_XESS_FG sozinho liga o XeSS-FG 2x/3x/4x (xefg.rs:161-184);
+            // o settings fica com frame generation off, como no braco SHD.
+            l.Add("LARP_FRAME_GENERATION=off");
+            l.Add("LARP_XESS_FG=" + e.XessFgNum);
+        }
         else
         {
             l.Add("LARP_FRAME_GENERATOR=" + e.FgGen);
             l.Add("LARP_FRAME_GENERATION=" + e.FgMult);
-            l.Add("LARP_XESS_FG=" + (e.FgGen == "xess" ? e.XessFgNum : ""));
+            l.Add("LARP_XESS_FG=");
         }
         l.Add("LARP_FRAME_RATE=");
         if (e.SemMouse) l.Add("LARP_KBM=0");
@@ -444,6 +585,9 @@ static class LarpCore
     }
 
     // Troca segura de settings.ini / settings.mode com backup em settings.rdna1.ini. Saves NUNCA sao tocados.
+    // stock_s = Series S nativo (settings.ini do console + detalhe 0.5 e texturas 5, as preferencias do Renan);
+    // stock_x = Series X nativo (como antes: detalhe 0.75 quando pareado);
+    // performance = settings.ini fixo com tudo no low; rdna1 = Leve (settings.rdna1.ini).
     public static void ApplySettings(string dataDir, string presetMode, bool detalhePareado = false)
     {
         if (!Directory.Exists(dataDir)) return;
@@ -461,10 +605,11 @@ static class LarpCore
             }
         }
         bool prevStock = string.Equals(prevMode, "stock", StringComparison.OrdinalIgnoreCase);
+        bool prevRdna1 = string.Equals(prevMode, "rdna1", StringComparison.OrdinalIgnoreCase);
 
         if (presetMode == "rdna1")
         {
-            if (prevStock)
+            if (!prevRdna1)
             {
                 if (File.Exists(rdna1Ini)) File.Copy(rdna1Ini, curIni, true);
             }
@@ -473,8 +618,19 @@ static class LarpCore
             return;
         }
 
-        if (!prevStock && File.Exists(curIni)) File.Copy(curIni, rdna1Ini, true);
-        File.WriteAllText(curIni, StockIniLine + "\r\n" + (detalhePareado ? "[untested]\r\nobject_detail_distance = 0.75\r\n" : ""), Encoding.ASCII);
+        if (prevRdna1 && File.Exists(curIni)) File.Copy(curIni, rdna1Ini, true);
+
+        if (presetMode == "performance")
+        {
+            File.WriteAllText(curIni, PerformanceIni(), Encoding.ASCII);
+            File.WriteAllText(modeFile, "performance\r\n", Encoding.ASCII);
+            return;
+        }
+
+        if (presetMode == "stock_s")
+            File.WriteAllText(curIni, StockSIni, Encoding.ASCII);
+        else
+            File.WriteAllText(curIni, StockIniLine + "\r\n" + (detalhePareado ? "[untested]\r\nobject_detail_distance = 0.75\r\n" : ""), Encoding.ASCII);
         File.WriteAllText(modeFile, "stock\r\n", Encoding.ASCII);
     }
 
@@ -635,5 +791,427 @@ static class SeletorDePasta
             return caminho;
         }
         finally { Marshal.ReleaseComObject(dlg); }
+    }
+}
+
+// Atualizador via GitHub Releases (adaptado do Larp-Navi v17.0, kazin1898).
+// Nunca toca em data\7952987A\saves, game-dir.txt, user.ps1, user.env, Larp Pascal.ini, options.ini, cache\ ou logs\.
+sealed class ReleaseInfo
+{
+    public string Tag;
+    public string HtmlUrl;
+    public string AssetName;
+    public string DownloadUrl;
+    public string ExpectedSha256;
+    public string SumsUrl;
+    public bool IsNewer;
+}
+
+static class GitHubUpdater
+{
+    const string LatestApiUrl = "https://api.github.com/repos/" + LarpCore.RepoOwner + "/" + LarpCore.RepoName + "/releases/latest";
+    public const string ReleasesPageUrl = "https://github.com/" + LarpCore.RepoOwner + "/" + LarpCore.RepoName + "/releases/latest";
+
+    static void EnableTls12()
+    {
+        try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; }
+        catch { }
+    }
+
+    public static int CompareVersions(string a, string b)
+    {
+        int[] pa = ParseVersionParts(a);
+        int[] pb = ParseVersionParts(b);
+        int n = Math.Max(pa.Length, pb.Length);
+        for (int i = 0; i < n; i++)
+        {
+            int va = i < pa.Length ? pa[i] : 0;
+            int vb = i < pb.Length ? pb[i] : 0;
+            if (va != vb) return va.CompareTo(vb);
+        }
+        return 0;
+    }
+
+    static int[] ParseVersionParts(string tag)
+    {
+        if (string.IsNullOrEmpty(tag)) return new[] { 0 };
+        string t = tag.Trim();
+        if (t.StartsWith("v", StringComparison.OrdinalIgnoreCase)) t = t.Substring(1);
+        int dash = t.IndexOf('-');
+        if (dash >= 0) t = t.Substring(0, dash);
+        string[] segs = t.Split('.');
+        int[] nums = new int[segs.Length];
+        for (int i = 0; i < segs.Length; i++)
+        {
+            int v;
+            nums[i] = int.TryParse(segs[i], out v) ? v : 0;
+        }
+        return nums;
+    }
+
+    static string JsonString(string json, string key)
+    {
+        Match m = Regex.Match(json, "\"" + Regex.Escape(key) + "\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+        return m.Success ? UnescapeJson(m.Groups[1].Value) : "";
+    }
+
+    static string UnescapeJson(string s)
+    {
+        return s.Replace("\\/", "/").Replace("\\\"", "\"").Replace("\\\\", "\\");
+    }
+
+    // Extrai os assets (nome, url, sha256 do digest) do JSON da API sem bibliotecas externas.
+    static List<string[]> ParseAssets(string json)
+    {
+        var list = new List<string[]>();
+        int a = json.IndexOf("\"assets\"", StringComparison.Ordinal);
+        if (a < 0) return list;
+        int lb = json.IndexOf('[', a);
+        if (lb < 0) return list;
+        int rb = json.IndexOf(']', lb);
+        if (rb < 0) rb = json.Length;
+        string assets = json.Substring(lb, rb - lb);
+        MatchCollection urls = Regex.Matches(assets, "\"browser_download_url\"\\s*:\\s*\"([^\"]+)\"");
+        foreach (Match m in urls)
+        {
+            string url = UnescapeJson(m.Groups[1].Value);
+            int start = Math.Max(0, m.Index - 3000);
+            string before = assets.Substring(start, m.Index - start);
+            string name = "";
+            string sha = "";
+            MatchCollection nms = Regex.Matches(before, "\"name\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"");
+            if (nms.Count > 0) name = UnescapeJson(nms[nms.Count - 1].Groups[1].Value);
+            MatchCollection shas = Regex.Matches(before, "\"digest\"\\s*:\\s*\"sha256:([0-9a-fA-F]{64})\"");
+            if (shas.Count > 0) sha = shas[shas.Count - 1].Groups[1].Value.ToLowerInvariant();
+            list.Add(new[] { name, url, sha });
+        }
+        return list;
+    }
+
+    public static ReleaseInfo ParseReleaseJson(string json, string currentVersion)
+    {
+        var info = new ReleaseInfo();
+        info.Tag = JsonString(json, "tag_name");
+        info.HtmlUrl = JsonString(json, "html_url");
+        if (string.IsNullOrEmpty(info.HtmlUrl)) info.HtmlUrl = ReleasesPageUrl;
+
+        List<string[]> assets = ParseAssets(json);
+        string firstZip = null;
+        foreach (string[] asset in assets)
+        {
+            string name = asset[0];
+            string url = asset[1];
+            string sha = asset[2];
+            if (string.Equals(name, "SHA256SUMS.txt", StringComparison.OrdinalIgnoreCase) && info.SumsUrl == null)
+                info.SumsUrl = url;
+            if (!url.EndsWith(".zip", StringComparison.OrdinalIgnoreCase)) continue;
+            if (firstZip == null) firstZip = url;
+            if (info.DownloadUrl == null && (name.IndexOf("GTX10", StringComparison.OrdinalIgnoreCase) >= 0 || url.IndexOf("GTX10", StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                info.AssetName = name;
+                info.DownloadUrl = url;
+                info.ExpectedSha256 = sha;
+            }
+        }
+        if (info.DownloadUrl == null && firstZip != null)
+        {
+            foreach (string[] asset in assets)
+            {
+                if (asset[1] == firstZip)
+                {
+                    info.AssetName = asset[0];
+                    info.DownloadUrl = asset[1];
+                    info.ExpectedSha256 = asset[2];
+                    break;
+                }
+            }
+        }
+        if (info.DownloadUrl != null && string.IsNullOrEmpty(info.AssetName))
+        {
+            int slash = info.DownloadUrl.LastIndexOf('/');
+            info.AssetName = slash >= 0 ? info.DownloadUrl.Substring(slash + 1) : "Larp-Pascal-update.zip";
+        }
+
+        // Se o asset nao trouxe digest, procura o SHA-256 nas notas da release (secao "### SHA-256").
+        if (string.IsNullOrEmpty(info.ExpectedSha256))
+        {
+            int bodyAt = json.IndexOf("\"body\"", StringComparison.Ordinal);
+            string body = bodyAt >= 0 ? json.Substring(bodyAt) : json;
+            Match sha = Regex.Match(body, "SHA-?256[\\s\\S]{0,400}?([0-9a-fA-F]{64})", RegexOptions.IgnoreCase);
+            if (sha.Success) info.ExpectedSha256 = sha.Groups[1].Value.ToLowerInvariant();
+        }
+
+        info.IsNewer = !string.IsNullOrEmpty(info.Tag) && CompareVersions(info.Tag, currentVersion) > 0;
+        return info;
+    }
+
+    static string HttpGetString(string url)
+    {
+        EnableTls12();
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.UserAgent = "Larp-Pascal-Launcher/" + LarpCore.AppVersion;
+        req.Accept = "application/vnd.github+json";
+        req.Timeout = 15000;
+        req.ReadWriteTimeout = 15000;
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        using (var sr = new StreamReader(resp.GetResponseStream(), Encoding.UTF8))
+            return sr.ReadToEnd();
+    }
+
+    public static ReleaseInfo CheckLatestSync()
+    {
+        string json = HttpGetString(LatestApiUrl);
+        return ParseReleaseJson(json, LarpCore.AppVersion);
+    }
+
+    public static void CheckAsync(Action<ReleaseInfo, string> callback)
+    {
+        ThreadPool.QueueUserWorkItem(delegate
+        {
+            try
+            {
+                ReleaseInfo info = CheckLatestSync();
+                callback(info, null);
+            }
+            catch (Exception ex)
+            {
+                callback(null, ex.Message);
+            }
+        });
+    }
+
+    static string ShaFromSums(string sums, string assetName)
+    {
+        if (string.IsNullOrEmpty(sums)) return null;
+        string first = null;
+        foreach (string raw in sums.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string line = raw.Trim();
+            Match m = Regex.Match(line, "^([0-9a-fA-F]{64})\\s+\\*?(.+)$");
+            if (!m.Success) continue;
+            string hash = m.Groups[1].Value.ToLowerInvariant();
+            if (first == null) first = hash;
+            if (!string.IsNullOrEmpty(assetName) && string.Equals(m.Groups[2].Value.Trim(), assetName, StringComparison.OrdinalIgnoreCase))
+                return hash;
+        }
+        return first;
+    }
+
+    public static bool DownloadAndApply(IWin32Window owner, string root, ReleaseInfo info, bool en)
+    {
+        if (info == null || string.IsNullOrEmpty(info.DownloadUrl))
+        {
+            try { Process.Start(info != null && !string.IsNullOrEmpty(info.HtmlUrl) ? info.HtmlUrl : ReleasesPageUrl); } catch { }
+            return false;
+        }
+
+        string tempDir = Path.Combine(Path.GetTempPath(), "larp-pascal-update-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+        Directory.CreateDirectory(tempDir);
+        string zipPath = Path.Combine(tempDir, string.IsNullOrEmpty(info.AssetName) ? "update.zip" : info.AssetName);
+
+        using (var dlg = new UpdateProgressForm(info, zipPath, en))
+        {
+            if (dlg.ShowDialog(owner) != DialogResult.OK)
+            {
+                try { Directory.Delete(tempDir, true); } catch { }
+                return false;
+            }
+        }
+
+        try
+        {
+            byte[] header = new byte[4];
+            using (var fs = File.OpenRead(zipPath))
+            {
+                if (fs.Read(header, 0, 4) != 4 || header[0] != 0x50 || header[1] != 0x4B || header[2] != 0x03 || header[3] != 0x04)
+                    throw new InvalidDataException("ZIP header mismatch");
+            }
+            string expected = info.ExpectedSha256;
+            if (string.IsNullOrEmpty(expected) && !string.IsNullOrEmpty(info.SumsUrl))
+            {
+                try { expected = ShaFromSums(HttpGetString(info.SumsUrl), info.AssetName); }
+                catch { }
+            }
+            if (!string.IsNullOrEmpty(expected))
+            {
+                string got = FileSha256(zipPath);
+                if (!string.Equals(got, expected, StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException("SHA-256 mismatch (" + got + " != " + expected + ")");
+            }
+        }
+        catch (Exception ex)
+        {
+            try { Directory.Delete(tempDir, true); } catch { }
+            MessageBox.Show(owner,
+                (en ? "Update verification failed:\n\n" : "Falha ao verificar o download da atualiza\u00e7\u00e3o:\n\n") + ex.Message,
+                "Larp Pascal", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            return false;
+        }
+
+        string psPath = Path.Combine(tempDir, "apply-update.ps1");
+        string extractDir = Path.Combine(tempDir, "extract");
+        int pid = Process.GetCurrentProcess().Id;
+        string selfExe = Path.Combine(root, "Larp Pascal.exe");
+
+        string script =
+            "$ErrorActionPreference = 'Stop'\r\n" +
+            "$pidToWait = " + pid + "\r\n" +
+            "$zipPath = '" + zipPath.Replace("'", "''") + "'\r\n" +
+            "$extractDir = '" + extractDir.Replace("'", "''") + "'\r\n" +
+            "$targetDir = '" + root.Replace("'", "''") + "'\r\n" +
+            "$tempDir = '" + tempDir.Replace("'", "''") + "'\r\n" +
+            "$relaunch = '" + selfExe.Replace("'", "''") + "'\r\n" +
+            "try { Wait-Process -Id $pidToWait -Timeout 15 -ErrorAction SilentlyContinue } catch {}\r\n" +
+            "Start-Sleep -Milliseconds 400\r\n" +
+            "Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force\r\n" +
+            "$src = $extractDir\r\n" +
+            "$topDirs = @(Get-ChildItem -LiteralPath $extractDir -Directory)\r\n" +
+            "$topFiles = @(Get-ChildItem -LiteralPath $extractDir -File)\r\n" +
+            "if ($topFiles.Count -eq 0 -and $topDirs.Count -eq 1) { $src = $topDirs[0].FullName }\r\n" +
+            "$skipExact = @('game-dir.txt','user.ps1','user.env','Larp Pascal.ini','options.ini')\r\n" +
+            "$seedOnly = @('data\\7952987A\\settings.ini','data\\7952987A\\settings.mode','data\\7952987A\\settings.rdna1.ini','data\\7952987A\\menu_style.ini')\r\n" +
+            "Get-ChildItem -LiteralPath $src -Recurse -File | ForEach-Object {\r\n" +
+            "    $rel = $_.FullName.Substring($src.Length).TrimStart('\\','/')\r\n" +
+            "    $relLower = $rel.ToLowerInvariant()\r\n" +
+            "    if ($relLower.StartsWith('data\\7952987a\\saves\\') -or $relLower -eq 'data\\7952987a\\saves') { return }\r\n" +
+            "    if ($relLower.StartsWith('cache\\') -or $relLower.StartsWith('logs\\')) { return }\r\n" +
+            "    if ($skipExact -contains $rel) { return }\r\n" +
+            "    $dst = Join-Path $targetDir $rel\r\n" +
+            "    if (($seedOnly -contains $rel) -and (Test-Path -LiteralPath $dst)) { return }\r\n" +
+            "    $parent = Split-Path -Parent $dst\r\n" +
+            "    if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }\r\n" +
+            "    Copy-Item -LiteralPath $_.FullName -Destination $dst -Force\r\n" +
+            "}\r\n" +
+            "if (Test-Path -LiteralPath $relaunch) { Start-Process -FilePath $relaunch }\r\n" +
+            "try { Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}\r\n";
+
+        File.WriteAllText(psPath, script, new UTF8Encoding(false));
+
+        string ps = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+        if (!File.Exists(ps)) ps = "powershell.exe";
+        var psi = new ProcessStartInfo(ps, "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File " + LarpCore.Quote(psPath));
+        psi.UseShellExecute = false;
+        psi.CreateNoWindow = true;
+        Process.Start(psi);
+        return true;
+    }
+
+    static string FileSha256(string path)
+    {
+        using (var sha = SHA256.Create())
+        using (var fs = File.OpenRead(path))
+        {
+            byte[] hash = sha.ComputeHash(fs);
+            var sb = new StringBuilder(64);
+            for (int i = 0; i < hash.Length; i++) sb.Append(hash[i].ToString("x2"));
+            return sb.ToString();
+        }
+    }
+}
+
+sealed class UpdateProgressForm : Form
+{
+    readonly ReleaseInfo info;
+    readonly string destPath;
+    readonly bool en;
+    readonly Label statusLabel;
+    readonly Panel barBg, barFill;
+    readonly Button cancelBtn;
+    WebClient client;
+    int pct;
+
+    [DllImport("dwmapi.dll")]
+    static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int value, int size);
+
+    public UpdateProgressForm(ReleaseInfo info, string destPath, bool en)
+    {
+        this.info = info;
+        this.destPath = destPath;
+        this.en = en;
+
+        Text = en ? "Updating Larp Pascal" : "Atualizando Larp Pascal";
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        StartPosition = FormStartPosition.CenterParent;
+        BackColor = Color.FromArgb(14, 17, 15);
+        ForeColor = Color.FromArgb(243, 245, 250);
+        ClientSize = new Size(440, 152);
+
+        statusLabel = new Label();
+        statusLabel.Text = (en ? "Downloading " : "Baixando ") + info.Tag + "...";
+        statusLabel.Font = new Font("Segoe UI Semibold", 10f);
+        statusLabel.ForeColor = ForeColor;
+        statusLabel.SetBounds(22, 22, 396, 26);
+        Controls.Add(statusLabel);
+
+        barBg = new Panel();
+        barBg.BackColor = Color.FromArgb(38, 46, 40);
+        barBg.SetBounds(22, 60, 396, 12);
+        Controls.Add(barBg);
+
+        barFill = new Panel();
+        barFill.BackColor = Color.FromArgb(118, 185, 0);
+        barFill.SetBounds(0, 0, 0, 12);
+        barBg.Controls.Add(barFill);
+
+        cancelBtn = new Button();
+        cancelBtn.Text = en ? "Cancel" : "Cancelar";
+        cancelBtn.FlatStyle = FlatStyle.Flat;
+        cancelBtn.BackColor = Color.FromArgb(26, 31, 27);
+        cancelBtn.ForeColor = ForeColor;
+        cancelBtn.FlatAppearance.BorderColor = Color.FromArgb(74, 92, 76);
+        cancelBtn.SetBounds(326, 98, 92, 32);
+        cancelBtn.Click += delegate
+        {
+            if (client != null) client.CancelAsync();
+            DialogResult = DialogResult.Cancel;
+        };
+        Controls.Add(cancelBtn);
+    }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        int on = 1;
+        try { if (DwmSetWindowAttribute(Handle, 20, ref on, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref on, 4); } catch { }
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        try { ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; } catch { }
+        client = new WebClient();
+        client.Headers[HttpRequestHeader.UserAgent] = "Larp-Pascal-Launcher/" + LarpCore.AppVersion;
+        client.DownloadProgressChanged += delegate(object s, DownloadProgressChangedEventArgs ev)
+        {
+            pct = ev.ProgressPercentage;
+            barFill.Width = (int)Math.Round(barBg.Width * (pct / 100.0));
+            double mbGot = ev.BytesReceived / (1024.0 * 1024.0);
+            double mbTot = ev.TotalBytesToReceive / (1024.0 * 1024.0);
+            statusLabel.Text = mbTot > 0
+                ? string.Format("{0} {1} \u2014 {2:0.0} / {3:0.0} MB ({4}%)", en ? "Downloading" : "Baixando", info.Tag, mbGot, mbTot, pct)
+                : string.Format("{0} {1} \u2014 {2:0.0} MB", en ? "Downloading" : "Baixando", info.Tag, mbGot);
+        };
+        client.DownloadFileCompleted += delegate(object s, System.ComponentModel.AsyncCompletedEventArgs ev)
+        {
+            if (ev.Cancelled) return;
+            if (ev.Error != null)
+            {
+                MessageBox.Show(this,
+                    (en ? "Download failed:\n\n" : "Falha no download:\n\n") + ev.Error.Message,
+                    "Larp Pascal", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                DialogResult = DialogResult.Cancel;
+                return;
+            }
+            DialogResult = DialogResult.OK;
+        };
+        client.DownloadFileAsync(new Uri(info.DownloadUrl), destPath);
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing && client != null) { client.Dispose(); client = null; }
+        base.Dispose(disposing);
     }
 }

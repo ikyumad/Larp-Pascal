@@ -1,4 +1,4 @@
-﻿// Larp Pascal.exe - launcher do Larp Pascal (GTX 1060). Adaptado do Larp-Navi v17.0 (kazin1898, GPL) pelo adapt.py: sem atualizador, tema verde.
+﻿// Larp Pascal.exe - launcher do Larp Pascal (GTX 1060). Adaptado do Larp-Navi v17.0 (kazin1898, GPL) pelo adapt.py: tema verde e atualizador via GitHub Releases.
 // Zero dependencias externas (usa WPF do .NET Framework 4 nativo do Windows).
 // Recursos: Segoe UI Variable + DirectWrite, pills com indicador deslizante 60fps, dropdowns dark arredondados,
 // transparencia dos presets, MVFG, modo medicao, user.ps1, teclado + controle Xbox.
@@ -25,8 +25,8 @@ using Path = System.IO.Path;
 [assembly: AssemblyTitle("Larp Pascal")]
 [assembly: AssemblyProduct("Larp Pascal")]
 [assembly: AssemblyDescription("Launcher do Larp Pascal (GTX 1060), adaptado do Larp-Navi v17.0")]
-[assembly: AssemblyVersion("1.0.0.0")]
-[assembly: AssemblyFileVersion("1.0.0.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
 
 static class Seletor
 {
@@ -43,6 +43,8 @@ static class Seletor
     static int Main(string[] args)
     {
         if (args.Length >= 1 && args[0] == "--dry-run") return DryRun(args);
+        if (args.Length >= 1 && args[0] == "--test-updater") return TestUpdater();
+        if (args.Length >= 1 && args[0] == "--check-update") return CheckUpdate();
 
         bool semMouseArg = LarpCore.TirarSemMouse(ref args);
         string root = LarpCore.PastaDoExe();
@@ -66,10 +68,67 @@ static class Seletor
         app.MainWindow = win;
         app.Run(win);
 
+        if (win.Atualizando)
+        {
+            SalvarUltima(ultimaPath, win.EscolhaAtual(), win.Ingles);
+            return 0;
+        }
         if (win.Resultado == null) return 0;
 
         SalvarUltima(ultimaPath, win.Resultado, win.Ingles);
         return LarpCore.Jogar(root, ExeName, LogName, Cabecalho(win.Resultado), win.Resultado, args, win.Ingles);
+    }
+
+    static int TestUpdater()
+    {
+        try
+        {
+            if (GitHubUpdater.CompareVersions("v1.2", "v1.1") <= 0) throw new Exception("v1.2 > v1.1 failed");
+            if (GitHubUpdater.CompareVersions("v1.3", "v1.2") <= 0) throw new Exception("v1.3 > v1.2 failed");
+            if (GitHubUpdater.CompareVersions("v1.1.1", "v1.1") <= 0) throw new Exception("v1.1.1 > v1.1 failed");
+            if (GitHubUpdater.CompareVersions("v1.1", "v1.1.0") != 0) throw new Exception("v1.1 == v1.1.0 failed");
+            if (GitHubUpdater.CompareVersions("v1.0", "v1.1") >= 0) throw new Exception("v1.0 < v1.1 failed");
+
+            string sample = "{\"tag_name\":\"v1.2\",\"html_url\":\"https://github.com/ikyumad/Larp-Pascal/releases/tag/v1.2\"," +
+                "\"assets\":[{\"name\":\"Larp-Pascal-v1.2-GTX10.zip\",\"digest\":\"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"," +
+                "\"browser_download_url\":\"https://github.com/ikyumad/Larp-Pascal/releases/download/v1.2/Larp-Pascal-v1.2-GTX10.zip\"}," +
+                "{\"name\":\"SHA256SUMS.txt\",\"digest\":\"sha256:1111111111111111111111111111111111111111111111111111111111111111\"," +
+                "\"browser_download_url\":\"https://github.com/ikyumad/Larp-Pascal/releases/download/v1.2/SHA256SUMS.txt\"}]," +
+                "\"body\":\"### SHA-256\\n\\n- `Larp-Pascal-v1.2-GTX10.zip` (`154883424` bytes): `0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef`\"}";
+            ReleaseInfo info = GitHubUpdater.ParseReleaseJson(sample, "v1.1");
+            if (!info.IsNewer || info.Tag != "v1.2" || info.AssetName != "Larp-Pascal-v1.2-GTX10.zip")
+                throw new Exception("parse mismatch");
+            if (info.ExpectedSha256 != "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+                throw new Exception("sha mismatch");
+            if (info.SumsUrl == null || !info.SumsUrl.EndsWith("SHA256SUMS.txt"))
+                throw new Exception("sums mismatch");
+            ReleaseInfo same = GitHubUpdater.ParseReleaseJson(sample, "v1.2");
+            if (same.IsNewer) throw new Exception("same version marked newer");
+            Console.WriteLine("[test-updater] OK");
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("[test-updater] FAIL: " + ex.Message);
+            return 1;
+        }
+    }
+
+    static int CheckUpdate()
+    {
+        try
+        {
+            ReleaseInfo info = GitHubUpdater.CheckLatestSync();
+            Console.WriteLine("[check-update] current=" + LarpCore.AppVersion + " latest=" + info.Tag +
+                " newer=" + (info.IsNewer ? "yes" : "no") + " asset=" + info.AssetName +
+                " sha256=" + info.ExpectedSha256 + " url=" + info.HtmlUrl);
+            return 0;
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine("[check-update] FAIL: " + ex.Message);
+            return 1;
+        }
     }
 
     static int DryRun(string[] args)
@@ -92,9 +151,9 @@ static class Seletor
             if (semMouse)
             {
                 e = new Escolha(e.Preset, e.UpscalerEngine, e.UpscalerScale, e.Fg, e.Resolution, true,
-                    e.SkipUntouchedLists, e.OneQueue, e.CardTimes);
+                    e.SkipUntouchedLists, e.OneQueue, e.CardTimes) { DetalhePareado = e.DetalhePareado };
             }
-            if (data != null) LarpCore.ApplySettings(Path.GetFullPath(data), e.PresetMode);
+            if (data != null) LarpCore.ApplySettings(Path.GetFullPath(data), e.PresetMode, e.UsaDetalhePareado);
             LarpCore.WriteEnv(Path.GetFullPath(env), LarpCore.EnvLines(e, Cabecalho(e)));
             Console.WriteLine("[dry-run] Preset=" + e.PresetMode + " ConsoleArg=" + e.ConsoleArg +
                 " Res=" + e.Resolution + " Upscaler=" + e.UpscalerLabel + " FG=" + e.FgLabel +
@@ -129,7 +188,7 @@ static class Seletor
                     int v;
                     switch (k)
                     {
-                        case "preset": if (int.TryParse(s, out v) && v >= 1 && v <= 3) preset = v; break;
+                        case "preset": if (int.TryParse(s, out v) && v >= 1 && v <= 4) preset = v; break;
                         case "upscaler": if (int.TryParse(s, out v) && v >= 1 && v <= 8) legacyUpscaler = v; break;
                         case "engine": engine = s; break;
                         case "scale": scale = s; break;
@@ -916,6 +975,8 @@ sealed class ControleXInput
 sealed class LauncherWindow : Window
 {
     static readonly int[] FgIds = { 0, 1, 7, 8, 4, 5, 6 };
+    // Ordem na tela: Performance, Leve, Series S Nativo, Series X Nativo.
+    static readonly int[] PresetIds = { 4, 1, 2, 3 };
 
     readonly string root;
     readonly ControleXInput controle = new ControleXInput();
@@ -923,6 +984,7 @@ sealed class LauncherWindow : Window
 
     bool en;
     bool skipUntouched, oneQueue, cardTimes, detalhe;
+    ReleaseInfo latestRelease;
 
     // Textos dinamicos
     readonly TextBlock txtSub, txtPresetSec, txtCompareLink, txtInfoTitle, txtInfoTag, txtInfoBody;
@@ -934,11 +996,12 @@ sealed class LauncherWindow : Window
     // Controles interativos
     readonly AnimatedSegment segPreset, segRes, segUpscaler, segInput;
     readonly ModernDropdown ddScale, ddFg;
-    readonly ModernButton btnLang, btnAdv, btnPlay;
+    readonly ModernButton btnLang, btnUpdate, btnAdv, btnPlay;
 
     int activeRow;
 
     public Escolha Resultado { get; private set; }
+    public bool Atualizando { get; private set; }
     public bool Ingles { get { return en; } }
 
     public LauncherWindow(string root, Escolha inicial, bool ingles)
@@ -1060,10 +1123,16 @@ sealed class LauncherWindow : Window
         btnLang.Margin = new Thickness(0, 0, 8, 0);
         btnLang.Clicked += delegate { en = !en; ApplyLanguage(); Seletor.SalvarIdioma(root, en); };
 
+        btnUpdate = new ModernButton("\u21bb Atualizar", false, 32, 12);
+        btnUpdate.ToolTip = "Baixar a ultima versao do GitHub (ikyumad/Larp-Pascal)";
+        btnUpdate.Margin = new Thickness(0, 0, 8, 0);
+        btnUpdate.Clicked += delegate { OnUpdateClicked(); };
+
         btnAdv = new ModernButton("", false, 32, 12);
         btnAdv.Clicked += delegate { OpenAdvanced(); };
 
         topActions.Children.Add(btnLang);
+        topActions.Children.Add(btnUpdate);
         topActions.Children.Add(btnAdv);
         Grid.SetColumn(topActions, 1);
         hGrid.Children.Add(topActions);
@@ -1149,10 +1218,11 @@ sealed class LauncherWindow : Window
 
         segPreset = new AnimatedSegment(new[]
         {
-            new SegmentOption("1", "s", true),
-            new SegmentOption("2", "s", true),
-            new SegmentOption("3", "s", false)
-        }, inicial.Preset - 1, 56);
+            new SegmentOption("Performance", "Tudo no low", false),
+            new SegmentOption("Leve", "Com cortes no visual", false),
+            new SegmentOption("Series S Nativo", "Recomendado", true),
+            new SegmentOption("Series X Nativo", "Fidelidade m\u00e1xima", false)
+        }, Math.Max(0, Array.IndexOf(PresetIds, inicial.Preset)), 56);
         segPreset.Changed += delegate { UpdateStateUi(true); };
         body.Children.Add(segPreset);
 
@@ -1317,6 +1387,76 @@ sealed class LauncherWindow : Window
         padTimer.Interval = TimeSpan.FromMilliseconds(33);
         padTimer.Tick += delegate { PollGamepad(); };
         padTimer.Start();
+
+        // Checagem silenciosa: se houver versao nova no GitHub, o botao vira "↑ vX.Y" em verde.
+        GitHubUpdater.CheckAsync(delegate(ReleaseInfo info, string erro)
+        {
+            if (info == null || !info.IsNewer) return;
+            try
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                {
+                    latestRelease = info;
+                    btnUpdate.GreenHighlight = true;
+                    btnUpdate.ButtonText = "\u2191 " + info.Tag;
+                    btnUpdate.ToolTip = (en ? "New version available: " : "Nova vers\u00e3o dispon\u00edvel: ") + info.Tag + " \u2014 " + info.HtmlUrl;
+                });
+            }
+            catch { }
+        });
+    }
+
+    void OnUpdateClicked()
+    {
+        if (!btnUpdate.IsEnabled) return;
+        btnUpdate.IsEnabled = false;
+        btnUpdate.ButtonText = en ? "\u2026 Checking" : "\u2026 Verificando";
+        GitHubUpdater.CheckAsync(delegate(ReleaseInfo info, string erro)
+        {
+            try
+            {
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, (Action)delegate
+                {
+                    btnUpdate.IsEnabled = true;
+                    if (info == null)
+                    {
+                        btnUpdate.ButtonText = en ? "\u21bb Update" : "\u21bb Atualizar";
+                        MessageBoxResult r = MessageBox.Show(this,
+                            (en ? "Could not check for updates:\n\n" : "N\u00e3o foi poss\u00edvel verificar atualiza\u00e7\u00f5es:\n\n") + erro +
+                            (en ? "\n\nOpen the releases page in the browser?" : "\n\nAbrir a p\u00e1gina de releases no navegador?"),
+                            "Larp Pascal", MessageBoxButton.YesNo, MessageBoxImage.Question);
+                        if (r == MessageBoxResult.Yes)
+                        {
+                            try { Process.Start(GitHubUpdater.ReleasesPageUrl); } catch { }
+                        }
+                        return;
+                    }
+                    latestRelease = info;
+                    if (!info.IsNewer)
+                    {
+                        btnUpdate.GreenHighlight = false;
+                        btnUpdate.ButtonText = en ? "\u21bb Update" : "\u21bb Atualizar";
+                        MessageBox.Show(this,
+                            (en ? "You are already on the latest version (" : "Voc\u00ea j\u00e1 est\u00e1 na vers\u00e3o mais recente (") + LarpCore.AppVersion + ").",
+                            "Larp Pascal", MessageBoxButton.OK, MessageBoxImage.Information);
+                        return;
+                    }
+                    btnUpdate.GreenHighlight = true;
+                    btnUpdate.ButtonText = "\u2191 " + info.Tag;
+                    string msg = en
+                        ? "New version available: " + info.Tag + " (you have " + LarpCore.AppVersion + ").\n\nDownload and install now? The launcher will close, update the game folder and reopen. Your settings, saves and user.ps1 are kept."
+                        : "Nova vers\u00e3o dispon\u00edvel: " + info.Tag + " (voc\u00ea tem " + LarpCore.AppVersion + ").\n\nBaixar e instalar agora? O launcher fecha, atualiza a pasta do jogo e reabre. Seus ajustes, saves e user.ps1 s\u00e3o mantidos.";
+                    if (MessageBox.Show(this, msg, "Larp Pascal", MessageBoxButton.YesNo, MessageBoxImage.Question) != MessageBoxResult.Yes) return;
+                    if (GitHubUpdater.DownloadAndApply(UiTheme.Win32Owner(this), root, info, en))
+                    {
+                        Atualizando = true;
+                        padTimer.Stop();
+                        Close();
+                    }
+                });
+            }
+            catch { }
+        });
     }
 
     TextBlock SectionLabel()
@@ -1372,12 +1512,18 @@ sealed class LauncherWindow : Window
 
         btnLang.ButtonText = RotuloIdioma(en);
         btnAdv.ButtonText = en ? "\u2699 Advanced" : "\u2699 Avan\u00e7ado";
+        btnUpdate.ButtonText = (latestRelease != null && latestRelease.IsNewer)
+            ? ("\u2191 " + latestRelease.Tag)
+            : (en ? "\u21bb Update" : "\u21bb Atualizar");
+        btnUpdate.ToolTip = en
+            ? "Download the latest release from GitHub (ikyumad/Larp-Pascal)"
+            : "Baixar a \u00faltima vers\u00e3o do GitHub (ikyumad/Larp-Pascal)";
 
         txtSub.Text = en
             ? "GTA VI Recomp \u00b7 Clean, transparent and ready to play"
             : "GTA VI Recomp \u00b7 Simples, transparente e pronto para jogar";
         txtPresetSec.Text = "CONSOLE / PRESET";
-        txtCompareLink.Text = en ? "Compare all 3 presets" : "Comparar os 3 presets";
+        txtCompareLink.Text = en ? "Compare all 4 presets" : "Comparar os 4 presets";
         txtResSec.Text = en ? "OUTPUT RESOLUTION" : "RESOLU\u00c7\u00c3O DE SA\u00cdDA";
         txtUpSec.Text = "UPSCALER";
         txtScaleSec.Text = en ? "RENDER QUALITY" : "QUALIDADE INTERNA";
@@ -1389,11 +1535,13 @@ sealed class LauncherWindow : Window
         string rec = en ? "\u2605 Recommended" : "\u2605 Recomendado";
         segPreset.UpdateOptions(en
             ? new[] {
+                new SegmentOption("Performance", "Everything Low", false),
                 new SegmentOption("Light", "With visual cuts", false),
                 new SegmentOption("Series S Native", rec, true),
                 new SegmentOption("Series X Native", "Max fidelity", false)
             }
             : new[] {
+                new SegmentOption("Performance", "Tudo no low", false),
                 new SegmentOption("Leve", "Com cortes no visual", false),
                 new SegmentOption("Series S Nativo", rec, true),
                 new SegmentOption("Series X Nativo", "Fidelidade m\u00e1xima", false)
@@ -1413,7 +1561,7 @@ sealed class LauncherWindow : Window
 
     public Escolha EscolhaAtual()
     {
-        int preset = segPreset.Selected + 1;
+        int preset = PresetIds[segPreset.Selected];
         string res = Escolha.ResolucoesValidas[segRes.Selected];
         string engine = segUpscaler.Selected == 1 ? "fsr" : (segUpscaler.Selected == 2 ? "off" : "xess");
         string scale = engine == "off" ? "default" : Escolha.EscalasValidas[ddScale.Selected];
@@ -1431,19 +1579,27 @@ sealed class LauncherWindow : Window
         int p = segPreset.Selected;
         if (p == 0)
         {
-            txtInfoTitle.Text = en ? "What Light cuts (Series S base):" : "O que o modo Leve reduz (base Series S):";
-            txtInfoTag.Text = en ? "Lighter \u00b7 With cuts" : "Mais leve \u00b7 Com cortes";
+            txtInfoTitle.Text = en ? "What Performance cuts (lightest possible):" : "O que o modo Performance corta (o mais leve poss\u00edvel):";
+            txtInfoTag.Text = en ? "Lightest \u00b7 Everything Low" : "O mais leve \u00b7 Tudo no low";
             txtInfoBody.Text = en
-                ? "Keeps 3 near shadow cascades (skips distant & dynamic RT shadows); lowers GI, reflections, water (no SSR), volumetrics, grass (25%), and NPC/vehicle textures to Low; disables motion blur/lens flares; trims crowds (15%), traffic (20%), and uses dynamic LOD."
-                : "Mant\u00e9m 3 cascatas de sombra pr\u00f3ximas (corta distantes e RT din\u00e2micas); reduz GI, reflexos, \u00e1gua (sem SSR), volum\u00e9tricos, grama (25%) e texturas de NPCs/ve\u00edculos para Low; desativa motion blur/lens flares; reduz pedestres (15%), tr\u00e1fego (20%) e ativa LOD din\u00e2mico.";
+                ? "Everything in settings.ini set to Low: shadows (1 cascade), GI, reflections, water, volumetrics, textures, grass (25%), particles, decals; motion blur/lens flares/film grain off; async compute off; crowds 15%, traffic 20%; dynamic LOD + mip bias; light estimate instead of title probes (LARP_SKIP_NORT_PROBES=1). Suggest XeSS Performance/Ultra Performance."
+                : "Tudo no low no settings.ini: sombras (1 cascata), GI, reflexos, \u00e1gua, volum\u00e9tricos, texturas, grama (25%), part\u00edculas, decals; motion blur/lens flares/film grain off; async compute off; pedestres 15%, tr\u00e1fego 20%; LOD din\u00e2mico + mip bias; luz estimada no lugar das sondas do jogo (LARP_SKIP_NORT_PROBES=1). Sugest\u00e3o: XeSS Performance/Ultra Performance.";
         }
         else if (p == 1)
         {
-            txtInfoTitle.Text = en ? "What Xbox Series S Native includes (no effect cuts):" : "O que tem no Xbox Series S Nativo (sem cortar efeitos):";
+            txtInfoTitle.Text = en ? "What Light cuts (Series S base):" : "O que o modo Leve reduz (base Series S):";
+            txtInfoTag.Text = en ? "Lighter \u00b7 With cuts" : "Mais leve \u00b7 Com cortes";
+            txtInfoBody.Text = en
+                ? "Keeps 3 near shadow cascades (skips distant & dynamic RT shadows); lowers GI, reflections, water (no SSR), volumetrics, grass (25%), and NPC/vehicle textures to Low; disables motion blur/lens flares; uses dynamic LOD + mip bias. Crowds, traffic and world density stay 100%."
+                : "Mant\u00e9m 3 cascatas de sombra pr\u00f3ximas (corta distantes e RT din\u00e2micas); reduz GI, reflexos, \u00e1gua (sem SSR), volum\u00e9tricos, grama (25%) e texturas de NPCs/ve\u00edculos para Low; desativa motion blur/lens flares; usa LOD din\u00e2mico + mip bias. Multid\u00e3o, tr\u00e1fego e densidade do mundo continuam 100%.";
+        }
+        else if (p == 2)
+        {
+            txtInfoTitle.Text = en ? "What Xbox Series S Native includes (the real console look):" : "O que tem no Xbox Series S Nativo (o visual real do console):";
             txtInfoTag.Text = en ? "Original look \u00b7 Recommended" : "Visual original \u00b7 Recomendado";
             txtInfoBody.Text = en
-                ? "Series S look: GI, lighting, shadows, water, particles, grass, crowds and traffic (100%) untouched. Object detail follows the render resolution (Advanced). Smallest streaming budget (~1.3 GB): the best fit for 6 GB."
-                : "Visual do Series S: GI, ilumina\u00e7\u00e3o, sombras, \u00e1gua, part\u00edculas, grama, multid\u00e3o e tr\u00e1fego (100%) intactos. O detalhe dos objetos segue a resolu\u00e7\u00e3o interna (Avan\u00e7ado). Menor or\u00e7amento de streaming (~1,3 GB): o que melhor cabe em 6 GB.";
+                ? "Real Series S: 1080p output / 720p internal (XeSS Quality at 1080p), 30 fps cap, Series S streaming budget (~3.9 GB), crowds and traffic 100%. The console has RTGI, RT reflections and hair; the GTX 1060 uses the port's indirect-light stand-in. Object detail 0.5 and 5 texture upgrades per frame (your preference)."
+                : "Series S real: sa\u00edda 1080p / interno 720p (XeSS Qualidade em 1080p), limite de 30 fps, or\u00e7amento de streaming do Series S (~3,9 GB), multid\u00e3o e tr\u00e1fego 100%. O console tem RTGI, reflexos RT e cabelo; na GTX 1060 fica o substituto de luz indireta do port. Detalhe dos objetos 0,5 e 5 texturas por quadro (sua prefer\u00eancia).";
         }
         else
         {
@@ -1481,7 +1637,7 @@ sealed class LauncherWindow : Window
             txtInternalRes.Text = iw + "\u00d7" + ih + " (" + Math.Round(pct * 100) + "%)";
         }
 
-        string pName = p == 0 ? (en ? "Light" : "Leve") : (p == 1 ? (en ? "Series S Native" : "Series S Nativo") : (en ? "Series X Native" : "Series X Nativo"));
+        string pName = p == 0 ? "Performance" : (p == 1 ? (en ? "Light" : "Leve") : (p == 2 ? (en ? "Series S Native" : "Series S Nativo") : (en ? "Series X Native" : "Series X Nativo")));
         string rShort = segRes.Selected == 0 ? "720p" : (segRes.Selected == 1 ? "936p" : (segRes.Selected == 2 ? "1080p" : "1440p"));
         string upShort = segUpscaler.Selected == 0 ? "XeSS" : (segUpscaler.Selected == 1 ? "FSR 3.1" : "TAAU");
         string scShort = Escolha.LabelEscala(Escolha.EscalasValidas[ddScale.Selected]).Split('-')[0].Trim();
@@ -1510,7 +1666,7 @@ sealed class LauncherWindow : Window
             detalhe = w.Detalhe;
             if (w.ResetDefaults)
             {
-                segPreset.Selected = 1;
+                segPreset.Selected = 2;
                 segRes.Selected = 2;
                 segUpscaler.Selected = 0;
                 ddScale.Selected = 3;
@@ -1601,7 +1757,7 @@ sealed class CompareWindow : Window
     public CompareWindow(bool en)
     {
         Title = en ? "Preset Comparison" : "Compara\u00e7\u00e3o dos Presets";
-        Width = 740; Height = 412;
+        Width = 940; Height = 440;
         ResizeMode = ResizeMode.NoResize;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         Background = UiTheme.B(UiTheme.BgWindow);
@@ -1617,37 +1773,41 @@ sealed class CompareWindow : Window
         root.Children.Add(ok);
 
         var grid = new Grid();
-        for (int i = 0; i < 3; i++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        for (int i = 0; i < 4; i++) grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
         string[][] cols = en
             ? new[] {
+                new[] { "Performance", "Lightest · Everything Low",
+                    "\u2022 Everything Low: shadows (1 cascade), GI, reflections, water, volumetrics, textures\n\n\u2022 World: grass 25%, crowds 15%, traffic 20%, dynamic LOD + mip bias\n\n\u2022 Off: motion blur, lens flares, film grain, async compute\n\n\u2022 Light estimate instead of title probes; suggest XeSS Performance" },
                 new[] { "Light", "Lighter · With cuts",
-                    "\u2022 Base: Xbox Series S, with lighter settings\n\n\u2022 Shadows: 3 near cascades kept; distant & dynamic RT off\n\n\u2022 Effects: GI, reflections, water (no SSR), volumetrics Low\n\n\u2022 World: grass 25%, crowds 15%, traffic 20%, dynamic LOD" },
-                new[] { "Series S Native \u2605", "Recommended · 6 GB VRAM",
-                    "\u2022 Base: stock Xbox Series S (clean settings.ini)\n\n\u2022 Zero visual cuts: full shadows, GI, water & reflections\n\n\u2022 Crowds & traffic: 100% original console density\n\n\u2022 Streaming pool (~1.3 GB): the best fit for 6 GB" },
+                    "\u2022 Base: Xbox Series S, with lighter settings\n\n\u2022 Shadows: 3 near cascades kept; distant & dynamic RT off\n\n\u2022 Effects: GI, reflections, water (no SSR), volumetrics Low\n\n\u2022 World: grass 25%, crowds & traffic 100%, dynamic LOD" },
+                new[] { "Series S Native \u2605", "Recommended · Real console look",
+                    "\u2022 Real Series S: 1080p output / 720p internal, 30 fps cap\n\n\u2022 Streaming pool (~3.9 GB), crowds & traffic 100%\n\n\u2022 Console has RTGI, RT reflections & hair; GTX 1060 uses the port's indirect-light stand-in\n\n\u2022 Object detail 0.5, 5 texture upgrades per frame" },
                 new[] { "Series X Native", "Max fidelity · Heavier",
                     "\u2022 Base: stock Xbox Series X (clean settings.ini)\n\n\u2022 Highest draw distance (LOD), textures & reflections\n\n\u2022 Crowds & traffic: 100% original console density\n\n\u2022 Larger pool (~2.2 GB): too big for 6 GB of VRAM" }
             }
             : new[] {
+                new[] { "Performance", "O mais leve · Tudo no low",
+                    "\u2022 Tudo no low: sombras (1 cascata), GI, reflexos, \u00e1gua, volum\u00e9tricos, texturas\n\n\u2022 Mundo: grama 25%, pedestres 15%, tr\u00e1fego 20%, LOD din\u00e2mico + mip bias\n\n\u2022 Desligado: motion blur, lens flares, film grain, async compute\n\n\u2022 Luz estimada no lugar das sondas do jogo; sugest\u00e3o: XeSS Performance" },
                 new[] { "Leve", "Mais leve · Com cortes",
-                    "\u2022 Base: Xbox Series S, com ajustes mais leves\n\n\u2022 Sombras: mant\u00e9m 3 cascatas pr\u00f3ximas; corta distantes e RT\n\n\u2022 Efeitos: GI, reflexos, \u00e1gua (sem SSR) e volum\u00e9tricos Low\n\n\u2022 Mundo: grama 25%, NPCs 15%, tr\u00e1fego 20%, LOD din\u00e2mico" },
-                new[] { "Series S Nativo \u2605", "Recomendado · 6 GB VRAM",
-                    "\u2022 Base: Xbox Series S original (settings.ini limpo)\n\n\u2022 Zero cortes: sombras, GI, \u00e1gua e reflexos intactos\n\n\u2022 Multid\u00e3o e tr\u00e1fego: 100% originais do jogo\n\n\u2022 Pool de streaming (~1,3 GB): o que melhor cabe em 6 GB" },
+                    "\u2022 Base: Xbox Series S, com ajustes mais leves\n\n\u2022 Sombras: mant\u00e9m 3 cascatas pr\u00f3ximas; corta distantes e RT\n\n\u2022 Efeitos: GI, reflexos, \u00e1gua (sem SSR) e volum\u00e9tricos Low\n\n\u2022 Mundo: grama 25%, multid\u00e3o e tr\u00e1fego 100%, LOD din\u00e2mico" },
+                new[] { "Series S Nativo \u2605", "Recomendado · Visual real do console",
+                    "\u2022 Series S real: sa\u00edda 1080p / interno 720p, limite de 30 fps\n\n\u2022 Streaming (~3,9 GB), multid\u00e3o e tr\u00e1fego 100%\n\n\u2022 Console tem RTGI, reflexos RT e cabelo; na GTX 1060 fica o substituto de luz indireta do port\n\n\u2022 Detalhe dos objetos 0,5, 5 texturas por quadro" },
                 new[] { "Series X Nativo", "Fidelidade m\u00e1xima · Pesado",
                     "\u2022 Base: Xbox Series X original (settings.ini limpo)\n\n\u2022 Maior dist\u00e2ncia de detalhes (LOD), texturas e reflexos\n\n\u2022 Multid\u00e3o e tr\u00e1fego: 100% originais do jogo\n\n\u2022 Pool maior (~2,2 GB): grande demais para 6 GB" }
             };
 
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 4; i++)
         {
-            bool rec = i == 1;
+            bool rec = i == 2;
             var card = new Border
             {
                 CornerRadius = new CornerRadius(12),
                 Background = UiTheme.B(UiTheme.BgCard),
                 BorderBrush = UiTheme.B(rec ? UiTheme.AccentBorder : UiTheme.BorderSubtle),
                 BorderThickness = new Thickness(1),
-                Padding = new Thickness(14),
-                Margin = new Thickness(i == 0 ? 0 : 6, 0, i == 2 ? 0 : 6, 0)
+                Padding = new Thickness(12),
+                Margin = new Thickness(i == 0 ? 0 : 5, 0, i == 3 ? 0 : 5, 0)
             };
             var sp = new StackPanel();
             sp.Children.Add(new TextBlock { Text = cols[i][0], FontSize = 13.5, FontWeight = FontWeights.SemiBold, Foreground = UiTheme.B(rec ? UiTheme.AccentLight : UiTheme.TextPrimary) });
