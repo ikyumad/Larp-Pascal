@@ -6,6 +6,11 @@
 [![Base: Larp-Navi v16.9.1](https://img.shields.io/badge/base-Larp--Navi%20v16.9.1-informational)](https://github.com/kazin1898/Larp-Navi/tree/v16.9.1)
 [![Target: NVIDIA Pascal (GTX 10)](https://img.shields.io/badge/target-NVIDIA%20Pascal%20(GTX%2010)-76B900)](CREDITS.md)
 
+> [!NOTE]
+> **Encontrou algum problema? A sua ajuda é essencial.** Se você baixou o Larp Pascal e algo deu errado (não abre, fecha sozinho, imagem com defeito, travamentos), [abra uma **New issue**](https://github.com/ikyumad/Larp-Pascal/issues/new) contando o que aconteceu e anexe o seu **`play.log`**. É com ele que analisamos a causa do erro para corrigir e atualizar o projeto.
+>
+> O arquivo fica em `logs\play.log`, dentro da pasta do Larp Pascal. **Pegue-o antes de abrir o jogo de novo:** ele é reescrito a cada abertura. O log pode mostrar o seu nome de usuário do Windows no caminho da pasta; troque antes de enviar, se preferir.
+
 **Larp Pascal** é um fork do [Larp-Navi](https://github.com/kazin1898/Larp-Navi) ajustado para placas NVIDIA Pascal (série GTX 10), que não têm Mesh Shaders nem ray tracing em hardware. O Larp-Navi, por sua vez, vem do [LarpCity](https://github.com/larpcity/larp) com o **larp-nomesh-patch**.
 
 O pacote não contém o jogo. Você precisa da sua própria cópia legal. O projeto não tem vínculo com a desenvolvedora nem com a distribuidora do jogo.
