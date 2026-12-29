@@ -16592,6 +16592,9 @@ struct Presenter {
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
+    /// The swap chain's back buffers on the card, in bytes, as counted in
+    /// `crate::hostmem`'s swap chain pool.
+    swap_bytes: u64,
     copy: HostList,
     /// With presents sent ahead ([`late`]): a list for each
     /// present in the air, and the submission it last flew as (it is used
@@ -19278,6 +19281,8 @@ impl Host {
             match resized {
                 Ok(()) => {
                     (p.width, p.height, p.format) = (width, height, format);
+                    p.swap_bytes = crate::hostmem::swap_chain_bytes(width, height, format, buffers());
+                    crate::hostmem::swap_chain(p.swap_bytes);
                     OUTPUT_SIZE.store(
                         u64::from(width) << 32 | u64::from(height),
                         Ordering::Relaxed,
@@ -19563,6 +19568,8 @@ impl Host {
                     .cast::<IDXGISwapChain3>()?,
             };
             crate::hdr::apply_swap_chain(&swap_chain, format);
+            let swap_bytes = crate::hostmem::swap_chain_bytes(width, height, format, desc.BufferCount);
+            crate::hostmem::swap_chain(swap_bytes);
             // DXGI's own Alt+Enter puts the swap chain into its full-screen
             // state, where a flip-model swap chain presents nothing until
             // its buffers are made again for the screen; ours follow the
@@ -19614,12 +19621,19 @@ impl Host {
                 width,
                 height,
                 format,
+                swap_bytes,
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
             })
         }
+    }
+}
+
+impl Drop for Presenter {
+    fn drop(&mut self) {
+        crate::hostmem::swap_chain(0);
     }
 }
 

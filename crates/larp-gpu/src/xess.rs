@@ -636,6 +636,9 @@ struct State {
     /// A dispatch since the context was initialised: the first resets the
     /// history.
     evaluated: bool,
+    /// The card memory the context took at its initialisation, as measured
+    /// around it (0: not measured).
+    measured: u64,
 }
 
 // SAFETY: the runtime's context is used under `state`'s lock alone.
@@ -650,6 +653,8 @@ impl Drop for Runtime {
             unsafe { (api.destroy)(self.handle) };
             DESTROYED.fetch_add(1, Relaxed);
         }
+        let measured = self.state.lock().unwrap_or_else(|e| e.into_inner()).measured;
+        crate::hostmem::sdk_gone(crate::hostmem::Sdk::Xess, measured);
     }
 }
 
@@ -849,14 +854,22 @@ pub(crate) fn dispatch(
                     host.log_video_memory(when);
                 }
             };
+            let usage = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| g[0][1]);
             memory("right before the XeSS context is initialised");
+            let before = usage();
             // SAFETY: a context the runtime made and parameters alive for
             // the call.
             let result = unsafe { (api.init)(runtime.handle, &params) };
+            let after = usage();
             memory("right after the XeSS context is initialised");
             if result < SUCCESS {
                 once_failed("initialising", result);
                 return Err(());
+            }
+            if let (Some(before), Some(after)) = (before, after) {
+                let bytes = after.saturating_sub(before);
+                crate::hostmem::sdk_measured(crate::hostmem::Sdk::Xess, bytes);
+                s.measured = bytes;
             }
             tracing::info!(
                 init_flags = format_args!("{flags:#x}"),

@@ -247,6 +247,7 @@ unsafe impl Sync for Context {}
 
 impl Drop for Context {
     fn drop(&mut self) {
+        crate::hostmem::sdk_gone(crate::hostmem::Sdk::FsrFg, self.memory);
         let Some(api) = ffx::api(self.library) else { return };
         // Every list of ours that named the context has run (as for NGX's
         // feature, `crate::dlssfg`). The SDK's shutdown configures the

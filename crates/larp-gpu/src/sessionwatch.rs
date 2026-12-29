@@ -383,7 +383,9 @@ fn figures() -> Vec<Figure> {
     use crate::hostmem::Place;
     let a = crate::hostmem::now();
     let card = a.total(Place::Card);
-    let mut out = Vec::with_capacity(24);
+    let sdk = crate::hostmem::sdk_now();
+    let sdk_total: u64 = sdk.iter().map(|&(_, bytes)| bytes).sum();
+    let mut out = Vec::with_capacity(28);
     if let Some([own, shared]) =
         crate::host::host_if_initialized().and_then(|h| h.video_memory_groups())
     {
@@ -395,13 +397,18 @@ fn figures() -> Vec<Figure> {
         ));
         out.push(Figure {
             name: "on the card in no pool",
-            value: own[1] as i64 - card as i64,
+            value: own[1] as i64 - card as i64 - sdk_total as i64,
             bytes: true,
         });
     }
     out.push(Figure::bytes("the layer's pools on the card", card));
     for (pool, bytes) in a.largest(Place::Card) {
         out.push(Figure::bytes(pool.name(), bytes));
+    }
+    for (sdk, bytes) in sdk {
+        if bytes > 0 {
+            out.push(Figure::bytes(sdk.name(), bytes));
+        }
     }
     out.push(Figure::bytes(
         "kept mip textures (of the streamed)",

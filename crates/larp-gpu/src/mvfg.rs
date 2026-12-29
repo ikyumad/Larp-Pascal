@@ -282,6 +282,12 @@ unsafe impl Send for Context {}
 // SAFETY: as above.
 unsafe impl Sync for Context {}
 
+impl Drop for Context {
+    fn drop(&mut self) {
+        crate::hostmem::sdk_gone(crate::hostmem::Sdk::Mvfg, self.memory);
+    }
+}
+
 fn heap_default() -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
 }

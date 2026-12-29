@@ -3,8 +3,9 @@
 //! presents at, while it runs, in green beside the title's), a graph of the last frames' times,
 //! and the session's average, slowest and fastest frames and the last minute's 1 % and 0.1 %
 //! lows; the PC's and the game's CPU, RAM, VRAM and GPU use side by side (`super::telemetry`);
-//! the card's memory (as use / the limit of the kept textures / budget) and what of it each of
-//! the layer's pools holds (`crate::hostmem`); and the host pipelines made and being made. F9
+//! the card's memory (as use / the limit of the kept textures / budget), what of it each of
+//! the layer's pools holds (`crate::hostmem`), the SDKs' own memory (XeSS, XeSS-FG, FSR-FG) and
+//! what no pool names; and the host pipelines made and being made. F9
 //! (`larp_hle`'s gameinput) goes through its sizes: basic (the panel up to the usage section),
 //! full (the whole panel) and off. The small panel (one line painted by [`super::painted`]: the
 //! rate, the frame time and the 1 % low) is shown only from the start with
@@ -471,6 +472,21 @@ mod sampler {
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],
             Pool::AliasPool => [226, 232, 120],
+            Pool::Descriptors => [140, 180, 255],
+            Pool::SwapChain => [255, 170, 110],
+            Pool::Pipelines => [200, 150, 255],
+        }
+    }
+
+    /// An SDK's colour on the panel, distinct from the pools' and from each
+    /// other's.
+    fn sdk_colour(sdk: crate::hostmem::Sdk) -> [u8; 3] {
+        use crate::hostmem::Sdk;
+        match sdk {
+            Sdk::Xess => [255, 220, 100],
+            Sdk::XessFg => [255, 110, 150],
+            Sdk::FsrFg => [120, 230, 190],
+            Sdk::Mvfg => [180, 230, 110],
         }
     }
 
@@ -484,43 +500,67 @@ mod sampler {
     const UNNAMED: [u8; 3] = [84, 92, 110];
 
     /// A pool with less than this on the card has no row of its own.
-    const ROW_LEAST: u64 = 64 << 20;
+    const ROW_LEAST: u64 = 16 << 20;
 
-    /// The card's memory by the layer's pools, under the `VRAM` row: a bar
-    /// of the pools and the free space of the layer's heaps stacked,
-    /// largest first, and the memory no pool names after them, on a scale
-    /// whose whole width is the larger of `budget` and `used` (or of what
-    /// the pools hold), with a mark at the budget; then, largest first, a
-    /// row for each of these of [`ROW_LEAST`] or more, its name in its
-    /// colour and its size, with a bar of its share of the same scale
-    /// under it; the smaller ones, whatever they are, in one row.
-    fn memory(rows: &mut Vec<Row>, budget: u64, used: u64) {
-        let a = crate::hostmem::now();
-        let mut parts: Vec<(&str, u64, [u8; 3])> =
+    /// The card's memory by the layer's pools, the SDKs' own memory and
+    /// what no pool names, under the `VRAM` row: a bar of the pools, the
+    /// free space of the layer's heaps and the SDKs stacked, largest
+    /// first, and the memory no pool names after them, on a scale whose
+    /// whole width is the larger of `budget` and `used` (or of what the
+    /// pools hold), with a mark at the budget; then, largest first, a row
+    /// for each pool of [`ROW_LEAST`] or more, its name in its colour and
+    /// its size, with a bar of its share of the same scale under it; the
+    /// smaller pools, whatever they are, in one row; and the SDKs and the
+    /// memory no pool names in rows of their own.
+    pub(super) fn memory(rows: &mut Vec<Row>, budget: u64, used: u64, sdk: &[(crate::hostmem::Sdk, u64)]) {
+        memory_of(rows, budget, used, &crate::hostmem::now(), sdk);
+    }
+
+    /// [`memory`] with the account given.
+    pub(super) fn memory_of(
+        rows: &mut Vec<Row>,
+        budget: u64,
+        used: u64,
+        a: &crate::hostmem::Account,
+        sdk: &[(crate::hostmem::Sdk, u64)],
+    ) {
+        let mut pools: Vec<(&str, u64, [u8; 3])> =
             a.largest(Place::Card).into_iter().map(|(p, bytes)| (p.name(), bytes, colour(p))).collect();
         if a.free[Place::Card as usize] > 0 {
-            parts.push((larp_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
+            pools.push((larp_core::i18n::text("perf.heaps_free"), a.free[Place::Card as usize], FREE));
         }
-        parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
+        let sdks: Vec<(&str, u64, [u8; 3])> = sdk
+            .iter()
+            .filter(|&&(_, bytes)| bytes > 0)
+            .map(|&(s, bytes)| (s.name(), bytes, sdk_colour(s)))
+            .collect();
+        let sdk_total: u64 = sdks.iter().map(|p| p.1).sum();
         let named = a.total(Place::Card);
-        let unnamed = used.saturating_sub(named);
-        let scale = budget.max(used).max(named).max(1);
+        let unnamed = used.saturating_sub(named.saturating_add(sdk_total));
+        let scale = budget.max(used).max(named.saturating_add(sdk_total)).max(1);
         let share = |bytes: u64| (u128::from(bytes) * u128::from(u16::MAX) / u128::from(scale)) as u16;
         let meter = |parts: Vec<(u16, [u8; 3])>, mark: Option<u16>, thick: u8| Row {
             band: Band::Meter { parts, mark, thick },
             spans: Vec::new(),
         };
-        let stacked = parts.iter().map(|&(_, bytes, c)| (share(bytes), c)).chain([(share(unnamed), UNNAMED)]).collect();
+        let mut stacked_parts: Vec<(&str, u64, [u8; 3])> = pools.iter().chain(sdks.iter()).copied().collect();
+        stacked_parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
+        let stacked = stacked_parts
+            .iter()
+            .map(|&(_, bytes, c)| (share(bytes), c))
+            .chain([(share(unnamed), UNNAMED)])
+            .collect();
         rows.push(meter(stacked, Some(share(budget)), 4));
-        if unnamed > 0 {
-            let at = parts.iter().position(|p| p.1 < unnamed).unwrap_or(parts.len());
-            parts.insert(at, (larp_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
-        }
-        let small: u64 = parts.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
-        parts.retain(|p| p.1 >= ROW_LEAST);
+        let small: u64 = pools.iter().filter(|p| p.1 < ROW_LEAST).map(|p| p.1).sum();
+        let mut parts: Vec<(&str, u64, [u8; 3])> = pools.into_iter().filter(|p| p.1 >= ROW_LEAST).collect();
         if small > 0 {
             parts.push((larp_core::i18n::text("perf.smaller_pools"), small, OTHER));
         }
+        parts.extend(sdks);
+        if unnamed > 0 {
+            parts.push((larp_core::i18n::text("perf.unnamed_vram"), unnamed, UNNAMED));
+        }
+        parts.sort_by_key(|&(_, bytes, _)| std::cmp::Reverse(bytes));
         for (name, bytes, c) in parts {
             // The remainder's name in the panel's dim tone: its colour is
             // dimmer, as its bar's place is.
@@ -533,6 +573,16 @@ mod sampler {
 
     impl Sampler {
         pub(super) fn panel(&self, sample: &telemetry::Sample, full: bool) -> Panel {
+            self.panel_with(sample, full, super::generation())
+        }
+
+        /// The panel with frame generation's figures given.
+        pub(super) fn panel_with(
+            &self,
+            sample: &telemetry::Sample,
+            full: bool,
+            generation: (u32, &'static str, bool, bool),
+        ) -> Panel {
             let mut rows = Vec::new();
             // The processor and the card the person is using.
             rows.push(Row {
@@ -563,7 +613,7 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, streamline) = super::generation();
+            let (each, _, _, streamline) = generation;
             let shown = if streamline {
                 // (Streamline presents the generated frames itself: the title's rate times them.)
                 (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
@@ -668,7 +718,7 @@ mod sampler {
                     let over = |group: [u64; 4]| if group[1] > group[0] { Tone::Fixed } else { Tone::Value };
                     let target = crate::cardmem::last_figures().map_or(g[0][0], |f| f.target());
                     rows.push(line("VRAM", format!("{:.1} / {:.1} / {:.1} GB", gb(g[0][1]), gb(target), gb(g[0][0])), over(g[0])));
-                    memory(&mut rows, g[0][0], g[0][1]);
+                    memory(&mut rows, g[0][0], g[0][1], &crate::hostmem::sdk_now());
                     if g[1][1] >= 1 << 29 {
                         rows.push(line(
                             larp_core::i18n::text("perf.shared"),
@@ -766,8 +816,11 @@ mod tests {
     use super::*;
     use std::time::Instant;
 
-    /// Renders the basic and full panels with sample figures to PPM files
-    /// where `LARP_PANEL_PICTURES` says (nothing is written without it).
+    /// Renders the basic and full panels with sample figures, and the
+    /// basic panel with frame generation on, to PPM files where
+    /// `LARP_PANEL_PICTURES` says (nothing is written without it). The
+    /// SDKs' figures are those the test arm measures (XeSS quality +
+    /// XeSS-FG 2x).
     #[test]
     fn pictures() {
         let Some(dir) = std::env::var_os("LARP_PANEL_PICTURES") else {
@@ -776,14 +829,36 @@ mod tests {
         if let Ok(lang) = std::env::var("LARP_PANEL_LANG") {
             larp_core::i18n::initialize(Some(&lang));
         }
-        for (name, full) in [("basic", false), ("full", true)] {
-            let panel = sampler::test_sampler().panel(&sampler::test_sample(), full).fit(42);
+        crate::hostmem::sdk_measured(crate::hostmem::Sdk::Xess, 240 << 20);
+        crate::hostmem::sdk_measured(crate::hostmem::Sdk::XessFg, 200 << 20);
+        let named = [
+            (crate::hostmem::Pool::Descriptors, 30u64 << 20),
+            (crate::hostmem::Pool::SwapChain, 24 << 20),
+            (crate::hostmem::Pool::Pipelines, 24 << 20),
+        ];
+        for &(pool, bytes) in &named {
+            crate::hostmem::piece(pool, crate::hostmem::Place::Card, bytes);
+        }
+        let sampler = sampler::test_sampler();
+        let sample = sampler::test_sample();
+        let panels = [
+            ("basic", sampler.panel(&sample, false)),
+            ("full", sampler.panel(&sample, true)),
+            ("basic-fg", sampler.panel_with(&sample, false, (2, "XeSS", false, true))),
+        ];
+        for (name, panel) in panels {
+            let panel = panel.fit(42);
             let pic = super::super::raster(&panel, super::super::Look::corner(0.75));
             let mut out = format!("P6 {} {} 255\n", pic.width, pic.height).into_bytes();
             for p in &pic.pixels {
                 out.extend_from_slice(p);
             }
             std::fs::write(std::path::Path::new(&dir).join(format!("{name}.ppm")), out).expect("written");
+        }
+        crate::hostmem::sdk_measured(crate::hostmem::Sdk::Xess, 0);
+        crate::hostmem::sdk_measured(crate::hostmem::Sdk::XessFg, 0);
+        for &(pool, bytes) in &named {
+            crate::hostmem::piece_back(pool, crate::hostmem::Place::Card, bytes);
         }
     }
 
@@ -980,6 +1055,44 @@ mod tests {
         ] {
             assert!(has(&texts, want), "missing {want:?} in {texts:?}");
         }
+    }
+
+    /// The card's memory names the SDKs' own memory in rows of their own
+    /// and leaves the rest (the runtime's and the driver's) in the row of
+    /// what no pool names, even when that is small.
+    #[test]
+    fn memory_shows_the_sdks_and_the_rest_unnamed() {
+        use crate::hostmem::{Account, POOLS, Sdk};
+        larp_core::i18n::initialize(Some("en"));
+        let mb = |n: u64| n << 20;
+        let empty = Account { pools: [[0; 2]; POOLS.len()], free: [0; 2], streamed_free: 0 };
+        let mut rows = Vec::new();
+        sampler::memory_of(
+            &mut rows,
+            mb(6000),
+            mb(5150),
+            &empty,
+            &[(Sdk::Xess, mb(240)), (Sdk::XessFg, mb(200)), (Sdk::FsrFg, 0), (Sdk::Mvfg, 0)],
+        );
+        let texts: Vec<String> = rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone())).collect();
+        let has = |want: &str| texts.iter().any(|t| t == want);
+        assert!(has("XeSS"), "{texts:?}");
+        assert!(has("240 MB"), "{texts:?}");
+        assert!(has("XeSS-FG"), "{texts:?}");
+        assert!(has("200 MB"), "{texts:?}");
+        assert!(!has("FSR-FG"), "{texts:?}");
+        // 5150 - 240 - 200 = 4710 MB left unnamed (4.6 GB).
+        assert!(has("named by no pool"), "{texts:?}");
+        assert!(has("4.6 GB"), "{texts:?}");
+
+        // A small remainder is still a row of its own, not lumped with the
+        // smaller pools.
+        let mut rows = Vec::new();
+        sampler::memory_of(&mut rows, mb(6000), mb(446), &empty, &[(Sdk::Xess, mb(240)), (Sdk::XessFg, mb(200))]);
+        let texts: Vec<String> = rows.iter().flat_map(|r| r.spans.iter().map(|s| s.text.clone())).collect();
+        let has = |want: &str| texts.iter().any(|t| t == want);
+        assert!(has("named by no pool"), "{texts:?}");
+        assert!(has("6 MB"), "{texts:?}");
     }
 
     /// The head shows the rate frame generation presents at in green

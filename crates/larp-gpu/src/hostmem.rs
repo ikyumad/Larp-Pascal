@@ -29,11 +29,13 @@
 //! gives up for it, is `crate::cardmem`; its figures end the line.
 //!
 //! So the pools on the card and the free space of the layer's heaps there
-//! are the card's memory the layer took. The system's count of the card's
-//! memory in use (`Host::video_memory_groups`) less that is memory nothing
-//! here names: the runtime's and the driver's own, DLSS's, the swap chain,
-//! pipelines, descriptor and query heaps (not counted: small, and their
-//! memory is the host's to lay out).
+//! are the card's memory the layer took: its resources, its descriptor
+//! heaps ([`descriptor_heap`]), its swap chain ([`swap_chain`]) and its
+//! pipeline state objects ([`pipeline_state`]). The system's count of the
+//! card's memory in use (`Host::video_memory_groups`) less that and less
+//! the SDKs' own memory ([`Sdk`], measured around their making: the
+//! upscaler's and frame generation's contexts, which report no size) is
+//! memory nothing here names: the runtime's and the driver's own.
 //!
 //! A count ends when the host destroys the object: a private-data object of
 //! the resource's or the heap's ([`Tag`]), which the host releases then, as
@@ -49,6 +51,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
 
 /// What memory is for.
@@ -97,10 +100,17 @@ pub(crate) enum Pool {
     /// (`crate::poolheap`); without sharing those copies are with the
     /// texture objects and the title memory copies.
     AliasPool,
+    /// The descriptor heaps the host makes (`crate::descriptor::host`):
+    /// the view heap of a million views and the sampler heap.
+    Descriptors,
+    /// The swap chain's back buffers (`crate::host`'s presenter).
+    SwapChain,
+    /// The pipeline state objects the host keeps (`crate::pipeline`).
+    Pipelines,
 }
 
 /// Every pool, in [`Pool`]'s order.
-pub(crate) const POOLS: [Pool; 13] = [
+pub(crate) const POOLS: [Pool; 16] = [
     Pool::Streamed,
     Pool::Textures,
     Pool::Copies,
@@ -114,6 +124,9 @@ pub(crate) const POOLS: [Pool; 13] = [
     Pool::ReadBack,
     Pool::Diagnostics,
     Pool::AliasPool,
+    Pool::Descriptors,
+    Pool::SwapChain,
+    Pool::Pipelines,
 ];
 const N: usize = POOLS.len();
 
@@ -134,9 +147,68 @@ impl Pool {
             Pool::ReadBack => ("pool.read_back", "read-backs"),
             Pool::Diagnostics => ("pool.diagnostics", "diagnostics"),
             Pool::AliasPool => ("pool.alias_pool", "alias pool, shared"),
+            Pool::Descriptors => ("pool.descriptors", "descriptor heaps"),
+            Pool::SwapChain => ("pool.swap_chain", "swap chain"),
+            Pool::Pipelines => ("pool.pipelines", "pipelines (PSOs)"),
         };
         larp_core::i18n::lookup(key).unwrap_or(fallback)
     }
+}
+
+/// An SDK whose card memory is measured from the system's count around its
+/// making: none of them reports its own size (FSR's and MVFG's contexts
+/// report theirs, and are recorded as they say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub(crate) enum Sdk {
+    /// Intel's XeSS upscaler's context (`crate::xess`).
+    Xess = 0,
+    /// Intel's XeSS frame generation (`crate::xefg`).
+    XessFg,
+    /// AMD's FSR frame generation (`crate::fsrfg`), as its context says.
+    FsrFg,
+    /// The MVFG frame generation (`crate::mvfg`), as its context says.
+    Mvfg,
+}
+
+/// Every SDK, in [`Sdk`]'s order.
+pub(crate) const SDKS: [Sdk; 4] = [Sdk::Xess, Sdk::XessFg, Sdk::FsrFg, Sdk::Mvfg];
+
+impl Sdk {
+    /// Its name on the panel and in the log line.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Sdk::Xess => "XeSS",
+            Sdk::XessFg => "XeSS-FG",
+            Sdk::FsrFg => "FSR-FG",
+            Sdk::Mvfg => "MVFG",
+        }
+    }
+}
+
+/// Bytes alive by SDK: measured around the SDK's making, or as its context
+/// reports them.
+static SDK_BYTES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// The SDK `sdk`'s card memory, in bytes, as measured around its making.
+pub(crate) fn sdk_measured(sdk: Sdk, bytes: u64) {
+    SDK_BYTES[sdk as usize].store(bytes, Ordering::Relaxed);
+}
+
+/// The SDK `sdk`'s context that measured `bytes` was destroyed: the
+/// measurement is cleared if it is still that one.
+pub(crate) fn sdk_gone(sdk: Sdk, bytes: u64) {
+    let _ = SDK_BYTES[sdk as usize].compare_exchange(bytes, 0, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+/// The SDKs' card memory as measured, in [`SDKS`]'s order.
+pub(crate) fn sdk_now() -> [(Sdk, u64); 4] {
+    std::array::from_fn(|i| (SDKS[i], SDK_BYTES[i].load(Ordering::Relaxed)))
+}
+
+/// The SDKs' card memory together.
+pub(crate) fn sdk_total() -> u64 {
+    SDK_BYTES.iter().map(|b| b.load(Ordering::Relaxed)).sum()
 }
 
 /// Where memory lies.
@@ -197,6 +269,49 @@ pub(crate) fn heap(pool: Pool, heap: &ID3D12Heap) {
     // SAFETY: a plain query of a live heap.
     let desc = unsafe { heap.GetDesc() };
     tag(heap, pool, place_of(&desc.Properties), desc.SizeInBytes);
+}
+
+/// A descriptor heap of `bytes` (its descriptors' size: the count times
+/// the increment size) is counted into [`Pool::Descriptors`] until the
+/// host destroys it.
+pub(crate) fn descriptor_heap(heap: &ID3D12DescriptorHeap, bytes: u64) {
+    tag(heap, Pool::Descriptors, Place::Card, bytes);
+}
+
+/// The estimate of one pipeline state object's card memory, in bytes: the
+/// driver reports no size; the bench's figure for a compute pipeline
+/// (1,000 PSOs: 5.97 MB) is what each is counted at.
+pub(crate) const PSO_BYTES: u64 = 6 << 10;
+
+/// A pipeline state object is counted into [`Pool::Pipelines`] at
+/// [`PSO_BYTES`] until the host destroys it.
+pub(crate) fn pipeline_state(pso: &ID3D12PipelineState) {
+    tag(pso, Pool::Pipelines, Place::Card, PSO_BYTES);
+}
+
+/// The swap chain's back buffers on the card, in bytes: set when the swap
+/// chain is made or its buffers are made again, 0 when it is released.
+static SWAP_CHAIN: AtomicU64 = AtomicU64::new(0);
+
+/// The swap chain's back buffers, in bytes, now: `bytes` replaces what was
+/// counted before.
+pub(crate) fn swap_chain(bytes: u64) {
+    let old = SWAP_CHAIN.swap(bytes, Ordering::Relaxed);
+    if bytes >= old {
+        add(Pool::SwapChain, Place::Card, bytes - old);
+    } else {
+        sub(Pool::SwapChain as usize, Place::Card as usize, old - bytes);
+    }
+}
+
+/// The bytes of a swap chain's back buffers: `buffers` of `width` x
+/// `height` in `format` (4 bytes a pixel, 8 for the half-float formats).
+pub(crate) fn swap_chain_bytes(width: u32, height: u32, format: DXGI_FORMAT, buffers: u32) -> u64 {
+    let bpp: u64 = match format.0 {
+        9..=14 => 8,
+        _ => 4,
+    };
+    u64::from(width) * u64::from(height) * bpp * u64::from(buffers)
 }
 
 /// A heap of `crate::heaps`' of `bytes` was made at `place`;
@@ -415,18 +530,26 @@ fn line(groups: Option<[[u64; 4]; 2]>, passed: bool) {
             .join(", ")
     };
     let card = a.total(Place::Card);
+    let sdk = sdk_now();
+    let sdk_total = sdk_total();
+    let sdk_list = sdk
+        .iter()
+        .filter(|&&(_, b)| b > 0)
+        .map(|&(s, b)| format!("{} {}", s.name(), mb(b)))
+        .collect::<Vec<_>>()
+        .join(", ");
     let system = groups.map_or_else(
         || "the system reports no figures".to_owned(),
         |[own, shared]| {
             format!(
                 "the system's count: the card's own memory in use {} of a budget of {}, the PC's shared with the card in \
-                 use {} of {}; on the card and in no pool (the runtime's and the driver's, DLSS's, the swap chain, \
-                 pipelines, descriptor heaps): {}",
+                 use {} of {}; on the card and in no pool (the runtime's and the driver's): {}; the SDKs: {}",
                 mb(own[1]),
                 mb(own[0]),
                 mb(shared[1]),
                 mb(shared[0]),
-                (own[1] as i64 - card as i64) / (1 << 20)
+                (own[1] as i64 - card as i64 - sdk_total as i64) / (1 << 20),
+                if sdk_list.is_empty() { "none measured".to_owned() } else { sdk_list }
             )
         },
     );

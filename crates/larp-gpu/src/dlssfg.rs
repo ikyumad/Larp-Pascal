@@ -1944,6 +1944,7 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
             if made.generator == Generator::Fsr {
                 *held(&FSR_RUNS) = Some(context.provider.clone());
             }
+            crate::hostmem::sdk_measured(crate::hostmem::Sdk::FsrFg, context.memory);
             tracing::info!(
                 picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
                 render = format_args!("{}x{}", render[0], render[1]),
@@ -1954,13 +1955,16 @@ fn make_feature(list: &ID3D12GraphicsCommandList, made: Made) -> Option<Feature>
                 made.generator.name()
             );
         }
-        Of::Mvfg(context) => tracing::info!(
-            picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-            render = format_args!("{}x{}", render[0], render[1]),
-            card_memory_mb = context.memory / (1 << 20),
-            generated_each = generated_each(),
-            "MVFG frame generation: context made"
-        ),
+        Of::Mvfg(context) => {
+            crate::hostmem::sdk_measured(crate::hostmem::Sdk::Mvfg, context.memory);
+            tracing::info!(
+                picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
+                render = format_args!("{}x{}", render[0], render[1]),
+                card_memory_mb = context.memory / (1 << 20),
+                generated_each = generated_each(),
+                "MVFG frame generation: context made"
+            );
+        }
     }
     Some(Feature { of, made_for: made })
 }

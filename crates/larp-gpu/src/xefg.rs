@@ -405,6 +405,8 @@ pub(crate) fn swap_chain(
         return None;
     }
     let api = api()?;
+    let usage = || crate::host::host().and_then(|h| h.video_memory_groups()).map(|g| g[0][1]);
+    let before = usage();
     let mut xell = null_mut();
     // SAFETY: the host device and room for the handle.
     if unsafe { (api.xell_create)(device.as_raw(), &mut xell) } != SUCCESS || xell.is_null() {
@@ -448,6 +450,12 @@ pub(crate) fn swap_chain(
     if code != SUCCESS || chain.is_null() {
         tracing::warn!(code, "XeSS frame generation: its swap chain could not be made; presenting without it");
         return None;
+    }
+    if let (Some(before), Some(after)) = (before, usage()) {
+        // The swap chain's own back buffers are counted in the swap chain
+        // pool (`crate::hostmem`): what the SDK took is the rest.
+        let swap = crate::hostmem::swap_chain_bytes(desc.Width, desc.Height, desc.Format, desc.BufferCount);
+        crate::hostmem::sdk_measured(crate::hostmem::Sdk::XessFg, after.saturating_sub(before).saturating_sub(swap));
     }
     let mut props = Properties::default();
     // SAFETY: a made context and room for the answer.

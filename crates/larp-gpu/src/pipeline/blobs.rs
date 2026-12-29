@@ -692,7 +692,9 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    pipeline_in(store(), name, kind, create, cached_blob)
+    let pso = pipeline_in(store(), name, kind, create, cached_blob)?;
+    crate::hostmem::pipeline_state(&pso);
+    Ok(pso)
 }
 
 fn pipeline_in<T>(
